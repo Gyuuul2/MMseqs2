@@ -43,6 +43,9 @@ public:
         Sequence* target,
         const unsigned short diagonal
     );
+    // exact best ungapped diagonal (queryPos - dbPos) of the current query among diagonals
+    // within [minDiag, maxDiag]
+    unsigned short bestDiagonal(Sequence* target, int minDiag, int maxDiag);
     BlockAligner::UngappedAln_res hammingDistance(
         Sequence* target, const unsigned short diagonal);
 
@@ -143,6 +146,14 @@ private:
     int8_t* queryRevNumSeq;
     int8_t* targetRevNumSeq;
     int16_t* queryCompBiasRev;
+
+    // bestDiagonal: 8-bit query profile, its 16-bit copy only for saturated groups
+    int8_t* diagSubMatrix;
+    int16_t* diagProfileWord;
+    int8_t* diagProfileByte;
+    size_t diagProfileStride;
+    bool diagProfileStale;
+    bool diagProfileWordStale;
     
 };
 
