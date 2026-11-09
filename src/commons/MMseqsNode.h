@@ -3,15 +3,16 @@
 
 #include "IndexTypes.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <ctime>
 #include <string>
 #include <vector>
 
-class DBWriter;
 class Timer;
+class Parameters;
 template <typename T> class DBReader;
 
-// a member of a cluster with its representative, the record of most exchanges between nodes
 struct ClusterPair {
     DBKeyType repKey;
     DBKeyType memberKey;
@@ -20,12 +21,6 @@ struct ClusterPair {
         return first.memberKey < second.memberKey;
     }
 
-    // the size of the pair at record, 0 if bytes do not hold all of it
-    static size_t recordSize(const char *, size_t bytes) {
-        return (bytes >= sizeof(ClusterPair)) ? sizeof(ClusterPair) : 0;
-    }
-
-    // the representative itself first, so it is the first line of its entry
     static bool compareByRep(const ClusterPair &first, const ClusterPair &second) {
         if (first.repKey != second.repKey) {
             return first.repKey < second.repKey;
@@ -49,96 +44,111 @@ public:
         return rank == MASTER;
     }
 
-    // sleeps before poll number polls of a file that another node publishes: ten milliseconds, twice as long each poll, up to 10 << maxShift milliseconds
     static void sleepBeforePoll(unsigned int polls, unsigned int maxShift = 4);
+    // a --local-tmp that cannot be used is reported and the run goes on in the shared folder
+    static void reportUnusableLocalTmp(const std::string &problem);
+
+    class WaitWarning {
+    public:
+        WaitWarning();
+        void check(const std::string &what);
+        void reset();
+
+    private:
+        time_t start;
+        size_t nextSeconds;
+    };
+
     static void publishFile(const std::string &file, const std::string &content);
-    static std::string waitForFile(const std::string &file);
-    // publishFile and waitForFile for files of this run, so a file that a killed run left is not read
+    static std::string readFile(const std::string &file);
     static void publishRunFile(const std::string &file, const std::string &content);
     static std::string waitForRunFile(const std::string &file);
-    // waits for prefix + node of every node and returns their content in node order; the files are removed
+    static void waitForRunFilesChange(const std::string &prefix, std::string &content);
     static std::string gatherRunFiles(const std::string &prefix);
-    // a log that one node appends to while another reads it: its synced byte count and a key are published as <log>.progress, read from a new open
-    static void publishLog(FILE *file, const std::string &log, size_t key, size_t bytes);
-    static bool readLogProgress(const std::string &log, size_t &key, size_t &bytes);
-    static void waitForLog(const std::string &log, size_t &key, size_t &bytes);
-    static void readLog(const std::string &log, size_t from, size_t to, char *data);
-    // closes file, a flush of bytes that only this node writes, then appends line, whose first word is the flush number, to indexFile, which exists from before a barrier on
-    static void publishExchangeFlush(FILE *file, const std::string &fileName, size_t bytes, const std::string &indexFile, const std::vector<uint64_t> &line);
-    // reads line number flush, of line.size() words, of indexFile from a new open; false until all of it is there
-    static bool readExchangeFlush(const std::string &indexFile, size_t flush, std::vector<uint64_t> &line);
-    // every node publishes content as file + "." + node; returns all contents in node order, gathered by the master into file
+
+    static void publishLog(FILE *file, const std::string &log, size_t key, size_t size, size_t takenItemCount = 0);
+    static bool readLogProgress(const std::string &log, size_t &key, size_t &size, size_t *takenItemCount = NULL);
+    static void waitForLog(const std::string &log, size_t &key, size_t &size);
+    static bool readLog(const std::string &log, size_t from, size_t to, char *data, bool wait = true);
+    static void removeLog(const std::string &log);
+
+    static void publishExchangeFile(FILE *file, const std::string &fileName, size_t size, const std::string &indexFile, const std::vector<uint64_t> &line);
+    static size_t readExchangeIndexLines(const std::string &indexFile, size_t firstLine, size_t lineWords, std::vector<uint64_t> &lines);
+    static size_t waitForExchangeIndexLines(const std::string &indexFile, size_t &nextLine, size_t lineWords, std::vector<uint64_t> &lines, bool wait);
+    static const size_t EXCHANGE_FILE_HEADER_BYTES = 2 * sizeof(uint64_t);
+    static FILE *createExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber, const char *mode = "w");
+    static void writeExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber, const char *data, size_t size, const std::string &indexFile,
+                                  const std::vector<uint64_t> &line, int threads);
+    static int tryOpenExchangeFile(const std::string &file, size_t expectedSize, uint64_t expectedNumber,
+                                   size_t &observedSize, uint64_t &observedNumber, int &lastError, int openFlags = 0);
+    static int waitForExchangeFile(const std::string &file, size_t size, uint64_t exchangeFileNumber);
+    static bool tryPreadAll(int fd, char *data, size_t size, size_t offset, int &readError);
+
     static std::string barrier(const std::string &file, const std::string &content = "");
-    // phase values that a node appends to the content of a barrier as lines name<TAB>node<TAB>value, for the master to print
+    static void removeOnceRead(const std::string &file);
+
     static void addPhaseValue(std::string &content, const std::string &name, const std::string &value);
-    // the seconds since timer started, which then starts again
     static void addPhaseTime(std::string &content, const std::string &phase, Timer &timer);
     static void addPhaseSeconds(std::string &content, const std::string &phase, double seconds);
-    // the master prints every name of the gathered phase values with its largest value and node, and its smallest value
     static void printPhaseValues(const std::string &values);
-    // the items of a work queue that this node takes: its own items rank, rank + count, ... from the front, then those of the others from the back, round-robin from rank + 1
+
     class WorkQueue {
     public:
         WorkQueue(const std::string &name, size_t itemCount);
-        // the next item that this node has taken by creating <name>.<item> exclusively, itemCount once none is left
-        size_t claimNext();
-        // removes <name>.<item> of the own items of this node, while no node takes items of the queue
-        void removeClaims();
+        size_t takeNextItem();
+        size_t takeNextItemInOrder();
+        size_t getTakenItemCount() const;
+        unsigned int getNode(size_t item) const;
+        void removeTakenItemFiles();
 
     private:
-        bool claim(size_t item);
+        bool takeItem(size_t item);
 
         const std::string name;
         const size_t itemCount;
         size_t nextItem;
-        // the items of every other node not tried yet from the back, and the node to try next
+        size_t nextOrderedItem;
         std::vector<size_t> itemsLeft;
         size_t nextNode;
     };
-    // a barrier that returns the smallest memoryLimit of all nodes, so they all cut the same splits; with threads all nodes must run with as many
-    static size_t getSmallestMemoryLimit(const std::string &file, size_t memoryLimit, int threads = 0);
 
-    // an exchange file <prefix>.<node> holds flushes sorted by receiving node, each with an index line of the node, where the part of every node starts and the end; a block is a part
-    struct ExchangeBlock {
+    static size_t getSmallestMemoryLimit(const std::string &file, size_t memoryLimit, int threads = 0, const std::string &localDirectory = "", size_t *localNodes = NULL);
+    // Reserve tmpfs sequence copies only in linfinity paths; localCopyBytes is for a module-owned copy.
+    static size_t getMemoryLimit(const Parameters &par, size_t localCopyBytes = 0);
+
+    struct ExchangeReader {
         FILE *file;
         size_t pos;
         size_t end;
         std::vector<char> buffer;
         size_t bufferPos;
         size_t bufferEnd;
-        // end of the records that the buffer holds in full and start of the last of them
         size_t recordEnd;
         size_t lastRecord;
-        // the parts read after [pos, end) as one block, the next of them and the bytes of those not started yet
-        std::vector<std::pair<size_t, size_t> > parts;
-        size_t nextPart;
-        size_t partsBytes;
-        // the records that this node sent to itself, read from memory instead of file and freed once read
         char *ownRecords;
+        size_t punchEnd;
     };
-    // nodeOffsets: where the bytes of every node start in the flush, then the flush size
-    static void addExchangeFlush(std::string &indexData, size_t &writtenBytes, const std::vector<size_t> &nodeOffsets);
-    // closes the file of this node and returns the index lines of all nodes once every node has closed its file
-    static std::string closeExchange(FILE *file, const std::string &fileName, const std::string &indexFile, const std::string &indexData);
-    // sendersInOrder: the flushes of every node follow each other in record order, so its parts of them are read as one block
-    static void openExchange(const std::string &index, const std::string &prefix, std::vector<ExchangeBlock> &blocks, std::vector<FILE *> &files,
-                             bool sendersInOrder = false);
-    // the smallest buffer of a block in readExchangeRange
-    static const size_t EXCHANGE_BUFFER_SIZE = 1024 * 1024;
-    // moves the buffered records up to last of every block to records, recordOffsets their starts then the end; returns their count, 0 once none is left
-    static size_t readExchangeRange(std::vector<ExchangeBlock> &blocks, size_t bufferMemory, size_t (*recordSize)(const char *, size_t),
-                                    bool (*compare)(const ClusterPair &, const ClusterPair &), const ClusterPair &last,
-                                    std::vector<char> &records, std::vector<size_t> *recordOffsets, const std::string &prefix);
-    // copies each segment { fileType, offset, size } then bytes of fileType that starts before windowEnd to window + offset - windowBegin and adds { offset, size } to segments; returns the offset of the next one, SIZE_MAX if none is left
-    static size_t readExchangeSegments(std::vector<ExchangeBlock> &blocks, size_t bufferMemory, size_t maxSegmentSize, uint64_t fileType, size_t windowBegin, size_t windowEnd,
-                                       char *window, std::vector<std::pair<size_t, size_t> > &segments, const std::string &prefix);
-    static void closeExchangeFiles(std::vector<FILE *> &files, const std::string &prefix);
-    // reads all pairs of the exchange index for this node at once, from files only, as sendClusterMembers writes them
-    static void readExchangePairs(const std::string &index, const std::string &prefix, std::vector<ClusterPair> &pairs);
 
-    // the pairs that this node sends through the exchange file <exchange>.<node>, sorted and written once pairCapacity are buffered; nodeKeyOffsets: keys of every node
+    static size_t writeExchangeTable(int fd, const std::string &fileName, const std::vector<size_t> &flushOffsets, size_t columns, const std::vector<size_t> &tail, size_t tableOffset);
+    static void readExchangeTableColumns(int fd, const std::string &fileName, size_t tableOffset, size_t flushCount, size_t column, std::vector<size_t> &offsets);
+    static size_t getExchangeFileOffset(size_t offset, size_t ownBegin, size_t ownEnd) {
+        return offset - (std::min(offset, ownEnd) - std::min(offset, ownBegin));
+    }
+    static void addExchangeFlush(std::vector<size_t> &indexData, size_t &writtenSize, const std::vector<size_t> &nodeOffsets, size_t ownBegin, size_t ownEnd, size_t lineBegin, size_t lineEnd);
+    static void keepOwnExchangeRecords(const std::string &exchange, char *records, size_t size);
+    static void addSentExchangeBytes(size_t size, size_t otherNodeSize);
+    static std::string closeExchange(FILE *file, const std::string &fileName, const std::string &indexFile, const std::vector<size_t> &indexData);
+    static void openExchange(const std::string &index, const std::string &prefix, std::vector<ExchangeReader> &readers, std::vector<FILE *> &files);
+    static size_t readExchangeRecordsUpTo(std::vector<ExchangeReader> &readers, size_t bufferMemory, size_t (*recordSize)(const char *, size_t),
+                                          bool (*compare)(const ClusterPair &, const ClusterPair &), const ClusterPair &last,
+                                          std::vector<char> &records, std::vector<size_t> *recordOffsets, const std::string &prefix);
+    static size_t readExchangeCompressionUnits(std::vector<ExchangeReader> &readers, const std::vector<std::vector<std::pair<size_t, size_t> > > &readerLengthOffsets, size_t bufferMemory, size_t maxCompressionUnitSize,
+                                               size_t bufferBegin, size_t bufferEnd, char *buffer, std::vector<std::pair<size_t, size_t> > *compressionUnits, const std::string &prefix);
+    static void closeExchangeFiles(std::vector<FILE *> &files, const std::string &prefix);
+
     struct ClusterPairWriter {
-        ClusterPairWriter(const std::string &exchange, size_t pairCapacity, bool (*compare)(const ClusterPair &, const ClusterPair &), const std::vector<size_t> &nodeKeyOffsets);
+        ClusterPairWriter(const std::string &exchange, size_t pairCapacity, bool (*compare)(const ClusterPair &, const ClusterPair &), const std::vector<size_t> &nodeKeyOffsets,
+                          std::vector<size_t> *balancedKeyOffsets = NULL);
         ~ClusterPairWriter();
         void add(DBKeyType repKey, DBKeyType memberKey) {
             if (pairCount == pairCapacity) {
@@ -148,7 +158,7 @@ public:
             pairs[pairCount].memberKey = memberKey;
             pairCount++;
         }
-        // makes room for count more pairs, at most pairCapacity, and returns where they go
+
         ClusterPair *reservePairs(size_t count) {
             if (pairCount + count > pairCapacity) {
                 flush();
@@ -157,9 +167,9 @@ public:
             pairCount += count;
             return reserved;
         }
+
         void flush();
-        // writes the buffered pairs but keeps those for this node in memory, and returns the index lines of all nodes
-        std::string close();
+        std::string close(const uint64_t *singletonBits = NULL, size_t firstKey = 0, size_t keyCount = 0);
 
         const std::string exchange;
         const std::string fileName;
@@ -169,31 +179,29 @@ public:
         size_t pairCount;
         bool (*compare)(const ClusterPair &, const ClusterPair &);
         const std::vector<size_t> &nodeKeyOffsets;
-        std::string indexData;
-        size_t writtenBytes;
+        std::vector<size_t> *balancedKeyOffsets;
+        std::vector<size_t> binOffsets;
+        std::vector<size_t> indexData;
+        size_t writtenSize;
+        size_t keptPairCount;
     };
-    // the representative of entry p becomes the one received for p in the exchange receivedIndex, receivedPrefix if given
+
     static std::string sendClusterPairs(const std::string &clu, bool withRepresentative, bool (*compare)(const ClusterPair &, const ClusterPair &), const std::vector<size_t> &nodeKeyOffsets,
-                                        const std::string &exchange, const std::string &receivedIndex = "", const std::string &receivedPrefix = "");
-    // --filter-cludb-file: a request { key, requesting node } of the exchange requestsIndex, requests gets the other members of key in <clu>.<node> as { key, member } through <members>.<node>
-    static std::string sendClusterMembers(const std::string &clu, const std::string &requestsIndex, const std::string &requests, const std::string &members);
-    // once every node has read lastExchange, a node removes its file of it; the master removes the indexes of exchanges and prints phaseValues
+                                        const std::string &exchange, const std::string &receivedIndex = "", const std::string &receivedPrefix = "",
+                                        uint64_t *representativeBits = NULL, const std::vector<size_t> &cluKeyOffsets = std::vector<size_t>(), size_t firstKey = 0, size_t keyCount = 0,
+                                        std::vector<size_t> *balancedKeyOffsets = NULL);
     static void removeExchanges(const std::string &prefix, const std::string &lastExchange, const std::vector<std::string> &exchanges, std::string phaseValues = "");
-    // ORs the bits of keys [from, to) of a file, bit k at fileOffset = key fileFirstKey + k, into bit key - firstKey of bits, a word longer than its keys
+
     static void readKeyBits(int fd, const std::string &fileName, size_t fileOffset, size_t fileFirstKey, size_t from, size_t to, size_t firstKey, uint64_t *bits);
-    // the representative bits of keys [firstKey, firstKey + keyCount) from the files <db>.bits.<node>, each {firstKey, keyCount} then its bits
     static uint64_t *readRepresentativeBits(const std::string &db, const std::vector<size_t> &fileKeyOffsets, size_t firstKey, size_t keyCount);
-    // writes the representative bits of this node as <db>.bits.<node> and its ranges with their representative counts as <db>.index.<node>, gathered by the master
     static void writeRepresentativeBits(const std::string &db, DBReader<DBKeyType> &seqDbr, const uint64_t *bits, size_t firstKey, size_t keyCount);
-    // a barrier that returns where the keys of every <clu>.<node> start, then keyCount, from their first entries, for parts in key order; only keys that are entries of the clustering are routed
-    static std::vector<size_t> getClusterKeyOffsets(const std::string &file, const std::string &clu, size_t keyCount);
-    // the entry keys in [keyBegin, keyEnd) of the parts <clu>.<node>, whose keys start at cluKeyOffsets, in key order
+
+    static std::vector<size_t> getClusterKeyOffsets(const std::string &barrierFile, const std::string &clu, size_t keyCount, const std::string &firstKeySource = "");
+    static std::vector<size_t> getBalancedClusterKeyOffsets(const std::string &file, const std::string &clu, size_t keyCount);
     static void readClusterKeys(const std::string &clu, const std::vector<size_t> &cluKeyOffsets, size_t keyBegin, size_t keyEnd, std::vector<DBKeyType> &keys);
-    // --createdb-mode 3 cluster databases: <clu>.index.<node> holds uint64 (key, offset) per entry in key order, then (DB_KEY_INVALID, data size)
-    static void writeClusterIndexEntry(FILE *file, const std::string &fileName, DBKeyType key, size_t offset);
-    // closes writer of <db>.<node> of a --createdb-mode 3 result and removes its text index; ends and closes indexFile, the cluster database index
-    static void closeClusterWriter(DBWriter &writer, FILE *indexFile, const std::string &indexFileName);
-    // writes the pairs of an exchange in rep order as the cluster database <clu>.<node>; singletonBits: bit k makes key firstKey + k a singleton
+    static void writeClusterThreadEntries(FILE *dataFile, const std::string &dataFileName, FILE *indexFile, const std::string &indexFileName,
+                                          std::vector<std::string> &threadData, std::vector<std::vector<uint64_t> > &threadEntries, size_t &dataSize, size_t &indexSize);
+    static void closeClusterFiles(FILE *dataFile, const std::string &dataFileName, FILE *indexFile, const std::string &indexFileName, size_t dataSize, size_t indexSize);
     static void writeClusterPairs(const std::string &index, const std::string &prefix, const std::string &clu, const uint64_t *singletonBits, size_t firstKey, size_t keyCount);
 };
 

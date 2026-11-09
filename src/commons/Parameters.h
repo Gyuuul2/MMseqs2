@@ -310,6 +310,10 @@ public:
     static const int DIAGONAL_MODE_KMER = 0;
     static const int DIAGONAL_MODE_UNGAPPED = 1;
 
+    // aligner mode
+    static const int ALIGNER_MODE_FARRAR = 0;
+    static const int ALIGNER_MODE_SWIPE = 1;
+
     // rescorediagonal
     static const int RESCORE_MODE_HAMMING = 0;
     static const int RESCORE_MODE_SUBSTITUTION = 1;
@@ -461,6 +465,7 @@ public:
     int    realignMaxSeqs;               // Max alignments to realign
     std::string spacedKmerPattern;       // User-specified kmer pattern
     std::string localTmp;                // Local temporary path
+    bool localTmpFallback;               // warn instead of stopping when align2clust cannot use --local-tmp
 
 
     // ALIGNMENT
@@ -613,6 +618,8 @@ public:
     int linclustIterations;
     int adjacencyAlphabetSize;
     int diagonalMode;
+    int align2clustAlignerMode;
+    int alignerMode;
     bool kmerPosFilter;
     bool clustHash;
     int linclustVersion;
@@ -677,7 +684,6 @@ public:
     // align2clust
     std::string filterCluDBFile;
     std::string filterSeqDBFile;
-    std::string localDbDir;
 
     // besthitperset
     bool simpleBestHit;
@@ -864,6 +870,7 @@ public:
     PARAMETER(PARAM_PRELOAD_MODE)
     PARAMETER(PARAM_SPACED_KMER_PATTERN)
     PARAMETER(PARAM_LOCAL_TMP)
+    PARAMETER(PARAM_LOCAL_TMP_FALLBACK)
     std::vector<MMseqsParameter*> prefilter;
     std::vector<MMseqsParameter*> ungappedprefilter;
     std::vector<MMseqsParameter*> gappedprefilter;
@@ -987,6 +994,8 @@ public:
     PARAMETER(PARAM_LINCLUST_ITERATIONS)
     PARAMETER(PARAM_ADJACENCY_ALPH_SIZE)
     PARAMETER(PARAM_DIAGONAL_MODE)
+    PARAMETER(PARAM_ALIGN2CLUST_ALIGNER_MODE)
+    PARAMETER(PARAM_ALIGNER_MODE)
     PARAMETER(PARAM_KMER_POS_FILTER)
     PARAMETER(PARAM_USE_PARALLELISM)
     PARAMETER(PARAM_NEED_WRITEBUFFER)
@@ -1089,7 +1098,6 @@ public:
     // align2clust
     PARAMETER(PARAM_FILTER_CLUDB_FILE)
     PARAMETER(PARAM_FILTER_SEQDB_FILE)
-    PARAMETER(PARAM_LOCAL_DB_DIR)
 
     //besthitperset
     PARAMETER(PARAM_SIMPLE_BEST_HIT)
