@@ -43,7 +43,7 @@ BlockAligner::BlockAligner(
     targetRevNumSeq = new int8_t[maxSequenceLength];
     
     if (Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_HMM_PROFILE) == false) {
-        querySeqType = Parameters::DBTYPE_AMINO_ACIDS;
+        querySeqType = dbtype;
         target = block_new_padded_aa(maxSequenceLength, range.max);
         targetBias = block_new_pos_bias(maxSequenceLength, range.max);
         matrix = block_new_simple_aamatrix(1, -1);

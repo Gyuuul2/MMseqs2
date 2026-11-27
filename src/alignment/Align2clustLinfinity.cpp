@@ -2804,7 +2804,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     size_t maxMemberSeqLen = (memberDbr != NULL) ? std::max(maxSeqLen, memberDbr->getMaxSeqLen()) : maxSeqLen;
     size_t memberSplitSize = memoryLimit / MEMBER_SPLIT_MEMORY_DIVISOR;
     size_t pageSize = Util::getPageSize();
-    AlignmentScoring scoring(par, representativeResidues);
+    AlignmentScoring scoring(par, representativeResidues, seqDbr.getDbtype());
     unsigned int swMode = Alignment::initSWMode(par.alignmentMode, par.covThr, par.seqIdThr);
     const std::string acceptedFile = par.db3 + "_accepted." + SSTR(rank);
     FILE *acceptedHandle = FileUtil::openAndDelete(acceptedFile.c_str(), "w");
