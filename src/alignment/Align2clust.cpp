@@ -15,6 +15,7 @@
 #include "AlignmentSymmetry.h"
 #include "MMseqsNode.h"
 #include "FileUtil.h"
+#include "NucleotideMatrix.h"
 #include <atomic>
 #include <cstdlib>
 #include <thread>
@@ -151,6 +152,16 @@ static void storeAssignedCluster(ClusterAssignment *assignedCluster, size_t sequ
 static void appendAlignmentResult(std::string &alnResultBuffer, char *lineBuffer, const Matcher::result_t &result, bool addBacktrace) {
     size_t len = Matcher::resultToBuffer(lineBuffer, result, addBacktrace);
     alnResultBuffer.append(lineBuffer, len);
+}
+
+// the letters of the nucleotide codes, so that both strands compare alike
+static void copyNucleotides(BaseMatrix *subMat, const char *sequence, size_t length, bool isReverse, std::string &buffer) {
+    NucleotideMatrix *nucleotideMatrix = static_cast<NucleotideMatrix *>(subMat);
+    buffer.resize(length);
+    for (size_t pos = 0; pos < length; pos++) {
+        int residue = subMat->aa2num[static_cast<unsigned char>(sequence[isReverse ? length - 1 - pos : pos])];
+        buffer[pos] = subMat->num2aa[isReverse ? nucleotideMatrix->reverseResidue(residue) : residue];
+    }
 }
 
 // compact when over a quarter of the pool is dead
@@ -310,11 +321,17 @@ static void writeClustering(DBWriter *dbWriter, const std::pair<DBKeyType, DBKey
     }
 }
 
-AlignmentScoring::AlignmentScoring(const Parameters &par, size_t dbResidues)
-    : subMat(new SubstitutionMatrix(par.scoringMatrixFile.values.aminoacid().c_str(), 2.0, 0.0)), fastMatrix(SubstitutionMatrix::createAsciiSubMat(*subMat)),
-      scorePerColThreshold(parsePrecisionLib((par.covMode == Parameters::COV_MODE_BIDIRECTIONAL) ? getCovSeqidQscPercMinDiag() : getCovSeqidQscPercMinDiagTargetCov(),
-                                             par.seqIdThr, par.covThr, 0.98)),
-      evaluer(dbResidues, subMat, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid()) {}
+AlignmentScoring::AlignmentScoring(const Parameters &par, size_t dbResidues, int dbtype)
+    : isNucleotide(Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_NUCLEOTIDES)),
+      subMat(isNucleotide ? new NucleotideMatrix(par.scoringMatrixFile.values.nucleotide().c_str(), 1.0, 0.0)
+                          : new SubstitutionMatrix(par.scoringMatrixFile.values.aminoacid().c_str(), 2.0, 0.0)),
+      fastMatrix(SubstitutionMatrix::createAsciiSubMat(*subMat)),
+      gapOpen(isNucleotide ? par.gapOpen.values.nucleotide() : par.gapOpen.values.aminoacid()),
+      gapExtend(isNucleotide ? par.gapExtend.values.nucleotide() : par.gapExtend.values.aminoacid()),
+      // nucleotides skip the ungapped filter, as in linclust version 1
+      scorePerColThreshold(isNucleotide ? 0.0f : parsePrecisionLib((par.covMode == Parameters::COV_MODE_BIDIRECTIONAL) ? getCovSeqidQscPercMinDiag() : getCovSeqidQscPercMinDiagTargetCov(),
+                                                                   par.seqIdThr, par.covThr, 0.98)),
+      evaluer(dbResidues, subMat, gapOpen, gapExtend) {}
 
 // false if no diagonal can reach the required overlap
 static bool canBeCoveredOnDiagonals(const Parameters &par, int queryLength, int targetLength, int &minDiag, int &maxDiag) {
@@ -755,7 +772,9 @@ bool alignTarget(const Parameters &par, BlockAligner &blockAligner, bool &blockA
         blockAligner.initQuery(&query);
         blockAlignerInitialized = true;
     }
-    int32_t xDrop = (MIN_SIZE * par.gapExtend.values.aminoacid() + par.gapOpen.values.aminoacid());
+    const bool isNucleotide = Parameters::isEqualDbtype(query.getSequenceType(), Parameters::DBTYPE_NUCLEOTIDES);
+    int32_t xDrop = isNucleotide ? (MIN_SIZE * par.gapExtend.values.nucleotide() + par.gapOpen.values.nucleotide())
+                                 : (MIN_SIZE * par.gapExtend.values.aminoacid() + par.gapOpen.values.aminoacid());
     alignmentTrace.stage = AlignmentTrace::GAPPED;
     s_align gappedAlignment = blockAligner.bandedalign(&target, seedQuery, seedTarget,
                                                        gappedBacktrace, xDrop, par.covThr, par.covMode);
@@ -917,7 +936,8 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
  
     DBReader<DBKeyType> *cluDbr = NULL;
     DBReader<DBKeyType> *cluSeqDbr = NULL;
-    if (par.filterCluDBFile.empty() == false) {
+    // the strand of nucleotide cluster members is not known, so their clusters merge unchecked
+    if (par.filterCluDBFile.empty() == false && Parameters::isEqualDbtype(seqDbr->getDbtype(), Parameters::DBTYPE_NUCLEOTIDES) == false) {
         std::string cluIndex = par.filterCluDBFile + ".index";
         cluDbr = new DBReader<DBKeyType>(
             par.filterCluDBFile.c_str(), cluIndex.c_str(), par.threads, 
@@ -936,8 +956,10 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
 
     size_t dbSize = seqDbr->getSize();
 
-    AlignmentScoring scoring(par, seqDbr->getAminoAcidDBSize());
+    AlignmentScoring scoring(par, seqDbr->getAminoAcidDBSize(), seqDbr->getDbtype());
     Debug(Debug::INFO) << "Score per column threshold for filtering: " << scoring.scorePerColThreshold << "\n";
+    const int seqType = scoring.isNucleotide ? Parameters::DBTYPE_NUCLEOTIDES : Parameters::DBTYPE_AMINO_ACIDS;
+    const bool reversePrefilterResult = Parameters::isEqualDbtype(alnDbr.getDbtype(), Parameters::DBTYPE_PREFILTER_REV_RES);
 
     ClusterAssignment *assignedCluster = new(std::nothrow) ClusterAssignment[dbSize];
     Util::checkAllocation(assignedCluster, "Can not allocate assignedCluster memory in Align2Clust");
@@ -986,7 +1008,8 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         return keyBits[key / 64].keysBefore + __builtin_popcountll(keyBits[key / 64].keyMask & ((1ull << (key % 64)) - 1));
     };
 
-    const bool isSwipeEnabled = (par.align2clustAlignerMode != Parameters::ALIGNER_MODE_FARRAR && par.gapOpen.values.aminoacid() >= par.gapExtend.values.aminoacid());
+    const bool isSwipeEnabled = (par.align2clustAlignerMode != Parameters::ALIGNER_MODE_FARRAR && par.gapOpen.values.aminoacid() >= par.gapExtend.values.aminoacid()
+                                 && scoring.isNucleotide == false);
     const bool isTargetSwipeEnabled = isSwipeEnabled && alnWriter == NULL;
     const bool isDeferring = mode == Parameters::SET_COVER && isTargetSwipeEnabled && cluDbr == NULL;
     size_t align2clustResultCount = (mode == Parameters::SET_COVER) ? dbSize : alnDbr.getSize();
@@ -1092,17 +1115,17 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         threadIdx = (unsigned int) omp_get_thread_num();
 #endif
         alignmentThread = threadIdx;
-        Matcher matcher(Parameters::DBTYPE_AMINO_ACIDS, db_maxseqlen, scoring.subMat, &scoring.evaluer,
+        Matcher matcher(seqType, db_maxseqlen, scoring.subMat, &scoring.evaluer,
                        par.compBiasCorrection, par.compBiasCorrectionScale,
-                       par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid(),
+                       scoring.gapOpen, scoring.gapExtend,
                        0.0, par.zdrop);
-        Sequence query(db_maxseqlen, Parameters::DBTYPE_AMINO_ACIDS, scoring.subMat, 0, false, par.compBiasCorrection);
-        Sequence target(db_maxseqlen, Parameters::DBTYPE_AMINO_ACIDS, scoring.subMat, 0, false, par.compBiasCorrection);
-        Sequence element(db_maxseqlen, Parameters::DBTYPE_AMINO_ACIDS, scoring.subMat, 0, false, par.compBiasCorrection);
-        BlockAligner blockAligner(Parameters::DBTYPE_AMINO_ACIDS, db_maxseqlen, scoring.subMat, &scoring.fastMatrix,
+        Sequence query(db_maxseqlen, seqType, scoring.subMat, 0, false, par.compBiasCorrection);
+        Sequence target(db_maxseqlen, seqType, scoring.subMat, 0, false, par.compBiasCorrection);
+        Sequence element(db_maxseqlen, seqType, scoring.subMat, 0, false, par.compBiasCorrection);
+        BlockAligner blockAligner(seqType, db_maxseqlen, scoring.subMat, &scoring.fastMatrix,
                                  &scoring.evaluer, par.compBiasCorrection, par.compBiasCorrectionScale,
-                                 -par.gapOpen.values.aminoacid(), -par.gapExtend.values.aminoacid());
-        std::vector<std::pair<size_t, unsigned short>> targetsWithDiagonal;
+                                 -scoring.gapOpen, -scoring.gapExtend);
+        std::vector<std::pair<size_t, hit_t>> targetsWithDiagonal;
         targetsWithDiagonal.reserve(1000);
         SwipeBatch swipeMembers(par, scoring.subMat, scoring.evaluer, db_maxseqlen);
         SwipeTargets swipeTargets(par, scoring.subMat, scoring.evaluer);
@@ -1114,6 +1137,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         std::vector<size_t> repResults;
         std::string querySeqBuffer;
         querySeqBuffer.reserve(db_maxseqlen + 1);
+        std::string targetSeqBuffer;
 
         // reps sharing the lanes, in loop order
         std::vector<ClusterResult> pendingResults;
@@ -1280,7 +1304,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 hit_t hit = QueryMatcher::parsePrefilterHit(alignmentData);
                 size_t targetId = getSeqId(hit.seqId);
                 if (mode == Parameters::SET_COVER || loadAssignedCluster(assignedCluster, targetId) == DB_LOCAL_ID_INVALID) {
-                    targetsWithDiagonal.push_back(std::make_pair(targetId, hit.diagonal));
+                    targetsWithDiagonal.push_back(std::make_pair(targetId, hit));
                 }
                 alignmentData = Util::skipLine(alignmentData);
                 prefSize++;
@@ -1291,7 +1315,11 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
             size_t queryLength = seqDbr->getSeqLen(queryId);
             // no copy when the only target is the rep itself
             if (targetsWithDiagonal.size() > 1 || (targetsWithDiagonal.empty() == false && targetsWithDiagonal[0].first != queryId)) {
-                querySeqBuffer.assign(seqDbr->getData(queryId, threadIdx), queryLength);
+                if (scoring.isNucleotide) {
+                    copyNucleotides(scoring.subMat, seqDbr->getData(queryId, threadIdx), queryLength, false, querySeqBuffer);
+                } else {
+                    querySeqBuffer.assign(seqDbr->getData(queryId, threadIdx), queryLength);
+                }
                 query.mapSequence(queryId, queryKey, querySeqBuffer.c_str(), queryLength);
                 blockAligner.setQuery(&query);
             }
@@ -1328,12 +1356,25 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                     continue;
                 }
 
-                char *targetSequence = seqDbr->getData(targetId, threadIdx);
+                const char *targetSequence = seqDbr->getData(targetId, threadIdx);
                 size_t targetLength = seqDbr->getSeqLen(targetId);
+                unsigned short diagonal = targetsWithDiagonal[targetIdx].second.diagonal;
+                const bool isReverse = reversePrefilterResult && targetsWithDiagonal[targetIdx].second.prefScore < 0;
+                if (scoring.isNucleotide) {
+                    copyNucleotides(scoring.subMat, targetSequence, targetLength, isReverse, targetSeqBuffer);
+                    targetSequence = targetSeqBuffer.c_str();
+                }
+                // the diagonal of a reverse hit is that of the reverse complemented query
+                if (isReverse) {
+                    diagonal = static_cast<unsigned short>(queryLength - targetLength - diagonal);
+                }
                 target.mapSequence(targetId, targetKey, targetSequence, targetLength);
-                unsigned short diagonal = targetsWithDiagonal[targetIdx].second;
                 bool isAccepted = alignTarget(par, blockAligner, blockAlignerInitialized, query, target, scoring.scorePerColThreshold, diagonal, assignedCluster, targetId,
                                               includeAlignFiles ? &targetResult : NULL, isTargetSwipeEnabled ? &swipeTargets : NULL, swipeSeeds);
+                if (isAccepted && isReverse && includeAlignFiles) {
+                    targetResult.dbStartPos = static_cast<int>(targetLength) - 1 - targetResult.dbStartPos;
+                    targetResult.dbEndPos = static_cast<int>(targetLength) - 1 - targetResult.dbEndPos;
+                }
                 if (isAccepted && memberChecks.isMemberCheckDeferred) {
                     acceptedTargets.push_back(std::make_pair(targetId, diagonal));
                 } else if (isAccepted && cluDbr != NULL) {

@@ -42,14 +42,12 @@ int linclust(int argc, const char **argv, const Command& command) {
     par.filenames.push_back(tmpDir);
 
     const int dbType = FileUtil::parseDbType(par.db1.c_str());
-    if (Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES) && par.linclustVersion == Parameters::LINCLUST_VERSION2) {
-        if (par.PARAM_LINCLUST_VERSION.wasSet) {
-            Debug(Debug::WARNING) << "--linclust-version 2 does not support nucleotide databases; using --linclust-version 1.\n";
-        }
+    const bool isNucleotide = Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES);
+    if (isNucleotide && par.PARAM_LINCLUST_VERSION.wasSet == false) {
         par.linclustVersion = Parameters::LINCLUST_VERSION1;
     }
     if (par.PARAM_CLUST_HASH.wasSet == false) {
-        par.clustHash = (par.linclustVersion == Parameters::LINCLUST_VERSION2);
+        par.clustHash = (par.linclustVersion == Parameters::LINCLUST_VERSION2 && isNucleotide == false);
     }
 
     CommandCaller cmd;
@@ -64,8 +62,8 @@ int linclust(int argc, const char **argv, const Command& command) {
     // Optionally switch to profile-consensus representatives after clustering.
     // This reuses the representative-to-member alignments, so force their creation.
     const bool writeAlnFiles = par.PARAM_INCLUDE_ALIGN_FILES.wasSet;
-    if (par.switchConsensusRep && par.linclustVersion != Parameters::LINCLUST_VERSION2) {
-        Debug(Debug::WARNING) << "--switch-consensus-rep requires --linclust-version 2; ignoring.\n";
+    if (par.switchConsensusRep && (par.linclustVersion != Parameters::LINCLUST_VERSION2 || isNucleotide)) {
+        Debug(Debug::WARNING) << "--switch-consensus-rep requires --linclust-version 2 on amino acid databases; ignoring.\n";
         par.switchConsensusRep = false;
     }
     if (par.alignerMode != Parameters::ALIGNER_MODE_FARRAR && par.linclustVersion == Parameters::LINCLUST_VERSION2) {
@@ -163,9 +161,9 @@ int linclust(int argc, const char **argv, const Command& command) {
         EXIT(EXIT_FAILURE);
     }
 
-    if (isLinclust2 && Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_AMINO_ACIDS) == false) {
-        Debug(Debug::ERROR) << "linclust version 2 clusters amino acid databases only. "
-                            << "Use --linclust-version 1 for nucleotide or profile input.\n";
+    if (isLinclust2 && Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_AMINO_ACIDS) == false && isNucleotide == false) {
+        Debug(Debug::ERROR) << "linclust version 2 clusters amino acid and nucleotide databases only. "
+                            << "Use --linclust-version 1 for profile input.\n";
         EXIT(EXIT_FAILURE);
     }
 

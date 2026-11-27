@@ -46,13 +46,16 @@ struct SetCoverComparator {
 typedef std::atomic<DBLocalId> ClusterAssignment;
 
 struct AlignmentScoring {
+    bool isNucleotide;
     BaseMatrix *subMat;
     SubstitutionMatrix::FastMatrix fastMatrix;
+    int gapOpen;
+    int gapExtend;
     // min ungapped score per column for a gapped alignment
     float scorePerColThreshold;
     EvalueComputation evaluer;
 
-    AlignmentScoring(const Parameters &par, size_t dbResidues);
+    AlignmentScoring(const Parameters &par, size_t dbResidues, int dbtype);
 
     ~AlignmentScoring() {
         delete[] fastMatrix.matrix;
