@@ -756,8 +756,8 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         if (MMseqsNode::isMaster()) {
             Debug(Debug::INFO) << "Keeping the read sequences in --local-tmp " << par.localTmp << " instead of the shared temporary folder\n";
         }
-        // one spool per thread, writes to one ext4 inode serialize
-        FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + threadCnt);
+        // one spool per thread next to its input file, writes to one ext4 inode serialize
+        FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + 2 * threadCnt);
         spoolFiles.assign(threadCnt, par.localTmp + "/" + FileUtil::baseName(dataFile) + "_sent_sequences." + SSTR(MMseqsNode::rank) + ".XXXXXX");
         spoolHandles.assign(threadCnt, NULL);
         for (size_t i = 0; i < spoolFiles.size(); i++) {

@@ -3142,14 +3142,15 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
             hashRangePairBounds[hashRange] = (needed.rowOffsets[hashRange + 1] - needed.rowOffsets[hashRange]) * CHAR_BIT / std::max(1u, keySplit.idBits) * exchange.maxRepSeqCount;
             pairBound += hashRangePairBounds[hashRange];
         }
-        // read the next reps while collecting pairs if their buffer adds no rep split, the marks of extracting again come first
+        // read the next reps while collecting pairs if their buffer fits next to the pairs and adds no rep split, the marks of extracting again come first
         bool isNextRepRead = order + 1 < keySplitOrder.size() && keySplitOrder[order + 1].first != 2;
         if (isNextRepRead) {
             std::vector<std::vector<size_t> > nextOffsets;
             size_t nextSize = readKeySplitAnswerOffsets(pref, repParts, punches, nextOwnKeySplit, nextOffsets);
             size_t repSplitLimit = getSplitPairLimit(usedMemory);
             size_t readAheadLimit = getSplitPairLimit(usedMemory + nextSize);
-            isNextRepRead = (pairBound + readAheadLimit - 1) / readAheadLimit == (pairBound + repSplitLimit - 1) / repSplitLimit;
+            isNextRepRead = usedMemory + nextSize + 2 * readAheadLimit * pairBytes <= exchange.keySplitMemoryLimit
+                            && (pairBound + readAheadLimit - 1) / readAheadLimit == (pairBound + repSplitLimit - 1) / repSplitLimit;
         }
         if (isNextRepRead) {
             nextRepReads = readKeySplitAnswers(pref, repParts, punches, nextOwnKeySplit, nextRepAnswers, nextRepAnswerSize, true, batchReader);

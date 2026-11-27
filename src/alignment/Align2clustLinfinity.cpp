@@ -4019,7 +4019,9 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         bool isTeam = std::this_thread::get_id() == alignThreadId;
         std::unique_lock<TimedMutex> taskLock(receiveMutex, std::try_to_lock);
         if (taskLock.owns_lock() == false) {
-            teamReceiveState = isTeam ? 0 : teamReceiveState;
+            if (isTeam) {
+                teamReceiveState = 0;
+            }
             return false;
         }
         Timer receiveTimer;
