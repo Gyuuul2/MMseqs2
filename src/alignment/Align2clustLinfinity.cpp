@@ -3756,6 +3756,10 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     size_t servedBehindSize = 0;
     // own blocks that a load touched, under sourceMutex
     std::vector<bool> isOwnBlockTouched(blockKeyOffsets.size() - 1, false);
+    // next key of each copy in progress, under sourceMutex
+    std::vector<size_t> copyKeyBegins;
+    // first key from this node of each node's newest fetch, the next fetch sweeps from about there, under serviceMutex
+    std::vector<size_t> fetchKeyBegins(nodes, SIZE_MAX);
     size_t receivedSize = 0;
     Timer serviceTimer;
     size_t requestCount = 0;
@@ -3763,6 +3767,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     // copy or pack the entries of keys, assigned keys get zeros
     const auto copyEntries = [&](const DBKeyType *keys, size_t keyCount, const size_t *offsets, char *data, std::vector<DBKeyType> *rawKeys, size_t maxLoadSize) {
         size_t loadRange = SIZE_MAX;
+        size_t copyKeyBegin = SIZE_MAX;
         for (size_t first = 0; first < keyCount;) {
             const size_t loadFirst = first;
             // with the block cache a small load reads one block
@@ -3775,6 +3780,24 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 loadSize += entrySize;
             }
             std::lock_guard<TimedMutex> sourceLock(sourceMutex);
+            if (copyKeyBegin == SIZE_MAX) {
+                copyKeyBegins.push_back(keys[loadFirst]);
+            } else {
+                *std::find(copyKeyBegins.begin(), copyKeyBegins.end(), copyKeyBegin) = keys[loadFirst];
+            }
+            copyKeyBegin = keys[loadFirst];
+            // keys still to load ascend in each copy and fetch
+            size_t freeKeyEnd = *std::min_element(copyKeyBegins.begin(), copyKeyBegins.end());
+            {
+                std::lock_guard<TimedMutex> lock(serviceMutex);
+                freeKeyEnd = std::min(freeKeyEnd, *std::min_element(fetchKeyBegins.begin(), fetchKeyBegins.end()));
+                for (size_t i = 0; i < ownKeyFetches.size(); i++) {
+                    const FetchedSequences &queued = *ownKeyFetches[i];
+                    if (queued.ownKeyCopyEnd < queued.fetchSourceKeyOffsets[rank + 1]) {
+                        freeKeyEnd = std::min(freeKeyEnd, static_cast<size_t>(queued.keys[queued.ownKeyCopyEnd]));
+                    }
+                }
+            }
             loadKeys.clear();
             for (size_t i = loadFirst; i < first; i++) {
                 if (isAssigned(keys[i]) == false) {
@@ -3787,7 +3810,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                     isOwnBlockTouched[touchedBlock] = true;
                 }
             }
-            seqDbr.loadData(loadKeys);
+            seqDbr.loadData(loadKeys, freeKeyEnd);
             for (int thread = 0; thread < par.threads; thread++) {
                 threadRawEntries[thread].clear();
             }
@@ -3826,6 +3849,10 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                     rawKeys->push_back(keys[threadRawEntries[thread][j]]);
                 }
             }
+        }
+        if (copyKeyBegin != SIZE_MAX) {
+            std::lock_guard<TimedMutex> sourceLock(sourceMutex);
+            copyKeyBegins.erase(std::find(copyKeyBegins.begin(), copyKeyBegins.end(), copyKeyBegin));
         }
     };
 
@@ -4379,6 +4406,10 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                     }
                     requester.pieces.resize(keptPieces);
                     requester.isDone = isLast && received == count;
+                    if (requester.isDone) {
+                        std::lock_guard<TimedMutex> lock(serviceMutex);
+                        fetchKeyBegins[node] = SIZE_MAX;
+                    }
                 }
             }
             // one piece of the next open request
@@ -4394,6 +4425,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 size_t codeBegin = requester.openRequests[request + 2];
                 size_t codeEnd = requester.openRequests[request + 3];
                 if (codeBegin == codeEnd) {
+                    std::lock_guard<TimedMutex> lock(serviceMutex);
+                    fetchKeyBegins[node] = SIZE_MAX;
                     requester.servedCount++;
                     continue;
                 }
@@ -4481,6 +4514,10 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                         bits |= static_cast<unsigned char>(requestOffsets[j + 1] == requestOffsets[j]) << (j % 8);
                     }
                     servedFileData[pieceOffset + byte] = static_cast<char>(bits);
+                }
+                if (requester.piece == 0 && keyCount > 0) {
+                    std::lock_guard<TimedMutex> lock(serviceMutex);
+                    fetchKeyBegins[node] = keys[0];
                 }
                 rawKeys.clear();
                 copyEntries(keys, keyCount, requestOffsets.data(), servedFileData.data() + pieceOffset, &rawKeys, BatchReader::MAX_READ_REQUEST_SIZE);
@@ -4864,6 +4901,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 selected.acceptedSize = acceptedSize;
                 handedOffFetches.push_back(&selected);
                 ownKeyFetches.push_back(&selected);
+                size_t ownKey = selected.fetchSourceKeyOffsets[rank];
+                fetchKeyBegins[rank] = (ownKey < selected.fetchSourceKeyOffsets[rank + 1]) ? static_cast<size_t>(selected.keys[ownKey]) : SIZE_MAX;
                 ioWork++;
             }
             serviceCondition.notify_all();
@@ -5509,6 +5548,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         {
             std::lock_guard<TimedMutex> lock(serviceMutex);
             isAligningDone = true;
+            fetchKeyBegins[rank] = SIZE_MAX;
             ioWork++;
         }
         serviceCondition.notify_all();
