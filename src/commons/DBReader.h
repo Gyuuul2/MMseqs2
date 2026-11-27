@@ -312,6 +312,7 @@ public:
     int writeLoadedData(const std::vector<int> &fds);
     // false unless the cache holds [offset, offset + size)
     bool copyCachedBlockData(size_t block, size_t offset, size_t size, char *data) const;
+    bool isCachedBlock(size_t block) const { return cachedBlocks.find(block) != cachedBlocks.end(); }
 
     // linfinity headers
     size_t getNamesSize(size_t keyBegin, size_t keyEnd);

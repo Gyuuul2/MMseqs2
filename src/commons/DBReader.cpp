@@ -1264,9 +1264,8 @@ template <typename T> bool DBReader<T>::prepareBufferToLoad(EntryReadBuffer &buf
         size_t block = SIZE_MAX;
         bool isCached = false;
         for (size_t i = 0; i < keys->size(); i++) {
-            size_t keyBlock = getKeyBlock((*keys)[i]);
-            if (keyBlock != block) {
-                block = keyBlock;
+            if (block == SIZE_MAX || (*keys)[i] < blockKeyOffsets[block] || (*keys)[i] >= blockKeyOffsets[block + 1]) {
+                block = getKeyBlock((*keys)[i]);
                 isCached = cachedBlocks.count(block) > 0;
                 if (isCached == false) {
                     readRequests.clear();
@@ -1307,8 +1306,12 @@ template <typename T> bool DBReader<T>::prepareBufferToLoad(EntryReadBuffer &buf
             bytes = planKeyReadRequests(*keysToRead, readRequests, requestFirstKeys);
             keyReadSize += bytes;
             if (localBlocks.empty() == false) {
+                size_t block = SIZE_MAX;
                 for (size_t i = 0; i < readRequests.size(); i++) {
-                    localKeyReadSize += localBlocks[getKeyBlock(requestFirstKeys[i])] ? readRequests[i].bytesToRead : 0;
+                    if (block == SIZE_MAX || requestFirstKeys[i] < blockKeyOffsets[block] || requestFirstKeys[i] >= blockKeyOffsets[block + 1]) {
+                        block = getKeyBlock(requestFirstKeys[i]);
+                    }
+                    localKeyReadSize += localBlocks[block] ? readRequests[i].bytesToRead : 0;
                 }
             }
         } else {

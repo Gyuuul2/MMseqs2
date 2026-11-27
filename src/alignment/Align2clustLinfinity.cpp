@@ -16,6 +16,7 @@
 #include <thread>
 #include <ctime>
 #include <mutex>
+#include <shared_mutex>
 #include <condition_variable>
 #include <algorithm>
 #include <functional>
@@ -3746,8 +3747,9 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     bool isWaitingForMaster = false;
     // one load of seqDbr at a time
     TimedMutex sourceMutex;
+    // shared by copies from cached blocks outside sourceMutex, exclusive by a load
+    std::shared_timed_mutex cachedBlockMutex;
     std::vector<DBKeyType> loadKeys;
-    std::vector<std::vector<size_t> > threadRawEntries(par.threads);
     size_t servedFileCount = 0;
     size_t servedSize = 0;
     size_t servedEntrySize = 0;
@@ -3768,6 +3770,11 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     const auto copyEntries = [&](const DBKeyType *keys, size_t keyCount, const size_t *offsets, char *data, std::vector<DBKeyType> *rawKeys, size_t maxLoadSize) {
         size_t loadRange = SIZE_MAX;
         size_t copyKeyBegin = SIZE_MAX;
+        int copyThreads = 1;
+#ifdef OPENMP
+        copyThreads = omp_get_max_threads();
+#endif
+        std::vector<std::vector<size_t> > threadRawEntries(copyThreads);
         for (size_t first = 0; first < keyCount;) {
             const size_t loadFirst = first;
             // with the block cache a small load reads one block
@@ -3779,25 +3786,13 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 }
                 loadSize += entrySize;
             }
-            std::lock_guard<TimedMutex> sourceLock(sourceMutex);
+            std::unique_lock<TimedMutex> sourceLock(sourceMutex);
             if (copyKeyBegin == SIZE_MAX) {
                 copyKeyBegins.push_back(keys[loadFirst]);
             } else {
                 *std::find(copyKeyBegins.begin(), copyKeyBegins.end(), copyKeyBegin) = keys[loadFirst];
             }
             copyKeyBegin = keys[loadFirst];
-            // keys still to load ascend in each copy and fetch
-            size_t freeKeyEnd = *std::min_element(copyKeyBegins.begin(), copyKeyBegins.end());
-            {
-                std::lock_guard<TimedMutex> lock(serviceMutex);
-                freeKeyEnd = std::min(freeKeyEnd, *std::min_element(fetchKeyBegins.begin(), fetchKeyBegins.end()));
-                for (size_t i = 0; i < ownKeyFetches.size(); i++) {
-                    const FetchedSequences &queued = *ownKeyFetches[i];
-                    if (queued.ownKeyCopyEnd < queued.fetchSourceKeyOffsets[rank + 1]) {
-                        freeKeyEnd = std::min(freeKeyEnd, static_cast<size_t>(queued.keys[queued.ownKeyCopyEnd]));
-                    }
-                }
-            }
             loadKeys.clear();
             for (size_t i = loadFirst; i < first; i++) {
                 if (isAssigned(keys[i]) == false) {
@@ -3805,19 +3800,38 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 }
             }
             size_t touchedBlock = SIZE_MAX;
+            bool isCached = true;
             for (size_t i = 0; i < loadKeys.size(); i++) {
+                size_t block = touchedBlock;
                 if (getKeyAlignNode(seqDbr, loadKeys[i], &touchedBlock) == rank) {
                     isOwnBlockTouched[touchedBlock] = true;
                 }
+                isCached = isCached && (touchedBlock == block || seqDbr.isCachedBlock(touchedBlock));
             }
-            seqDbr.loadData(loadKeys, freeKeyEnd);
-            for (int thread = 0; thread < par.threads; thread++) {
+            // cached keys need no load, cached blocks are freed only by a load
+            std::shared_lock<std::shared_timed_mutex> cachedCopyLock(cachedBlockMutex, std::defer_lock);
+            if (isCached) {
+                cachedCopyLock.lock();
+                sourceLock.unlock();
+            } else {
+                // keys still to load ascend in each copy and fetch
+                size_t freeKeyEnd = *std::min_element(copyKeyBegins.begin(), copyKeyBegins.end());
+                {
+                    std::lock_guard<TimedMutex> lock(serviceMutex);
+                    freeKeyEnd = std::min(freeKeyEnd, *std::min_element(fetchKeyBegins.begin(), fetchKeyBegins.end()));
+                    for (size_t i = 0; i < ownKeyFetches.size(); i++) {
+                        const FetchedSequences &queued = *ownKeyFetches[i];
+                        if (queued.ownKeyCopyEnd < queued.fetchSourceKeyOffsets[rank + 1]) {
+                            freeKeyEnd = std::min(freeKeyEnd, static_cast<size_t>(queued.keys[queued.ownKeyCopyEnd]));
+                        }
+                    }
+                }
+                std::lock_guard<std::shared_timed_mutex> loadLock(cachedBlockMutex);
+                seqDbr.loadData(loadKeys, freeKeyEnd);
+            }
+            for (size_t thread = 0; thread < threadRawEntries.size(); thread++) {
                 threadRawEntries[thread].clear();
             }
-            int copyThreads = 1;
-#ifdef OPENMP
-            copyThreads = omp_get_max_threads();
-#endif
 #pragma omp parallel num_threads(copyThreads)
             {
                 unsigned int thread_idx = 0;
@@ -3844,7 +3858,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 }
             }
             // static parts of the threads follow in key order
-            for (int thread = 0; rawKeys != NULL && thread < par.threads; thread++) {
+            for (size_t thread = 0; rawKeys != NULL && thread < threadRawEntries.size(); thread++) {
                 for (size_t j = 0; j < threadRawEntries[thread].size(); j++) {
                     rawKeys->push_back(keys[threadRawEntries[thread][j]]);
                 }
