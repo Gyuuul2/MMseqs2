@@ -331,6 +331,10 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                         size_t revSeqHash = BIT_CLEAR(hashUInt64(Util::hash(revSequence.data(), seq.L), par.hashShift), 63);
                         seqHash = BIT_CLEAR(seqHash, 63);
                         seqHash = (revSeqHash < seqHash) ? revSeqHash : BIT_SET(seqHash, 63);
+                        // linfinity: no strand bit, and the top bits cut the hash ranges
+                        if (isLinfinity) {
+                            seqHash = hashUInt64(BIT_CLEAR(seqHash, 63), par.hashShift);
+                        }
                     }
                 }
                 if(masker != NULL){
@@ -2241,7 +2245,7 @@ int kmermatcherInner(Parameters& par, DBReader<DBKeyType>& seqDbr) {
     float kmersPerSequenceScale = (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES)) ?
                                         par.kmersPerSequenceScale.values.nucleotide() : par.kmersPerSequenceScale.values.aminoacid();
     if (isLinfinity) {
-        kmermatcherLinfinity<T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit);
+        kmermatcherLinfinity<T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, kmersPerSequenceScale);
         MMseqsNode::writeNodeLog(par.db2);
     } else {
         size_t totalKmers = computeKmerCount(seqDbr, par.kmerSize, par.kmersPerSequence, kmersPerSequenceScale);
@@ -2484,6 +2488,10 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
         par.includeCountTable = false;
         par.countTableIteration = 0;
         par.kmerPosFilter = false;
+        if (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES) && par.kmerSize > 31) {
+            Debug(Debug::ERROR) << "The k-mer size " << par.kmerSize << " is not valid for nucleotide linfinity databases, use -k 31 or less\n";
+            EXIT(EXIT_FAILURE);
+        }
     }
 
     const bool withoutDiagonal = isLinfinity || (par.linclustVersion == Parameters::LINCLUST_VERSION2 && Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS));
@@ -3134,6 +3142,12 @@ template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_AMIN
 template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, int, false, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
 template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, int, true, int, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
 template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, int, false, int, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, short, true, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, short, false, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, int, true, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, int, false, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, int, true, int, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, int, false, int, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
 
 template KmerPosition<short, true> *initKmerPositionMemory(size_t size);
 template KmerPosition<short, false> *initKmerPositionMemory(size_t size);
