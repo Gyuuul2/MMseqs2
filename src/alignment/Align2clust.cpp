@@ -1642,10 +1642,6 @@ int align2clust(int argc, const char **argv, const Command &command) {
             }
             par.includeAlignFiles = false;
         }
-        // nucleotide clusters of the last iteration merge without the member check
-        if (Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES)) {
-            par.filterCluDBFile.clear();
-        }
         par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
         return align2clustLinfinity(par);
     }

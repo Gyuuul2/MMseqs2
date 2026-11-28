@@ -2228,19 +2228,25 @@ struct MemberAligners {
     Matcher matcher;
     SwipeBatch swipeMembers;
     SwipeTargets memberTargets;
+    NucleotideAligners *nucleotideAligners;
     MemberChecks memberChecks;
 
     MemberAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen, bool isSwipeEnabled)
-        : query(maxSeqLen, Parameters::DBTYPE_AMINO_ACIDS, scoring.subMat, 0, false, par.compBiasCorrection),
-          element(maxSeqLen, Parameters::DBTYPE_AMINO_ACIDS, scoring.subMat, 0, false, par.compBiasCorrection),
-          blockAligner(Parameters::DBTYPE_AMINO_ACIDS, maxSeqLen, scoring.subMat, &scoring.fastMatrix,
+        : query(maxSeqLen, scoring.isNucleotide ? Parameters::DBTYPE_NUCLEOTIDES : Parameters::DBTYPE_AMINO_ACIDS, scoring.subMat, 0, false, par.compBiasCorrection),
+          element(maxSeqLen, scoring.isNucleotide ? Parameters::DBTYPE_NUCLEOTIDES : Parameters::DBTYPE_AMINO_ACIDS, scoring.subMat, 0, false, par.compBiasCorrection),
+          blockAligner(scoring.isNucleotide ? Parameters::DBTYPE_NUCLEOTIDES : Parameters::DBTYPE_AMINO_ACIDS, maxSeqLen, scoring.subMat, &scoring.fastMatrix,
                        &scoring.evaluer, par.compBiasCorrection, par.compBiasCorrectionScale,
-                       -par.gapOpen.values.aminoacid(), -par.gapExtend.values.aminoacid()),
-          matcher(Parameters::DBTYPE_AMINO_ACIDS, maxSeqLen, scoring.subMat, &scoring.evaluer, par.compBiasCorrection, par.compBiasCorrectionScale,
-                  par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid(), 0.0, par.zdrop),
+                       -scoring.gapOpen, -scoring.gapExtend),
+          matcher(scoring.isNucleotide ? Parameters::DBTYPE_NUCLEOTIDES : Parameters::DBTYPE_AMINO_ACIDS, maxSeqLen, scoring.subMat, &scoring.evaluer,
+                  par.compBiasCorrection, par.compBiasCorrectionScale, scoring.gapOpen, scoring.gapExtend, 0.0, par.zdrop),
           swipeMembers(par, scoring.subMat, scoring.evaluer, maxSeqLen),
-          memberTargets(par, scoring.subMat, scoring.evaluer),
-          memberChecks(isSwipeEnabled ? &swipeMembers : NULL, true, isSwipeEnabled ? &memberTargets : NULL) {}
+          memberTargets(par, scoring.subMat, scoring.evaluer, scoring.isNucleotide),
+          nucleotideAligners(scoring.isNucleotide ? new NucleotideAligners(par, scoring, maxSeqLen, 2) : NULL),
+          memberChecks(isSwipeEnabled ? &swipeMembers : NULL, true, isSwipeEnabled ? &memberTargets : NULL, nucleotideAligners) {}
+
+    ~MemberAligners() {
+        delete nucleotideAligners;
+    }
 };
 
 // lane outsiders are among the first and last 3 by (-length difference, position)
@@ -5268,6 +5274,9 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                         alignMemberChecksSwipe(par, aligners.blockAligner, aligners.matcher, aligners.query, aligners.element, memberDbr, swMode, thread_idx, aligners.memberChecks, repMemberCheckOffsets, repKeys, mapRep);
                     } else if (aligners.memberChecks.checkCount > 0) {
                         mapRep(aligners.query, aligners.blockAligner, repKeys[0]);
+                        if (aligners.nucleotideAligners != NULL) {
+                            aligners.nucleotideAligners->mapQuery(aligners.query, aligners.blockAligner);
+                        }
                         bool matcherInitialized = false;
                         alignClusterMembers(par, aligners.blockAligner, aligners.matcher, matcherInitialized, aligners.query, aligners.element, memberDbr, swMode, thread_idx, false, NULL, aligners.memberChecks);
                     }
