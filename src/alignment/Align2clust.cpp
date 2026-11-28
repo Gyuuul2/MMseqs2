@@ -818,8 +818,7 @@ bool alignTarget(const Parameters &par, BlockAligner &blockAligner, bool &blockA
         blockAlignerInitialized = true;
     }
     const bool isNucleotide = Parameters::isEqualDbtype(query.getSequenceType(), Parameters::DBTYPE_NUCLEOTIDES);
-    // the cost of a gap of MIN_SIZE + 1 as for proteins, nucleotide gaps cost open + k * extend
-    int32_t xDrop = isNucleotide ? ((MIN_SIZE + 1) * par.gapExtend.values.nucleotide() + par.gapOpen.values.nucleotide())
+    int32_t xDrop = isNucleotide ? computeNucleotideXDrop(*blockAligner.getEvaluer())
                                  : (MIN_SIZE * par.gapExtend.values.aminoacid() + par.gapOpen.values.aminoacid());
     alignmentTrace.stage = AlignmentTrace::GAPPED;
     s_align gappedAlignment = blockAligner.bandedalign(&target, seedQuery, seedTarget,

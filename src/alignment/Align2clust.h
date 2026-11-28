@@ -149,6 +149,11 @@ struct SwipeBatch {
     }
 };
 
+// the final X-drop of blastn, 100 bits
+inline int computeNucleotideXDrop(EvalueComputation &evaluer) {
+    return static_cast<int>(std::ceil(100 * std::log(2.0) / evaluer.getLambda()));
+}
+
 // SWIPE target extensions
 struct SwipeTargets {
     SwipeExtender extender;
@@ -182,12 +187,12 @@ struct SwipeTargets {
     // twice one past the longest gap within the X-drop
     int bandSide;
 
-    // the first extend is part of open; nucleotides use the final X-drop of blastn, 100 bits
+    // the first extend is part of open
     SwipeTargets(const Parameters &par, BaseMatrix *subMat, EvalueComputation &evaluer, bool isNucleotide = false)
         : extender(subMat, isNucleotide ? par.gapOpen.values.nucleotide() + par.gapExtend.values.nucleotide() : par.gapOpen.values.aminoacid(),
                    isNucleotide ? par.gapExtend.values.nucleotide() : par.gapExtend.values.aminoacid()),
           evaluer(evaluer), repKey(0), isQueryInitialized(false), queryId(0), targetPairs(0), isReverseQueryInitialized(false), reverseQueryId(0),
-          xDrop(isNucleotide ? static_cast<int>(std::ceil(100 * std::log(2.0) / evaluer.getLambda()))
+          xDrop(isNucleotide ? computeNucleotideXDrop(evaluer)
                              : (MIN_SIZE * par.gapExtend.values.aminoacid() + par.gapOpen.values.aminoacid())),
           bandSide(isNucleotide ? 2 * ((xDrop - par.gapOpen.values.nucleotide()) / par.gapExtend.values.nucleotide() + 1) : 2 * (MIN_SIZE + 2)) {}
 
