@@ -1103,7 +1103,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                                  && scoring.isNucleotide == false);
     // nucleotides extend in the lanes without the forward pass
     const bool isTargetSwipeEnabled = (isSwipeEnabled || (scoring.isNucleotide && par.align2clustAlignerMode != Parameters::ALIGNER_MODE_FARRAR)) && alnWriter == NULL;
-    const bool isDeferring = mode == Parameters::SET_COVER && isSwipeEnabled && isTargetSwipeEnabled && cluDbr == NULL;
+    const bool isDeferring = mode == Parameters::SET_COVER && isTargetSwipeEnabled && cluDbr == NULL;
     size_t align2clustResultCount = (mode == Parameters::SET_COVER) ? dbSize : alnDbr.getSize();
     size_t deferredLimit = 0;
     size_t reorderCapacityChosen = computeReorderCapacity(par, dbSize, mode, align2clustResultCount, (keyBits != NULL) ? keyWords * sizeof(KeyBits) : 0, isDeferring, deferredLimit);
@@ -1345,11 +1345,20 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
             for (ClusterResult &result : pendingResults) {
                 DBKeyType repKey = seqDbr->getDbKey(result.representativeId);
                 mapRep(query, blockAligner, repKey);
+                if (scoring.isNucleotide) {
+                    nucleotideAligners->mapQuery(query, blockAligner);
+                }
                 swipeTargets.startRep(repKey);
                 for (const SwipeSeed &seed : result.swipeSeeds) {
                     if (loadAssignedCluster(assignedCluster, seed.targetId) == DB_LOCAL_ID_INVALID) {
-                        target.mapSequence(seed.targetId, seqDbr->getDbKey(seed.targetId), seqDbr->getData(seed.targetId, threadIdx), seqDbr->getSeqLen(seed.targetId));
-                        swipeTargets.addTarget(query, blockAligner.getQueryCompBias(), target, target.getDbKey(), seed.seedQuery, seed.seedTarget);
+                        const char *targetSequence = seqDbr->getData(seed.targetId, threadIdx);
+                        size_t targetLength = seqDbr->getSeqLen(seed.targetId);
+                        if (scoring.isNucleotide) {
+                            copyNucleotides(scoring.subMat, targetSequence, targetLength, false, targetSeqBuffer);
+                            targetSequence = targetSeqBuffer.c_str();
+                        }
+                        target.mapSequence(seed.targetId, seqDbr->getDbKey(seed.targetId), targetSequence, targetLength);
+                        addSeedTarget(swipeTargets, nucleotideAligners, query, blockAligner, target, target.getDbKey(), seed);
                     }
                 }
                 acceptedTargetOffsets.push_back(acceptedTargets.size());
@@ -1475,10 +1484,14 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                     // the prefilter diagonal is that of the reverse complemented rep
                     nucleotideAligners->mapReverseQuery(query);
                     swipeTargets.swapStrand();
+                    size_t seedCount = (swipeSeeds != NULL) ? swipeSeeds->size() : 0;
                     isAccepted = alignTarget(par, nucleotideAligners->reverseBlockAligner, nucleotideAligners->reverseBlockAlignerInitialized, nucleotideAligners->reverseQuery, target,
                                              scoring.scorePerColThreshold, diagonal, assignedCluster, targetId, includeAlignFiles ? &targetResult : NULL,
-                                             isTargetSwipeEnabled ? &swipeTargets : NULL, NULL);
+                                             isTargetSwipeEnabled ? &swipeTargets : NULL, swipeSeeds);
                     swipeTargets.swapStrand();
+                    if (swipeSeeds != NULL && swipeSeeds->size() > seedCount) {
+                        swipeSeeds->back().seedQuery = -swipeSeeds->back().seedQuery;
+                    }
                     if (isAccepted && includeAlignFiles) {
                         std::swap(targetResult.dbStartPos, targetResult.dbEndPos);
                     }
