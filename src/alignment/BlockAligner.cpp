@@ -28,7 +28,8 @@ BlockAligner::BlockAligner(
     int8_t gapOpen, int8_t gapExtend
 ) : 
     maxSequenceLength(maxSequenceLength),
-    gaps({gapOpen, gapExtend}),
+    // block aligner counts the first extend in open; nucleotide gaps cost open + k * extend as in ksw2 and the e-value statistics
+    gaps({static_cast<int8_t>(Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_NUCLEOTIDES) ? gapOpen + gapExtend : gapOpen), gapExtend}),
     compBiasCorrection(compBiasCorrection),
     compBiasCorrectionScale(compBiasCorrectionScale),
     dbtype(dbtype),
