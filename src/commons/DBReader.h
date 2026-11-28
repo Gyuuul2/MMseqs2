@@ -287,16 +287,26 @@ public:
     void loadData(size_t keyBegin, size_t keyEnd);
     void prefetchData(size_t keyBegin, size_t keyEnd);
     void startLoadData(size_t keyBegin, size_t keyEnd, size_t readSize);
-    // returns the end of the keys read so far
+    // end of the keys read so far
     size_t waitForLoadedData();
     size_t getPrefetchBufferSize(size_t keyBegin, size_t keyEnd);
-    void loadData(const std::vector<DBKeyType> &keys);
+    // may free cached blocks below freeKeyEnd and the first key
+    void loadData(const std::vector<DBKeyType> &keys, size_t freeKeyEnd = SIZE_MAX);
     void setBlockCacheSize(size_t cacheSize);
     size_t getKeyBlock(size_t key) const;
     const std::vector<size_t> &getBlockKeyOffsets() const { return blockKeyOffsets; }
-    size_t getBlockReadSize() { return blockReadSize; }
-    size_t getKeyReadSize() { return keyReadSize; }
+    // linfinity local copy
+    void setLocalBlocks(const std::string &localDataFileName, const std::vector<char> &blocks);
+    // not while a loaded buffer is read
+    void setLocalBlock(size_t block);
+    void setLocalBlockCacheSize(size_t cacheSize) { localBlockCacheSize = cacheSize; }
+    bool isLocalBlock(size_t block) const { return localBlocks.empty() == false && localBlocks[block]; }
     size_t getLoadBufferSize(size_t keyBegin, size_t keyEnd);
+    void setLocalCopyFds(const std::vector<int> &fds) { localCopyFds = fds; }
+    // 0 or the errno of the failed write
+    int writeLoadedData(const std::vector<int> &fds);
+    bool copyCachedBlockData(size_t block, size_t offset, size_t size, char *data) const;
+    bool isCachedBlock(size_t block) const { return cachedBlocks.find(block) != cachedBlocks.end(); }
 
     // linfinity headers
     size_t getNamesSize(size_t keyBegin, size_t keyEnd);
@@ -310,11 +320,11 @@ public:
     }
     Index getIndexEntry(size_t id);
     void readIndexPairs(size_t first, size_t last, uint64_t *indexPairs);
-    void readSampledKeys(size_t entryStep, size_t bufferSize, T *keys, size_t &readSize, size_t &readCount);
+    void readSampledKeys(size_t entryStep, size_t bufferSize, T *keys);
     void readData(size_t offset, size_t bytes, char *destination);
     int getBufferedFd() const { return bufferedFds[0]; }
     char *getDataFromLoadedBuffer(size_t key);
-    // where the last key was found, valid until the next load
+    // valid until the next load
     struct LoadedBufferCursor {
         LoadedBufferCursor() : range(SIZE_MAX), block(SIZE_MAX), cachedBlock(NULL), requestEnd(SIZE_MAX) {}
         size_t range;
@@ -570,11 +580,16 @@ public:
     std::vector<size_t> getEvenNodeKeyOffsets(size_t nodeCount);
     std::vector<size_t> getSplitKeyOffsets(size_t keyBegin, size_t keyEnd, size_t splitSize, size_t keySize);
     size_t findIdRange(size_t id);
+    size_t getRangeEndId(size_t range);
     // range SIZE_MAX searches from the start
     size_t getSeqLenFromRange(size_t &range, size_t id);
     // sixth index column of a clusthashfast subset
     size_t getRangeRepresentativeCount(size_t range) const {
         return rangeRepresentativeCounts[range];
+    }
+    // seventh index column of a createsubdb subset
+    size_t getRangeSeedMemberCount(size_t range) const {
+        return rangeSeedMemberCounts[range];
     }
 
 private:
@@ -585,8 +600,10 @@ private:
                             std::vector<size_t> &entryOffsets, std::vector<size_t> &keys,
                             std::vector<BatchReader::ReadRequest> &compressedReadRequests, std::vector<size_t> &requestFirstKeys);
     size_t planKeyReadRequests(const std::vector<DBKeyType> &keys, std::vector<BatchReader::ReadRequest> &readRequests, std::vector<size_t> &requestFirstKeys);
-    void loadKeys(size_t keyBegin, size_t keyEnd, const std::vector<DBKeyType> *keys);
+    void loadKeys(size_t keyBegin, size_t keyEnd, const std::vector<DBKeyType> *keys, size_t freeKeyEnd = SIZE_MAX);
     void decompressLoadedBuffer();
+    size_t getKeyOffset(size_t range, size_t key);
+    char *allocateReadBuffer(size_t bytes);
 
     int threads;
 
@@ -637,11 +654,15 @@ private:
     DBLocalId * id2local;
     DBLocalId * local2id;
 
-    // linfinity: data file of each length range
+    // linfinity: data file of each range
     unsigned int * index2dbfile;
     // header offsets or binary cluster index, their fds follow the data fds
     std::vector<std::string> entryOffsetsFileNames;
     std::vector<size_t> rangeRepresentativeCounts;
+    std::vector<size_t> rangeSeedMemberCounts;
+    // range of every 2^idRangeShift-th key
+    std::vector<size_t> idRangeTable;
+    size_t idRangeShift;
     // uint64 (key, offset) pairs in <clu>.index.<node>
     bool hasBinaryIndex;
     // zstd seekable headers
@@ -650,6 +671,7 @@ private:
     std::vector<int> dataFds;
     // without O_DIRECT for key loads and index searches
     std::vector<int> bufferedFds;
+    bool openDataFile(const std::string &fileName, size_t fileSize, std::vector<int> &fds, std::vector<int> &bufferedFds);
     BatchReader * batchReader;
     struct EntryReadBuffer {
         char *buffer;
@@ -674,14 +696,18 @@ private:
 
     // block cache
     void cacheBlocks(EntryReadBuffer &buffer);
-    void freeBlocks(size_t keyEnd, size_t neededSize);
+    void freeBlocks(size_t keyEnd, size_t neededSize, bool isLocal = false, size_t loadKey = 0);
     std::vector<size_t> blockKeyOffsets;
     std::map<size_t, BatchReader::ReadRequest> cachedBlocks;
     size_t blockCacheSize;
     size_t cachedBlockSize;
-    size_t blockReadSize;
-    size_t keyReadSize;
-    bool prepareBufferToLoad(EntryReadBuffer &bufferToLoadInto, size_t keyBegin, size_t keyEnd, const std::vector<DBKeyType> *keys);
+    std::vector<char> localBlocks;
+    std::vector<int> localDataFds;
+    std::vector<int> localBufferedFds;
+    size_t localBlockCacheSize;
+    size_t cachedLocalBlockSize;
+    std::vector<int> localCopyFds;
+    bool prepareBufferToLoad(EntryReadBuffer &bufferToLoadInto, size_t keyBegin, size_t keyEnd, const std::vector<DBKeyType> *keys, size_t freeKeyEnd = SIZE_MAX);
 
     bool dataMapped;
     int accessType;

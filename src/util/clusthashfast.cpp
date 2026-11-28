@@ -8,7 +8,6 @@
 #include "DistanceCalculator.h"
 #include "FastSort.h"
 #include "MMseqsNode.h"
-#include "S3Client.h"
 #include "itoa.h"
 #include "FileUtil.h"
 #include "Timer.h"
@@ -65,8 +64,6 @@ static size_t findRepresentative(const std::vector<std::string> &repSeqs, const 
 }
 
 static const size_t WRITE_SEQS_PER_THREAD = 1024 * 1024;
-static const size_t LARGE_HASH_GROUP_SIZE = 4096;
-static const size_t REP_CANDIDATES_PER_PASS = 64;
 
 static size_t findHashStart(const HashEntry *hashIdPairs, size_t pos, size_t end) {
     if (pos == 0) {
@@ -351,8 +348,10 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     size_t localKeyCount = nodeLengthRanges.back().startKey - localFirstKey;
 
     if (isLinfinity && par.compressed) {
-        Debug(Debug::WARNING) << "Compressed output cannot be combined with linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";
-        Debug(Debug::WARNING) << "We recompute with --compressed 0\n";
+        if (MMseqsNode::isMaster()) {
+            Debug(Debug::WARNING) << "Compressed output cannot be combined with linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";
+            Debug(Debug::WARNING) << "We recompute with --compressed 0\n";
+        }
         par.compressed = 0;
     }
 
@@ -376,14 +375,14 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
         representativeWriter.open();
     }
 
-    size_t memoryLimit = isLinfinity ? MMseqsNode::getMemoryLimit(par) : Util::computeMemory(par.splitMemoryLimit);
-    // linfinity: one representative bit per key
+    size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
     size_t bitWords = isLinfinity ? (localKeyCount + 63) / 64 : 0;
     uint64_t *representativeBits = new(std::nothrow) uint64_t[bitWords]();
     Util::checkAllocation(representativeBits, "Can not allocate representative bit memory");
     // key, newline, entry end and index entry, doubled for growth
     size_t writeSeqBytes = 2 * (20 + 1 + 1 + 2 * sizeof(uint64_t));
-    size_t writeBufferBytes = std::min(localKeyCount, par.threads * WRITE_SEQS_PER_THREAD) * writeSeqBytes;
+    // a sixteenth of the memory limit for one large cluster
+    size_t writeBufferBytes = std::min(localKeyCount, std::max(par.threads * WRITE_SEQS_PER_THREAD, memoryLimit / 16 / writeSeqBytes)) * writeSeqBytes;
     if (bitWords * sizeof(uint64_t) + writeBufferBytes >= memoryLimit) {
         Debug(Debug::ERROR) << "Not enough memory to run clusthashfast. Memory limit: " << memoryLimit
                             << " bytes, the representative bits and write buffers need: " << bitWords * sizeof(uint64_t) + writeBufferBytes << " bytes.\n"
@@ -408,7 +407,6 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
             size_t chunkBufferBytes = 2 * reader.getLoadBufferSize(nodeLengthRanges[i].startKey, nodeLengthRanges[i].startKey + readChunkSeqCount);
             size_t keptBytes = isLinfinity ? (lengthSeqCount / 64 + 1) * sizeof(MemberBits) : lengthSeqCount / 4;
             size_t hashBytes = hashEntryBytes + (isLinfinity ? nodeLengthRanges[i].entryLength - 2 : 0);
-            // pairs to write a split length in key order
             size_t pairBytes = isLinfinity ? lengthSeqCount * sizeof(ClusterPair) : 0;
             if ((isLinfinity && readChunkSeqCount == 0) || splitMemoryLimit <= keptBytes + chunkBufferBytes + pairBytes + hashBytes) {
                 Debug(Debug::ERROR) << "Not enough memory to hash " << lengthSeqCount << " sequences. Memory limit: " << splitMemoryLimit
@@ -430,7 +428,6 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     size_t allocatedHashEntryCount = 0;
 
     std::vector<size_t> threadOffsets(par.threads + 1);
-    // more tasks than threads for large hash groups
     std::vector<size_t> taskOffsets(par.threads * 16 + 1);
     std::vector<std::string> threadClusterText(par.threads);
     // (representative id, offset) per entry
@@ -442,11 +439,14 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     SubstitutionMatrix sMat(par.scoringMatrixFile.values.aminoacid().c_str(), 2.0, -0.2);
     ReducedMatrix subMat(sMat.probMatrix, sMat.subMatrixPseudoCounts, sMat.aa2num, sMat.num2aa, sMat.alphabetSize, par.alphabetSize.values.aminoacid(), 2.0);
 
-    Debug(Debug::INFO) << "Hashing " << localKeyCount << " sequences in " << splitRangeOffsets.size() - 1 << " splits\n";
+    Debug(Debug::INFO) << "Clustering sequences of the same length and the same hash in a " << par.alphabetSize.values.aminoacid() << " letter alphabet at "
+                       << SSTR(par.seqIdThr) << " sequence identity\n";
+    std::string hashing;
+    MMseqsNode::addPhaseValue(hashing, "Hashing", SSTR(localKeyCount) + " sequences in " + SSTR(splitRangeOffsets.size() - 1) + " sequence batches");
+    MMseqsNode::printPhaseValues(hashing);
     Timer timer;
     Debug::Progress progress(splitRangeOffsets.size() - 1);
     for (size_t split = 0; split + 1 < splitRangeOffsets.size(); split++) {
-        progress.updateProgress();
         size_t splitFirstKey = nodeLengthRanges[splitRangeOffsets[split]].startKey;
         size_t splitSeqCount = nodeLengthRanges[splitRangeOffsets[split + 1]].startKey - splitFirstKey;
         bool isLargeLength = hashIdPairsCapacity[splitRangeOffsets[split]] > 0;
@@ -508,14 +508,14 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
             if (candidateCount > copyBatchOffsets.back()) {
                 copyBatchOffsets.push_back(candidateCount);
             }
-            batchSeqs = reinterpret_cast<char *>(hashIdPairs + candidateCount);
+            batchSeqs = (char *) (hashIdPairs + candidateCount);
         }
 
         if (isLargeLength && canStoreHashIdPairs == false) {
             // copy the sequences of a hash range after its hashIdPairs
             size_t maxRangeSeqCount = hashedSeqCapacity * sizeof(HashEntry) / (sizeof(HashEntry) + length);
             hashRanges = setupHashRanges(reader, &subMat, par.maxSeqLen, splitFirstKey, splitSeqCount, readChunkSeqCount, maxRangeSeqCount);
-            batchSeqs = isCopyingSeqs ? reinterpret_cast<char *>(hashIdPairs + maxRangeSeqCount) : NULL;
+            batchSeqs = isCopyingSeqs ? (char *) (hashIdPairs + maxRangeSeqCount) : NULL;
         } else if (isLargeLength == false) {
             // hash while the rest of the split is read
             reader.startLoadData(splitFirstKey, splitFirstKey + splitSeqCount, readChunkBytes);
@@ -553,7 +553,6 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                     hashedSeqCount = fillHashRange(reader, &subMat, par.maxSeqLen, splitFirstKey, splitSeqCount, readChunkSeqCount, hashRanges[range], hashIdPairs, memberBits);
                 }
                 SORT_PARALLEL(hashIdPairs, hashIdPairs + hashedSeqCount, HashEntry::compareByHashAndId);
-                // linfinity singletons only set their bit
                 if (isLinfinity) {
                     hashedSeqCount = removeSingletons(hashIdPairs, hashedSeqCount, representativeBits, localFirstKey, taskOffsets);
                 }
@@ -567,9 +566,9 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
             std::vector<std::pair<size_t, size_t>> largeGroups;
 #pragma omp parallel for schedule(dynamic, 1) num_threads(par.threads)
             for (size_t task = 0; task < taskOffsets.size() - 1; task++) {
-                unsigned int thread = 0;
+                unsigned int thread_idx = 0;
 #ifdef OPENMP
-                thread = static_cast<unsigned int>(omp_get_thread_num());
+                thread_idx = static_cast<unsigned int>(omp_get_thread_num());
 #endif
                 size_t taskEnd = taskOffsets[task + 1];
                 std::string repSeqCopy;
@@ -578,7 +577,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                     while (hashGroupEnd < taskEnd && rangeHashIdPairs[hashGroupEnd].hash == rangeHashIdPairs[hashGroupBegin].hash) {
                         hashGroupEnd++;
                     }
-                    if (hashGroupEnd - hashGroupBegin > LARGE_HASH_GROUP_SIZE) {
+                    if (hashGroupEnd - hashGroupBegin > 4096) {
 #pragma omp critical
                         {
                             largeGroups.emplace_back(hashGroupBegin, hashGroupEnd);
@@ -586,7 +585,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                         hashGroupBegin = hashGroupEnd;
                         continue;
                     }
-                    // the first id is already smallest; find the smallest unassigned id after swaps
+                    // the first id is the smallest, swaps break the id order
                     for (size_t i = hashGroupBegin; i < hashGroupEnd;) {
                         if (i > hashGroupBegin) {
                             std::iter_swap(rangeHashIdPairs + i, std::min_element(rangeHashIdPairs + i, rangeHashIdPairs + hashGroupEnd, HashEntry::compareById));
@@ -597,7 +596,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                             break;
                         }
                         unsigned int repLength = isCopyingSeqs ? length : reader.getSeqLen(repId);
-                        const char *repSeq = (batchSeqs == NULL) ? reader.getData(repId, thread) : batchSeqs + getMemberIndex(memberBits, repId - splitFirstKey) * length;
+                        const char *repSeq = (batchSeqs == NULL) ? reader.getData(repId, thread_idx) : batchSeqs + getMemberIndex(memberBits, repId - splitFirstKey) * length;
                         if (isCopyingRepSeq) {
                             repSeqCopy.assign(repSeq, repLength);
                             repSeq = repSeqCopy.data();
@@ -607,7 +606,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                             if (isCopyingSeqs == false && reader.getSeqLen(memberId) != repLength) {
                                 continue;
                             }
-                            const char *memberSeq = (batchSeqs == NULL) ? reader.getData(memberId, thread) : batchSeqs + getMemberIndex(memberBits, memberId - splitFirstKey) * length;
+                            const char *memberSeq = (batchSeqs == NULL) ? reader.getData(memberId, thread_idx) : batchSeqs + getMemberIndex(memberBits, memberId - splitFirstKey) * length;
                             unsigned int distance = DistanceCalculator::computeInverseHammingDistance(repSeq, memberSeq, repLength);
                             if (static_cast<float>(distance) / static_cast<float>(repLength) >= par.seqIdThr) {
                                 std::swap(rangeHashIdPairs[i], rangeHashIdPairs[j]);
@@ -620,7 +619,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
             }
 
             // pick representatives serially, assign the rest in parallel
-            std::sort(largeGroups.begin(), largeGroups.end());
+            SORT_SERIAL(largeGroups.begin(), largeGroups.end());
             std::vector<char> assigned;
             std::vector<DBLocalId> reps;
             std::vector<std::string> repSeqs;
@@ -631,7 +630,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                 for (size_t i = begin; i < end;) {
                     reps.clear();
                     repSeqs.clear();
-                    for (size_t candidates = 0; i < end && candidates < REP_CANDIDATES_PER_PASS; i++) {
+                    for (size_t candidates = 0; i < end && candidates < 64; i++) {
                         if (assigned[i - begin]) {
                             continue;
                         }
@@ -648,16 +647,16 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                     }
 #pragma omp parallel for schedule(dynamic, 100) num_threads(par.threads)
                     for (size_t j = i; j < end; j++) {
-                        unsigned int thread = 0;
+                        unsigned int thread_idx = 0;
 #ifdef OPENMP
-                        thread = static_cast<unsigned int>(omp_get_thread_num());
+                        thread_idx = static_cast<unsigned int>(omp_get_thread_num());
 #endif
                         if (assigned[j - begin]) {
                             continue;
                         }
                         DBLocalId id = rangeHashIdPairs[j].id;
                         size_t seqLength = isCopyingSeqs ? length : reader.getSeqLen(id);
-                        const char *seq = (batchSeqs == NULL) ? reader.getData(id, thread) : batchSeqs + getMemberIndex(memberBits, id - splitFirstKey) * length;
+                        const char *seq = (batchSeqs == NULL) ? reader.getData(id, thread_idx) : batchSeqs + getMemberIndex(memberBits, id - splitFirstKey) * length;
                         size_t rep = findRepresentative(repSeqs, seq, seqLength, par.seqIdThr);
                         if (rep < repSeqs.size()) {
                             rangeHashIdPairs[j].hash = reps[rep];
@@ -756,7 +755,6 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                     size_t endPair = std::lower_bound(splitPairs, splitPairs + splitPairCount, endRep, ClusterPair::compareByRep) - splitPairs;
                     while (pair < endPair) {
                         DBKeyType repKey = splitPairs[pair].repKey;
-                        // singletons only have their bit
                         if (pair + 1 == endPair || splitPairs[pair + 1].repKey != repKey) {
                             pair++;
                             continue;
@@ -787,25 +785,30 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
             hashIdPairs = NULL;
             allocatedHashEntryCount = 0;
         }
+        progress.updateProgress();
     }
 
     if (isLinfinity) {
         std::string phaseValues;
         MMseqsNode::addPhaseTime(phaseValues, "hashing sequences", timer);
-        MMseqsNode::printPhaseValues(phaseValues);
         MMseqsNode::closeClusterFiles(resultDataFile, resultDb, resultIndexFile, resultIndex, resultDataBytes, resultIndexBytes);
+        MMseqsNode::addPhaseTime(phaseValues, "closing cluster files", timer);
         MMseqsNode::writeRepresentativeBits(representativeDb, reader, representativeBits, localFirstKey, localKeyCount);
+        MMseqsNode::addPhaseTime(phaseValues, "writing the list of representatives", timer);
+        if (MMseqsNode::isMaster()) {
+            MMseqsNode::gatherRepresentativeIndex(representativeDb);
+            MMseqsNode::addPhaseTime(phaseValues, "waiting for the other nodes to write their lists of representatives", timer);
+        }
+        MMseqsNode::printPhaseValues(phaseValues);
+        MMseqsNode::writeNodeLog(par.db2);
     } else {
         // unsorted only if a length was split into hash ranges
         resultWriter.close(false, needsSort);
         representativeWriter.close(false, needsSort);
     }
 
-    // aws backend: every node links the data files, the later steps stage the targets
-    if (MMseqsNode::isMaster() || (isLinfinity && S3Client::isEnabled())) {
-        DBReader<DBKeyType>::softlinkDb(par.db1, representativeDb, DBFiles::DATA);
-    }
     if (MMseqsNode::isMaster()) {
+        DBReader<DBKeyType>::softlinkDb(par.db1, representativeDb, DBFiles::DATA);
         DBWriter::writeDbtypeFile(representativeDb.c_str(), reader.getDbtype(), reader.isCompressed());
         if (isLinfinity) {
             DBReader<DBKeyType> representativeReader(representativeDb.c_str(), (representativeDb + ".index").c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_LINFINITY);
@@ -821,10 +824,6 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
         }
         Debug(Debug::INFO) << "Size of the sequence database: " << reader.getSize() << "\n";
         Debug(Debug::INFO) << "Number of clusters: " << clusters << "\n";
-    }
-    if (isLinfinity) {
-        MMseqsNode::publishDatabase(par.db2);
-        MMseqsNode::publishDatabase(representativeDb);
     }
     delete[] representativeBits;
     Util::releasePages(hashIdPairs, allocatedHashEntryCount * sizeof(HashEntry));

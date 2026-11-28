@@ -48,7 +48,6 @@ typedef std::atomic<DBLocalId> ClusterAssignment;
 struct AlignmentScoring {
     BaseMatrix *subMat;
     SubstitutionMatrix::FastMatrix fastMatrix;
-    // min ungapped score per column for a gapped alignment
     float scorePerColThreshold;
     EvalueComputation evaluer;
 
@@ -61,21 +60,19 @@ struct AlignmentScoring {
     }
 };
 
-extern std::atomic<size_t> swipeLanePairCount;
-extern std::atomic<size_t> swipeLaneCapacity;
-extern std::atomic<size_t> swipeScalarPairCount;
-extern std::atomic<size_t> swipeMemberExtensionCount;
-extern std::atomic<size_t> swipeMemberActiveLaneRowCount;
-extern std::atomic<size_t> swipeMemberTotalLaneRowCount;
-extern std::atomic<size_t> swipeTargetPairCount;
-extern std::atomic<size_t> swipeTargetActiveLaneRowCount;
-extern std::atomic<size_t> swipeTargetTotalLaneRowCount;
-extern std::atomic<size_t> swipeLongTargetPairCount;
-extern std::atomic<size_t> swipeByteActiveLaneRowCount;
-extern std::atomic<size_t> swipeByteTotalLaneRowCount;
-extern std::atomic<size_t> swipeRerunPairCount;
+// printed on a crash
+struct AlignmentTrace {
+    enum Stage { NOT_ALIGNING, UNGAPPED, GAPPED, SWIPE, MEMBER_CHECK };
+    Stage stage;
+    DBKeyType repKey;
+    int repLength;
+    DBKeyType targetKey;
+    int targetLength;
+};
+extern thread_local AlignmentTrace alignmentTrace;
+extern thread_local int alignmentThread;
 
-// member alignments in SWIPE lanes, per thread
+// SWIPE member alignments
 struct SwipeBatch {
     SwipeAligner aligner;
     EvalueComputation &evaluer;
@@ -91,27 +88,11 @@ struct SwipeBatch {
     std::vector<s_align> aligns;
     std::vector<std::string> backtraces;
     std::vector<size_t> entries;
-    // alignClusterMembers
     std::vector<size_t> gapped;
-    size_t lanePairCount;
-    size_t laneCapacity;
-    size_t scalarPairCount;
 
     SwipeBatch(const Parameters &par, BaseMatrix *subMat, EvalueComputation &evaluer, size_t maxSeqLen)
         : aligner(subMat, maxSeqLen, par.compBiasCorrection, par.compBiasCorrectionScale, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid()),
-          evaluer(evaluer), isQueryInitialized(false), lanePairCount(0), laneCapacity(0), scalarPairCount(0) {}
-
-    ~SwipeBatch() {
-        swipeLanePairCount += lanePairCount;
-        swipeLaneCapacity += laneCapacity;
-        swipeScalarPairCount += scalarPairCount;
-    }
-
-    void addLanePairs(size_t count) {
-        size_t lanes = VECSIZE_INT * 2;
-        lanePairCount += count;
-        laneCapacity += (count + lanes - 1) / lanes * lanes;
-    }
+          evaluer(evaluer), isQueryInitialized(false) {}
 
     void startRep() {
         isQueryInitialized = false;
@@ -124,7 +105,6 @@ struct SwipeBatch {
         lengths.clear();
     }
 
-    // linfinity keeps the aligner over the fetches, but not the buffers of its largest batch
     void release() {
         std::vector<unsigned char>().swap(sequences);
         std::vector<size_t>().swap(offsets);
@@ -141,14 +121,13 @@ struct SwipeBatch {
         aligner.release();
     }
 
-    size_t add(const Sequence &sequence) {
+    void add(const Sequence &sequence) {
         offsets.push_back(sequences.size());
         sequences.insert(sequences.end(), sequence.numSequence, sequence.numSequence + sequence.L);
         lengths.push_back(sequence.L);
-        return offsets.size() - 1;
     }
 
-    // start in 16 bit lanes, most members saturate 8 bit
+    // start in 16 bit, most members saturate 8 bit
     void select(size_t count) {
         targets.resize(count);
         diagonals.resize(count);
@@ -167,7 +146,7 @@ struct SwipeBatch {
     }
 };
 
-// targets for the SWIPE extensions, per thread
+// SWIPE target extensions
 struct SwipeTargets {
     SwipeExtender extender;
     EvalueComputation &evaluer;
@@ -175,7 +154,8 @@ struct SwipeTargets {
     bool isQueryInitialized;
     size_t queryId;
     std::vector<DBKeyType> repKeys;
-    std::vector<const char *> repSequences;
+    std::vector<char> repSeqData;
+    std::vector<size_t> repOffsets;
     std::vector<int> repLengths;
     std::vector<size_t> queryIds;
     std::vector<unsigned char> sequences;
@@ -192,36 +172,21 @@ struct SwipeTargets {
     std::vector<s_align> backAligns;
     std::vector<std::string> backBacktraces;
     size_t targetPairs;
-    bool isForMembers;
+    AlignmentTrace firstTarget;
 
-    SwipeTargets(const Parameters &par, BaseMatrix *subMat, EvalueComputation &evaluer, size_t maxSeqLen, bool isForMembers = false)
-        : extender(subMat, maxSeqLen, par.compBiasCorrection, par.compBiasCorrectionScale, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid()),
-          evaluer(evaluer), repKey(0), isQueryInitialized(false), queryId(0), targetPairs(0), isForMembers(isForMembers) {}
+    SwipeTargets(const Parameters &par, BaseMatrix *subMat, EvalueComputation &evaluer)
+        : extender(subMat, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid()),
+          evaluer(evaluer), repKey(0), isQueryInitialized(false), queryId(0), targetPairs(0) {}
 
-    ~SwipeTargets() {
-        if (isForMembers) {
-            swipeMemberExtensionCount += targetPairs;
-            swipeMemberActiveLaneRowCount += extender.extensionActiveLaneRowCount;
-            swipeMemberTotalLaneRowCount += extender.extensionTotalLaneRowCount;
-            swipeByteActiveLaneRowCount += extender.byteExtensionActiveLaneRowCount;
-            swipeByteTotalLaneRowCount += extender.byteExtensionTotalLaneRowCount;
-            swipeRerunPairCount += extender.rerunExtensionCount;
-            return;
+    void addTarget(Sequence &query, const int16_t *queryBias, Sequence &target, DBKeyType targetKey, int seedQuery, int seedTarget) {
+        if (targetKeys.empty()) {
+            firstTarget = alignmentTrace;
         }
-        swipeTargetPairCount += targetPairs;
-        swipeTargetActiveLaneRowCount += extender.extensionActiveLaneRowCount;
-        swipeTargetTotalLaneRowCount += extender.extensionTotalLaneRowCount;
-        swipeLongTargetPairCount += extender.longExtensionCount;
-        swipeByteActiveLaneRowCount += extender.byteExtensionActiveLaneRowCount;
-        swipeByteTotalLaneRowCount += extender.byteExtensionTotalLaneRowCount;
-        swipeRerunPairCount += extender.rerunExtensionCount;
-    }
-
-    void addTarget(Sequence &query, Sequence &target, DBKeyType targetKey, int seedQuery, int seedTarget) {
         if (isQueryInitialized == false) {
-            queryId = extender.addQuery(&query);
+            queryId = extender.addQuery(&query, queryBias);
             repKeys.push_back(repKey);
-            repSequences.push_back(query.getSeqData());
+            repOffsets.push_back(repSeqData.size());
+            repSeqData.insert(repSeqData.end(), query.getSeqData(), query.getSeqData() + query.L);
             repLengths.push_back(query.L);
             isQueryInitialized = true;
         }
@@ -239,7 +204,8 @@ struct SwipeTargets {
         extender.clearQueries();
         isQueryInitialized = false;
         repKeys.clear();
-        repSequences.clear();
+        repSeqData.clear();
+        repOffsets.clear();
         repLengths.clear();
         queryIds.clear();
         sequences.clear();
@@ -251,11 +217,11 @@ struct SwipeTargets {
         seedTargets.clear();
     }
 
-    // linfinity keeps the extender over the fetches, but not the buffers of its largest batch
     void release() {
         clearTargets();
         std::vector<DBKeyType>().swap(repKeys);
-        std::vector<const char *>().swap(repSequences);
+        std::vector<char>().swap(repSeqData);
+        std::vector<size_t>().swap(repOffsets);
         std::vector<int>().swap(repLengths);
         std::vector<size_t>().swap(queryIds);
         std::vector<unsigned char>().swap(sequences);
@@ -284,13 +250,12 @@ struct MemberCheck {
     size_t targetId;
     short startDiagonal;
     std::vector<DBKeyType> memberKeys;
-    // linfinity: fetched entries of memberKeys
+    // filled by linfinity
     std::vector<const char *> memberData;
     std::vector<size_t> order;
     std::vector<size_t> memberIds;
     std::vector<int> lengths;
     std::vector<std::string> records;
-    // filled by prepareMemberChecks unless a part of a pair brings those of the whole pair
     std::vector<unsigned char> isLaneMember;
     size_t nextMember;
     bool isPassing;
@@ -323,7 +288,6 @@ struct MemberChecks {
         return check;
     }
 
-    // addCheck keeps the buffers of the largest checks, linfinity frees them after each fetch
     void release() {
         std::vector<MemberCheck>().swap(checks);
         checkCount = 0;
@@ -335,8 +299,6 @@ struct MemberChecks {
     }
 };
 
-Matcher::result_t createSwipeResult(const Parameters &par, EvalueComputation &evaluer, DBKeyType key, int rawScore, const s_align &alignment,
-                                    int queryLength, int targetLength, const std::string &backtrace);
 void alignMembersSwipe(const Parameters &par, Matcher &matcher, bool &matcherInitialized, MemberChecks &memberChecks, Sequence &query, Sequence &element,
                        DBReader<DBKeyType> *cluSeqDbr, unsigned int swMode, unsigned int threadIdx, bool withRecords, char *alnLineBuffer);
 bool canCoverMember(const Parameters &par, int queryLength, int memberLength);
@@ -348,13 +310,17 @@ bool alignNextMembers(const Parameters &par, BlockAligner &blockAligner, Matcher
 void alignClusterMembers(const Parameters &par, BlockAligner &blockAligner, Matcher &matcher, bool &matcherInitialized, Sequence &query, Sequence &element,
                          DBReader<DBKeyType> *cluSeqDbr, unsigned int swMode, unsigned int threadIdx, bool withRecords, char *alnLineBuffer,
                          MemberChecks &memberChecks);
+struct SwipeSeed {
+    DBLocalId targetId;
+    int seedQuery;
+    int seedTarget;
+};
 bool alignTarget(const Parameters &par, BlockAligner &blockAligner, bool &blockAlignerInitialized, Sequence &query, Sequence &target,
                  float scorePerColThreshold, unsigned short &diagonal, const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result,
-                 SwipeTargets *swipeTargets);
+                 SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds = NULL);
 bool doSwipeExtensionsPass(const Parameters &par, SwipeTargets &swipeTargets, size_t i);
 int align2clustLinfinity(Parameters &par);
 
-// skip the targets assigned since they were queued
 template <typename Assigned>
 void alignTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const Assigned &isAssigned, std::vector<ClusterPair> &pairs) {
     int32_t xDrop = (MIN_SIZE * par.gapExtend.values.aminoacid() + par.gapOpen.values.aminoacid());
@@ -383,6 +349,10 @@ void alignTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const 
     for (size_t i = 0; i < count; i++) {
         swipeTargets.targets[i] = swipeTargets.sequences.data() + swipeTargets.offsets[i];
         swipeTargets.targetSequences[i] = swipeTargets.seqData.data() + swipeTargets.offsets[i];
+    }
+    alignmentTrace = swipeTargets.firstTarget;
+    if (alignmentTrace.stage != AlignmentTrace::MEMBER_CHECK) {
+        alignmentTrace.stage = AlignmentTrace::SWIPE;
     }
     swipeTargets.extender.extendBanded(count, swipeTargets.queryIds.data(), swipeTargets.targets.data(), swipeTargets.lengths.data(), swipeTargets.seedQueries.data(), swipeTargets.seedTargets.data(), false, xDrop,
                                bandSide, swipeTargets.aligns.data(), swipeTargets.backtraces.data());
@@ -419,7 +389,6 @@ void alignTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const 
     }
 }
 
-// the gapped members of all reps share the extension lanes
 template <typename MapRep>
 void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, Matcher &matcher, Sequence &query, Sequence &element, DBReader<DBKeyType> *cluSeqDbr,
                             unsigned int swMode, unsigned int threadIdx, MemberChecks &memberChecks, const std::vector<size_t> &repMemberCheckOffsets,
