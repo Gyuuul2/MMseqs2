@@ -41,6 +41,13 @@ int lin8clust(int argc, const char **argv, const Command& command) {
                             << "Use createdb --createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << " or easy-lin8clust.\n";
         EXIT(EXIT_FAILURE);
     }
+    if (Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES) && par.clustHash) {
+        if (par.PARAM_CLUST_HASH.wasSet) {
+            Debug(Debug::ERROR) << "--clust-hash 1 is not supported for nucleotide databases\n";
+            EXIT(EXIT_FAILURE);
+        }
+        par.clustHash = false;
+    }
     // align2clust leaves out the singletons of subsets
     if (FileUtil::fileExists((par.db1 + ".bits.0").c_str())) {
         Debug(Debug::ERROR) << "lin8clust clusters whole linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << "), not subsets such as clusthashfast or createsubdb output\n";
