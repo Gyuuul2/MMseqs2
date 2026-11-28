@@ -174,6 +174,14 @@ void NucleotideAligners::mapReverseQuery(Sequence &query) {
     isReverseQueryMapped = true;
 }
 
+// a rep of the member checks in nucleotide letters, as in the target loop
+void NucleotideAligners::mapQuery(Sequence &query, BlockAligner &blockAligner) {
+    copyNucleotides(query.subMat, query.getSeqData(), query.L, false, querySeqBuffer);
+    query.mapSequence(query.getId(), query.getDbKey(), querySeqBuffer.c_str(), query.L);
+    blockAligner.setQuery(&query);
+    startRep();
+}
+
 // compact when over a quarter of the pool is dead
 static void compactSetCoverMemberPool(std::vector<SetCoverCandidate> &candidates, std::vector<DBLocalId> &memberPool, size_t liveMemberCount) {
     size_t deadMembers = memberPool.size() - liveMemberCount;
@@ -1060,9 +1068,8 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
 
     const bool isSwipeEnabled = (par.align2clustAlignerMode != Parameters::ALIGNER_MODE_FARRAR && par.gapOpen.values.aminoacid() >= par.gapExtend.values.aminoacid()
                                  && scoring.isNucleotide == false);
-    // nucleotide SWIPE only when the targets have no cluster members
-    const bool isTargetSwipeEnabled = (isSwipeEnabled || (scoring.isNucleotide && par.align2clustAlignerMode != Parameters::ALIGNER_MODE_FARRAR && cluDbr == NULL))
-                                      && alnWriter == NULL;
+    // nucleotides extend in the lanes without the forward pass
+    const bool isTargetSwipeEnabled = (isSwipeEnabled || (scoring.isNucleotide && par.align2clustAlignerMode != Parameters::ALIGNER_MODE_FARRAR)) && alnWriter == NULL;
     const bool isDeferring = mode == Parameters::SET_COVER && isSwipeEnabled && isTargetSwipeEnabled && cluDbr == NULL;
     size_t align2clustResultCount = (mode == Parameters::SET_COVER) ? dbSize : alnDbr.getSize();
     size_t deferredLimit = 0;
@@ -1184,7 +1191,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         SwipeBatch swipeMembers(par, scoring.subMat, scoring.evaluer, db_maxseqlen);
         SwipeTargets swipeTargets(par, scoring.subMat, scoring.evaluer, scoring.isNucleotide);
         SwipeTargets memberTargets(par, scoring.subMat, scoring.evaluer, scoring.isNucleotide);
-        MemberChecks memberChecks(isSwipeEnabled ? &swipeMembers : NULL, isTargetSwipeEnabled && cluDbr != NULL, isTargetSwipeEnabled ? &memberTargets : NULL, nucleotideAligners);
+        MemberChecks memberChecks((isSwipeEnabled || isTargetSwipeEnabled) ? &swipeMembers : NULL, isTargetSwipeEnabled && cluDbr != NULL, isTargetSwipeEnabled ? &memberTargets : NULL, nucleotideAligners);
         std::vector<ClusterPair> swipePairs;
         std::vector<size_t> repMemberCheckOffsets;
         std::vector<DBKeyType> repKeys;
@@ -1418,8 +1425,8 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 unsigned short diagonal = targetsWithDiagonal[targetIdx].second.diagonal;
                 const bool isReverse = reversePrefilterResult && targetsWithDiagonal[targetIdx].second.prefScore < 0;
                 if (scoring.isNucleotide) {
-                    // align the queued targets once they fill the lanes, also within a rep
-                    if (swipeTargets.targetKeys.size() >= SwipeExtender::LANES * SwipeExtender::LANES) {
+                    // align the queued targets once they fill the lanes, within a rep unless member checks wait
+                    if (memberChecks.isMemberCheckDeferred == false && swipeTargets.targetKeys.size() >= SwipeExtender::LANES * SwipeExtender::LANES) {
                         alignPendingResults(false);
                         for (const ClusterPair &pair : swipePairs) {
                             if (pair.repKey == queryKey) {

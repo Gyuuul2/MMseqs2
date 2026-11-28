@@ -288,6 +288,7 @@ struct NucleotideAligners {
     float scorePerColThreshold;
     std::string reverseQuerySeqBuffer;
     std::string elementSeqBuffer;
+    std::string querySeqBuffer;
 
     NucleotideAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen, int strandCount)
         : reverseQuery(maxSeqLen, Parameters::DBTYPE_NUCLEOTIDES, scoring.subMat, 0, false, par.compBiasCorrection),
@@ -303,6 +304,7 @@ struct NucleotideAligners {
     }
 
     void mapReverseQuery(Sequence &query);
+    void mapQuery(Sequence &query, BlockAligner &blockAligner);
 };
 
 struct MemberCheck {
@@ -473,6 +475,9 @@ void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, M
                 continue;
             }
             mapRep(query, blockAligner, repKeys[rep]);
+            if (memberChecks.nucleotideAligners != NULL) {
+                memberChecks.nucleotideAligners->mapQuery(query, blockAligner);
+            }
             if (batchSize == 1) {
                 prepareMemberChecks(par, query, cluSeqDbr, false, memberChecks, repMemberCheckOffsets[rep], repMemberCheckOffsets[rep + 1]);
             }
