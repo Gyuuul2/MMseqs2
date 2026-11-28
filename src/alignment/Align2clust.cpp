@@ -1055,8 +1055,10 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
 
     const bool isSwipeEnabled = (par.align2clustAlignerMode != Parameters::ALIGNER_MODE_FARRAR && par.gapOpen.values.aminoacid() >= par.gapExtend.values.aminoacid()
                                  && scoring.isNucleotide == false);
-    const bool isTargetSwipeEnabled = isSwipeEnabled && alnWriter == NULL;
-    const bool isDeferring = mode == Parameters::SET_COVER && isTargetSwipeEnabled && cluDbr == NULL;
+    // nucleotide SWIPE only when the targets have no cluster members
+    const bool isTargetSwipeEnabled = (isSwipeEnabled || (scoring.isNucleotide && par.align2clustAlignerMode != Parameters::ALIGNER_MODE_FARRAR && cluDbr == NULL))
+                                      && alnWriter == NULL;
+    const bool isDeferring = mode == Parameters::SET_COVER && isSwipeEnabled && isTargetSwipeEnabled && cluDbr == NULL;
     size_t align2clustResultCount = (mode == Parameters::SET_COVER) ? dbSize : alnDbr.getSize();
     size_t deferredLimit = 0;
     size_t reorderCapacityChosen = computeReorderCapacity(par, dbSize, mode, align2clustResultCount, (keyBits != NULL) ? keyWords * sizeof(KeyBits) : 0, isDeferring, deferredLimit);
@@ -1174,8 +1176,8 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         std::vector<std::pair<size_t, hit_t>> targetsWithDiagonal;
         targetsWithDiagonal.reserve(1000);
         SwipeBatch swipeMembers(par, scoring.subMat, scoring.evaluer, db_maxseqlen);
-        SwipeTargets swipeTargets(par, scoring.subMat, scoring.evaluer);
-        SwipeTargets memberTargets(par, scoring.subMat, scoring.evaluer);
+        SwipeTargets swipeTargets(par, scoring.subMat, scoring.evaluer, scoring.isNucleotide);
+        SwipeTargets memberTargets(par, scoring.subMat, scoring.evaluer, scoring.isNucleotide);
         MemberChecks memberChecks(isSwipeEnabled ? &swipeMembers : NULL, isTargetSwipeEnabled && cluDbr != NULL, isTargetSwipeEnabled ? &memberTargets : NULL, nucleotideAligners);
         std::vector<ClusterPair> swipePairs;
         std::vector<size_t> repMemberCheckOffsets;
@@ -1410,6 +1412,15 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 unsigned short diagonal = targetsWithDiagonal[targetIdx].second.diagonal;
                 const bool isReverse = reversePrefilterResult && targetsWithDiagonal[targetIdx].second.prefScore < 0;
                 if (scoring.isNucleotide) {
+                    // align the queued targets once they fill the lanes, also within a rep
+                    if (swipeTargets.targetKeys.size() >= SwipeExtender::LANES * SwipeExtender::LANES) {
+                        alignPendingResults(false);
+                        for (const ClusterPair &pair : swipePairs) {
+                            if (pair.repKey == queryKey) {
+                                clusterResult.memberIds.push_back(getSeqId(pair.memberKey));
+                            }
+                        }
+                    }
                     copyNucleotides(scoring.subMat, targetSequence, targetLength, false, targetSeqBuffer);
                     targetSequence = targetSeqBuffer.c_str();
                 }
@@ -1418,8 +1429,11 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 if (isReverse) {
                     // the prefilter diagonal is that of the reverse complemented rep
                     nucleotideAligners->mapReverseQuery(query);
+                    swipeTargets.swapStrand();
                     isAccepted = alignTarget(par, nucleotideAligners->reverseBlockAligner, nucleotideAligners->reverseBlockAlignerInitialized, nucleotideAligners->reverseQuery, target,
-                                             scoring.scorePerColThreshold, diagonal, assignedCluster, targetId, includeAlignFiles ? &targetResult : NULL, NULL, NULL);
+                                             scoring.scorePerColThreshold, diagonal, assignedCluster, targetId, includeAlignFiles ? &targetResult : NULL,
+                                             isTargetSwipeEnabled ? &swipeTargets : NULL, NULL);
+                    swipeTargets.swapStrand();
                     if (isAccepted && includeAlignFiles) {
                         std::swap(targetResult.dbStartPos, targetResult.dbEndPos);
                     }

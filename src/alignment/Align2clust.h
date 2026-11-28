@@ -176,10 +176,20 @@ struct SwipeTargets {
     std::vector<std::string> backBacktraces;
     size_t targetPairs;
     AlignmentTrace firstTarget;
+    bool isReverseQueryInitialized;
+    size_t reverseQueryId;
+    int xDrop;
+    // twice one past the longest gap within the X-drop
+    int bandSide;
 
-    SwipeTargets(const Parameters &par, BaseMatrix *subMat, EvalueComputation &evaluer)
-        : extender(subMat, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid()),
-          evaluer(evaluer), repKey(0), isQueryInitialized(false), queryId(0), targetPairs(0) {}
+    // the first extend is part of open; nucleotides use the final X-drop of blastn, 100 bits
+    SwipeTargets(const Parameters &par, BaseMatrix *subMat, EvalueComputation &evaluer, bool isNucleotide = false)
+        : extender(subMat, isNucleotide ? par.gapOpen.values.nucleotide() + par.gapExtend.values.nucleotide() : par.gapOpen.values.aminoacid(),
+                   isNucleotide ? par.gapExtend.values.nucleotide() : par.gapExtend.values.aminoacid()),
+          evaluer(evaluer), repKey(0), isQueryInitialized(false), queryId(0), targetPairs(0), isReverseQueryInitialized(false), reverseQueryId(0),
+          xDrop(isNucleotide ? static_cast<int>(std::ceil(100 * std::log(2.0) / evaluer.getLambda()))
+                             : (MIN_SIZE * par.gapExtend.values.aminoacid() + par.gapOpen.values.aminoacid())),
+          bandSide(isNucleotide ? 2 * ((xDrop - par.gapOpen.values.nucleotide()) / par.gapExtend.values.nucleotide() + 1) : 2 * (MIN_SIZE + 2)) {}
 
     void addTarget(Sequence &query, const int16_t *queryBias, Sequence &target, DBKeyType targetKey, int seedQuery, int seedTarget) {
         if (targetKeys.empty()) {
@@ -206,6 +216,7 @@ struct SwipeTargets {
     void clearTargets() {
         extender.clearQueries();
         isQueryInitialized = false;
+        isReverseQueryInitialized = false;
         repKeys.clear();
         repSeqData.clear();
         repOffsets.clear();
@@ -246,6 +257,13 @@ struct SwipeTargets {
     void startRep(DBKeyType key) {
         repKey = key;
         isQueryInitialized = false;
+        isReverseQueryInitialized = false;
+    }
+
+    // the reverse complemented rep is a second query of the same rep
+    void swapStrand() {
+        std::swap(queryId, reverseQueryId);
+        std::swap(isQueryInitialized, isReverseQueryInitialized);
     }
 };
 
@@ -356,9 +374,8 @@ int align2clustLinfinity(Parameters &par);
 
 template <typename Assigned>
 void alignTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const Assigned &isAssigned, std::vector<ClusterPair> &pairs) {
-    int32_t xDrop = (MIN_SIZE * par.gapExtend.values.aminoacid() + par.gapOpen.values.aminoacid());
-    // twice one past the longest gap within the X-drop
-    int bandSide = 2 * (MIN_SIZE + 2);
+    int32_t xDrop = swipeTargets.xDrop;
+    int bandSide = swipeTargets.bandSide;
     size_t count = 0;
     for (size_t i = 0; i < swipeTargets.targetKeys.size(); i++) {
         if (isAssigned(swipeTargets.repKeys[swipeTargets.queryIds[i]]) || isAssigned(swipeTargets.targetKeys[i])) {
