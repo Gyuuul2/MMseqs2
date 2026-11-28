@@ -254,6 +254,34 @@ struct SwipeTargets {
     }
 };
 
+// nucleotides: the reverse complemented rep, and cluster members in nucleotide letters
+struct NucleotideAligners {
+    Sequence reverseQuery;
+    BlockAligner reverseBlockAligner;
+    int strandCount;
+    bool isReverseQueryMapped;
+    bool memberBlockAlignerInitialized;
+    bool reverseBlockAlignerInitialized;
+    float scorePerColThreshold;
+    std::string reverseQuerySeqBuffer;
+    std::string elementSeqBuffer;
+
+    NucleotideAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen, int strandCount)
+        : reverseQuery(maxSeqLen, Parameters::DBTYPE_NUCLEOTIDES, scoring.subMat, 0, false, par.compBiasCorrection),
+          reverseBlockAligner(Parameters::DBTYPE_NUCLEOTIDES, maxSeqLen, scoring.subMat, &scoring.fastMatrix,
+                              &scoring.evaluer, par.compBiasCorrection, par.compBiasCorrectionScale, -scoring.gapOpen, -scoring.gapExtend),
+          strandCount(strandCount), isReverseQueryMapped(false), memberBlockAlignerInitialized(false), reverseBlockAlignerInitialized(false),
+          scorePerColThreshold(scoring.scorePerColThreshold) {}
+
+    void startRep() {
+        isReverseQueryMapped = false;
+        memberBlockAlignerInitialized = false;
+        reverseBlockAlignerInitialized = false;
+    }
+
+    void mapReverseQuery(Sequence &query);
+};
+
 struct MemberCheck {
     size_t targetId;
     short startDiagonal;
@@ -281,8 +309,10 @@ struct MemberChecks {
     std::vector<size_t> extendedMemberChecks;
     std::vector<size_t> gappedMembers;
     std::vector<ClusterPair> extendedPairs;
+    NucleotideAligners *nucleotideAligners;
 
-    MemberChecks(SwipeBatch *swipeMembers, bool isMemberCheckDeferred, SwipeTargets *swipeTargets = NULL) : checkCount(0), swipeMembers(swipeMembers), isMemberCheckDeferred(isMemberCheckDeferred), swipeTargets(swipeTargets) {}
+    MemberChecks(SwipeBatch *swipeMembers, bool isMemberCheckDeferred, SwipeTargets *swipeTargets = NULL, NucleotideAligners *nucleotideAligners = NULL)
+        : checkCount(0), swipeMembers(swipeMembers), isMemberCheckDeferred(isMemberCheckDeferred), swipeTargets(swipeTargets), nucleotideAligners(nucleotideAligners) {}
 
     MemberCheck &addCheck(size_t targetId, short startDiagonal) {
         if (checkCount == checks.size()) {
