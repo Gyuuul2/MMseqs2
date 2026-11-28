@@ -155,7 +155,7 @@ static void appendAlignmentResult(std::string &alnResultBuffer, char *lineBuffer
 }
 
 // the letters of the nucleotide codes, so that both strands compare alike
-static void copyNucleotides(BaseMatrix *subMat, const char *sequence, size_t length, bool isReverse, std::string &buffer) {
+void copyNucleotides(BaseMatrix *subMat, const char *sequence, size_t length, bool isReverse, std::string &buffer) {
     NucleotideMatrix *nucleotideMatrix = static_cast<NucleotideMatrix *>(subMat);
     buffer.resize(length);
     for (size_t pos = 0; pos < length; pos++) {
@@ -1614,7 +1614,8 @@ int align2clust(int argc, const char **argv, const Command &command) {
         Debug(Debug::ERROR)<< "Error: Both filterCluDBFile and filterSeqDBFile should be provided together.\n";
         EXIT(EXIT_FAILURE);
     }
-    const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db1.c_str())) & Parameters::DBTYPE_EXTENDED_LINFINITY;
+    int dbType = FileUtil::parseDbType(par.db1.c_str());
+    const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(dbType) & Parameters::DBTYPE_EXTENDED_LINFINITY;
     if (isLinfinity) {
         if (par.clusteringMode != Parameters::SET_COVER && par.clusteringMode != Parameters::GREEDY && par.clusteringMode != Parameters::GREEDY_MEM) {
             Debug(Debug::ERROR) << "align2clust supports only --cluster-mode " << Parameters::SET_COVER << ", " << Parameters::GREEDY << " and " << Parameters::GREEDY_MEM
@@ -1640,6 +1641,10 @@ int align2clust(int argc, const char **argv, const Command &command) {
                 Debug(Debug::WARNING) << "We recompute with --include-align-files 0\n";
             }
             par.includeAlignFiles = false;
+        }
+        // nucleotide clusters of the last iteration merge without the member check
+        if (Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES)) {
+            par.filterCluDBFile.clear();
         }
         par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
         return align2clustLinfinity(par);

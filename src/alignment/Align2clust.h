@@ -373,6 +373,7 @@ struct MemberChecks {
 
 void alignMembersSwipe(const Parameters &par, Matcher &matcher, bool &matcherInitialized, MemberChecks &memberChecks, Sequence &query, Sequence &element,
                        DBReader<DBKeyType> *cluSeqDbr, unsigned int swMode, unsigned int threadIdx, bool withRecords, char *alnLineBuffer);
+void copyNucleotides(BaseMatrix *subMat, const char *sequence, size_t length, bool isReverse, std::string &buffer);
 bool canCoverMember(const Parameters &par, int queryLength, int memberLength);
 bool isSwipeLaneMember(size_t position, size_t memberCount);
 void prepareMemberChecks(const Parameters &par, Sequence &query, DBReader<DBKeyType> *cluSeqDbr, bool withRecords, MemberChecks &memberChecks, size_t checkBegin, size_t checkEnd);
