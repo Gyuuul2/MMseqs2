@@ -272,6 +272,12 @@ struct SwipeTargets {
     }
 };
 
+struct SwipeSeed {
+    DBLocalId targetId;
+    int seedQuery;
+    int seedTarget;
+};
+
 // nucleotides: the reverse complemented rep, and cluster members in nucleotide letters
 struct NucleotideAligners {
     Sequence reverseQuery;
@@ -284,6 +290,7 @@ struct NucleotideAligners {
     std::string reverseQuerySeqBuffer;
     std::string elementSeqBuffer;
     std::string querySeqBuffer;
+    std::vector<SwipeSeed> memberSeeds;
 
     NucleotideAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen, int strandCount)
         : reverseQuery(maxSeqLen, Parameters::DBTYPE_NUCLEOTIDES, scoring.subMat, 0, false, par.compBiasCorrection),
@@ -368,11 +375,9 @@ bool alignNextMembers(const Parameters &par, BlockAligner &blockAligner, Matcher
 void alignClusterMembers(const Parameters &par, BlockAligner &blockAligner, Matcher &matcher, bool &matcherInitialized, Sequence &query, Sequence &element,
                          DBReader<DBKeyType> *cluSeqDbr, unsigned int swMode, unsigned int threadIdx, bool withRecords, char *alnLineBuffer,
                          MemberChecks &memberChecks);
-struct SwipeSeed {
-    DBLocalId targetId;
-    int seedQuery;
-    int seedTarget;
-};
+bool alignNucleotideMember(const Parameters &par, BlockAligner &blockAligner, NucleotideAligners &nucleotideAligners, Sequence &query, Sequence &element,
+                           const MemberCheck &check, size_t i, DBReader<DBKeyType> *cluSeqDbr, unsigned int threadIdx, Matcher::result_t *result,
+                           std::vector<SwipeSeed> *memberSeeds);
 bool alignTarget(const Parameters &par, BlockAligner &blockAligner, bool &blockAlignerInitialized, Sequence &query, Sequence &target,
                  float scorePerColThreshold, unsigned short &diagonal, const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result,
                  SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds = NULL);
@@ -484,6 +489,26 @@ void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, M
         swipeTargets.clearTargets();
         for (size_t i = 0; i < memberChecks.extendedPairs.size(); i++) {
             memberChecks.gappedMembers[memberChecks.extendedPairs[i].memberKey] = SIZE_MAX;
+        }
+        // nucleotide members that the lanes do not pass align from their seeds in the block aligner
+        if (memberChecks.nucleotideAligners != NULL) {
+            for (size_t rep = 0, gapped = 0; rep < repKeys.size(); rep++) {
+                bool isRepMapped = false;
+                for (; gapped < memberChecks.extendedMemberChecks.size() && memberChecks.extendedMemberChecks[gapped] < repMemberCheckOffsets[rep + 1]; gapped++) {
+                    size_t i = memberChecks.gappedMembers[gapped];
+                    MemberCheck &check = memberChecks.checks[memberChecks.extendedMemberChecks[gapped]];
+                    if (i == SIZE_MAX || check.isPassing == false) {
+                        continue;
+                    }
+                    if (isRepMapped == false) {
+                        mapRep(query, blockAligner, repKeys[rep]);
+                        memberChecks.nucleotideAligners->mapQuery(query, blockAligner);
+                        isRepMapped = true;
+                    }
+                    check.isPassing = alignNucleotideMember(par, blockAligner, *memberChecks.nucleotideAligners, query, element, check, i, cluSeqDbr, threadIdx, NULL, NULL);
+                }
+            }
+            continue;
         }
         size_t gapped = 0;
         for (size_t rep = 0; rep < repKeys.size(); rep++) {
