@@ -2010,7 +2010,7 @@ struct TargetAligners {
           blockAligner(scoring.isNucleotide ? Parameters::DBTYPE_NUCLEOTIDES : Parameters::DBTYPE_AMINO_ACIDS, maxSeqLen, scoring.subMat, &scoring.fastMatrix,
                        &scoring.evaluer, par.compBiasCorrection, par.compBiasCorrectionScale,
                        -scoring.gapOpen, -scoring.gapExtend),
-          swipeTargets(par, scoring.subMat, scoring.evaluer),
+          swipeTargets(par, scoring.subMat, scoring.evaluer, scoring.isNucleotide),
           nucleotideAligners(scoring.isNucleotide ? new NucleotideAligners(par, scoring, maxSeqLen, 2) : NULL) {}
 
     ~TargetAligners() {
@@ -3480,7 +3480,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         query.mapSequence(repKey, repKey, repData, repLength);
         blockAligner.setQuery(&query);
     };
-    bool isSwipeEnabled = par.align2clustAlignerMode != Parameters::ALIGNER_MODE_FARRAR && par.gapOpen.values.aminoacid() >= par.gapExtend.values.aminoacid() && scoring.isNucleotide == false;
+    bool isSwipeEnabled = par.align2clustAlignerMode != Parameters::ALIGNER_MODE_FARRAR && (scoring.isNucleotide || par.gapOpen.values.aminoacid() >= par.gapExtend.values.aminoacid());
 
     std::deque<FetchedSequences *> handedOffFetches;
     std::deque<FetchedSequences *> ownKeyFetches;
@@ -4706,11 +4706,14 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                         unsigned short diagonal = 0;
                         bool isAccepted = alignTarget(par, aligners->blockAligner, blockAlignerInitialized, aligners->query, aligners->target, scoring.scorePerColThreshold, diagonal, NULL, 0, NULL,
                                                       isSwipeEnabled ? &aligners->swipeTargets : NULL);
+                        // a target not accepted here, queued or not, also goes to the reverse complemented rep
                         if (isAccepted == false && scoring.isNucleotide) {
                             NucleotideAligners &nucleotide = *aligners->nucleotideAligners;
                             nucleotide.mapReverseQuery(aligners->query);
+                            aligners->swipeTargets.swapStrand();
                             isAccepted = alignTarget(par, nucleotide.reverseBlockAligner, nucleotide.reverseBlockAlignerInitialized, nucleotide.reverseQuery, aligners->target,
-                                                     scoring.scorePerColThreshold, diagonal, NULL, 0, NULL, NULL);
+                                                     scoring.scorePerColThreshold, diagonal, NULL, 0, NULL, isSwipeEnabled ? &aligners->swipeTargets : NULL);
+                            aligners->swipeTargets.swapStrand();
                         }
                         if (isAccepted) {
                             const ClusterPair pair = { record.repOrderKeyFirstTarget.repKey, targetKey };
@@ -4725,6 +4728,12 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 }
                 // lanes finish the pairs out of rep order
                 SORT_SERIAL(pairs.begin(), pairs.end(), ClusterPair::compareByRep);
+                // a nucleotide target can pass on both strands
+                if (scoring.isNucleotide) {
+                    pairs.erase(std::unique(pairs.begin(), pairs.end(), [](const ClusterPair &first, const ClusterPair &second) {
+                        return first.repKey == second.repKey && first.memberKey == second.memberKey;
+                    }), pairs.end());
+                }
                 // log the pairs in batch order
                 bool needsKeyRead = false;
                 size_t doneRepOrderKey = 0;
