@@ -165,6 +165,7 @@ struct KmerExchange {
     unsigned int globalIdBits;
     size_t maxRepSeqCount;
     size_t partitionsPerRange;
+    float kmersPerSequenceScale;
 };
 
 static inline void putAdjKeyCode(KmerCodeWriter &writer, const KmerExchange &exchange, unsigned int adjKey) {
@@ -189,7 +190,7 @@ static size_t getPartitionFirstKey(const KmerExchange &exchange, size_t sendSpli
     return exchange.sendSplitKeyOffsets[sendSplit] + (partition * (exchange.sendSplitKeyOffsets[sendSplit + 1] - exchange.sendSplitKeyOffsets[sendSplit]) + exchange.partitionsPerRange - 1) / exchange.partitionsPerRange;
 }
 
-static void readSeedMemberFlushes(const Parameters &par, size_t sendSplit) {
+static void readSeedMemberFlushes(const Parameters &par, const KmerExchange &exchange, size_t sendSplit) {
     if (seedMemberFiles.empty() || sendSplit == seedMemberSendSplit) {
         return;
     }
@@ -213,7 +214,6 @@ static void readSeedMemberFlushes(const Parameters &par, size_t sendSplit) {
             }
         }
     }
-    float kmersPerSequenceScale = par.kmersPerSequenceScale.values.aminoacid();
 #pragma omp parallel for schedule(dynamic, 1) num_threads(par.threads)
     for (size_t flush = 0; flush < seedMemberFlushes.size(); flush++) {
         SeedMemberFlush &memberFlush = seedMemberFlushes[flush];
@@ -229,7 +229,7 @@ static void readSeedMemberFlushes(const Parameters &par, size_t sendSplit) {
             size_t length = pairs[2 * i + 3] - pairs[2 * i + 1];
             memberFlush.repKeys[i] = pairs[2 * i];
             memberFlush.offsets[i] = pairs[2 * i + 1];
-            memberFlush.slotOffsets[i + 1] = memberFlush.slotOffsets[i] + computeSeqKmerCount(static_cast<int>(length), par.kmerSize, par.kmersPerSequence, kmersPerSequenceScale)
+            memberFlush.slotOffsets[i + 1] = memberFlush.slotOffsets[i] + computeSeqKmerCount(static_cast<int>(length), par.kmerSize, par.kmersPerSequence, exchange.kmersPerSequenceScale)
                                              + (length + sizeof(PackedKmerPosition) - 1) / sizeof(PackedKmerPosition);
         }
     }
@@ -273,14 +273,13 @@ static size_t addKeySplits(const Parameters &par, DBReader<DBKeyType> &seqDbr, c
     // ids must fit next to the hash and the adjKey
     size_t keyLimit = (1ULL << (128 - 1 - 64 - exchange.adjKeyBits)) - 1;
     const DBReader<DBKeyType>::Index *index = seqDbr.getIndex();
-    float kmersPerSequenceScale = par.kmersPerSequenceScale.values.aminoacid();
     size_t firstRange = (to > from) ? seqDbr.findIdRange(from) : seqDbr.getIndexSize();
     size_t keySplitKmers = 0;
     size_t maxKmers = 0;
     for (size_t range = firstRange; range < seqDbr.getIndexSize() && index[range].id < to; range++) {
         size_t rangeFrom = std::max(static_cast<size_t>(index[range].id), from);
         size_t rangeTo = std::min(seqDbr.getRangeEndId(range), to);
-        size_t seqKmers = computeSeqKmerCount(static_cast<int>(index[range].length - 2), par.kmerSize, par.kmersPerSequence, kmersPerSequenceScale);
+        size_t seqKmers = computeSeqKmerCount(static_cast<int>(index[range].length - 2), par.kmerSize, par.kmersPerSequence, exchange.kmersPerSequenceScale);
         size_t rangeReps = countRepresentatives(dbFrom, rangeFrom, rangeTo);
         size_t cutKey = rangeFrom;
         while (keySplitKmers + rangeReps * seqKmers + getSeedMemberSlots(cutKey, rangeTo) > kmerCapacity || rangeTo - keySplitOffsets.back() > keyLimit) {
@@ -1232,7 +1231,7 @@ static void extractKeySplitKmers(Parameters &par, DBReader<DBKeyType> &seqDbr, B
     setKeySplitShifts(exchange, keySplit);
     PackedKmerPosition *kmers = keySplitKmers.kmers;
     // seed member sequences fill the end of the k-mer array
-    readSeedMemberFlushes(par, std::upper_bound(exchange.sendSplitKeyOffsets.begin(), exchange.sendSplitKeyOffsets.end(), keySplit.firstKey) - exchange.sendSplitKeyOffsets.begin() - 1);
+    readSeedMemberFlushes(par, exchange, std::upper_bound(exchange.sendSplitKeyOffsets.begin(), exchange.sendSplitKeyOffsets.end(), keySplit.firstKey) - exchange.sendSplitKeyOffsets.begin() - 1);
     std::vector<size_t> flushFirst(seedMemberFlushes.size());
     std::vector<size_t> flushEnd(seedMemberFlushes.size());
     std::vector<size_t> dataOffsets(seedMemberFlushes.size() + 1, 0);
@@ -1259,8 +1258,14 @@ static void extractKeySplitKmers(Parameters &par, DBReader<DBKeyType> &seqDbr, B
         }
     }
     std::vector<size_t> readChunkOffsets = seqDbr.getSplitKeyOffsets(keySplit.firstKey, keySplit.endKey, exchange.readChunkLimit, 0);
-    size_t kmerCount = fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, T, includeAdjacency, L>(
-        kmers, capacity - memberSlots, seqDbr, par, subMat, true, 0, SIZE_MAX, NULL, readChunkOffsets).first;
+    size_t kmerCount;
+    if (Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)) {
+        kmerCount = fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, T, includeAdjacency, L>(
+            kmers, capacity - memberSlots, seqDbr, par, subMat, true, 0, SIZE_MAX, NULL, readChunkOffsets).first;
+    } else {
+        kmerCount = fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, T, includeAdjacency, L>(
+            kmers, capacity - memberSlots, seqDbr, par, subMat, true, 0, SIZE_MAX, NULL, readChunkOffsets).first;
+    }
     std::vector<SeedMember>().swap(seedMembers);
 
     SORT_PARALLEL(kmers, kmers + kmerCount);
@@ -1374,14 +1379,13 @@ static const KeySplitKmers &getKeySplitKmers(Parameters &par, DBReader<DBKeyType
 }
 
 // k-mer array slots of keys [from, to) in the send split
-static size_t getMaxKmerCount(const Parameters &par, DBReader<DBKeyType> &seqDbr, size_t from, size_t to) {
+static size_t getMaxKmerCount(const Parameters &par, DBReader<DBKeyType> &seqDbr, const KmerExchange &exchange, size_t from, size_t to) {
     const DBReader<DBKeyType>::Index *index = seqDbr.getIndex();
-    float kmersPerSequenceScale = par.kmersPerSequenceScale.values.aminoacid();
     size_t maxKmerCount = 0;
     for (size_t range = seqDbr.findIdRange(from); range < seqDbr.getIndexSize() && index[range].id < to; range++) {
         size_t rangeFrom = std::max(static_cast<size_t>(index[range].id), from);
         size_t rangeTo = std::min(seqDbr.getRangeEndId(range), to);
-        size_t seqKmers = computeSeqKmerCount(static_cast<int>(index[range].length - 2), par.kmerSize, par.kmersPerSequence, kmersPerSequenceScale);
+        size_t seqKmers = computeSeqKmerCount(static_cast<int>(index[range].length - 2), par.kmerSize, par.kmersPerSequence, exchange.kmersPerSequenceScale);
         maxKmerCount += countRepresentatives(sendSplitFirstKey, rangeFrom, rangeTo) * seqKmers;
     }
     return maxKmerCount + getSeedMemberSlots(from, to);
@@ -1392,7 +1396,7 @@ template <typename T, bool includeAdjacency, typename L>
 static const KeySplitKmers &extractNewKeySplitKmers(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatrix *subMat, const KmerExchange &exchange,
                                             KeySplitPref &pref, const KeySplit &keySplit) {
     size_t ownKeySplit = pref.keptKeySplits.size();
-    size_t maxKmerCount = getMaxKmerCount(par, seqDbr, keySplit.firstKey, keySplit.endKey);
+    size_t maxKmerCount = getMaxKmerCount(par, seqDbr, exchange, keySplit.firstKey, keySplit.endKey);
     pref.maxKmerCounts.push_back(maxKmerCount);
 
     pref.keptKeySplits.push_back(KeySplitKmers());
@@ -1516,7 +1520,7 @@ static std::string sendFingerprints(Parameters &par, DBReader<DBKeyType> &seqDbr
     size_t ownSendSplits = sendQueue.getItemCount(MMseqsNode::rank);
     for (size_t sendSplit = sendQueue.takeNextItem(); sendSplit < exchange.sendSplitCount; sendSplit = sendQueue.takeNextItem()) {
         setSendSplit(par, exchange, sendSplit);
-        readSeedMemberFlushes(par, sendSplit);
+        readSeedMemberFlushes(par, exchange, sendSplit);
         size_t dbFrom = exchange.sendSplitKeyOffsets[sendSplit];
         size_t dbTo = exchange.sendSplitKeyOffsets[sendSplit + 1];
         // a key split stays in one target split
@@ -1537,7 +1541,7 @@ static std::string sendFingerprints(Parameters &par, DBReader<DBKeyType> &seqDbr
             KeySplit keySplit = { keySplitOffsets[i], keySplitOffsets[i + 1], getBitWidth(keySplitOffsets[i + 1] - keySplitOffsets[i]) };
             ownKeySplits.push_back(keySplit);
             keySplitLines += SSTR(keySplit.firstKey) + "\t" + SSTR(keySplit.endKey) + "\n";
-            sendSplitKmerCount += getMaxKmerCount(par, seqDbr, keySplit.firstKey, keySplit.endKey);
+            sendSplitKmerCount += getMaxKmerCount(par, seqDbr, exchange, keySplit.firstKey, keySplit.endKey);
         }
         // keep none of a send split that does not fit, freed k-mers are read again
         if (pref.isKeeping && pref.keptSize + sendSplitKmerCount > pref.keySplitKmerCapacity) {
@@ -4181,10 +4185,10 @@ static void serveSeedMembers(const Parameters &par, DBReader<DBKeyType> &seqDbr,
 }
 
 template <typename T, bool includeAdjacency, typename L>
-void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatrix *subMat, size_t memoryLimit) {
+void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatrix *subMat, size_t memoryLimit, float kmersPerSequenceScale) {
     const DBReader<DBKeyType>::Index *index = seqDbr.getIndex();
-    float kmersPerSequenceScale = par.kmersPerSequenceScale.values.aminoacid();
     KmerExchange exchange;
+    exchange.kmersPerSequenceScale = kmersPerSequenceScale;
     size_t totalKmerCount = 0;
     size_t totalCost = 0;
     size_t seedMemberCount = 0;
@@ -4282,9 +4286,9 @@ void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatr
     kmermatcherKeySplitPref<T, includeAdjacency, L>(par, seqDbr, subMat, exchange, sendQueue, totalKmerCount, minPassLimit, receiverKmerSize, localNodes, values);
 }
 
-template void kmermatcherLinfinity<short, true, unsigned short>(Parameters &, DBReader<DBKeyType> &, BaseMatrix *, size_t);
-template void kmermatcherLinfinity<short, false, unsigned short>(Parameters &, DBReader<DBKeyType> &, BaseMatrix *, size_t);
-template void kmermatcherLinfinity<int, true, unsigned short>(Parameters &, DBReader<DBKeyType> &, BaseMatrix *, size_t);
-template void kmermatcherLinfinity<int, false, unsigned short>(Parameters &, DBReader<DBKeyType> &, BaseMatrix *, size_t);
-template void kmermatcherLinfinity<int, true, int>(Parameters &, DBReader<DBKeyType> &, BaseMatrix *, size_t);
-template void kmermatcherLinfinity<int, false, int>(Parameters &, DBReader<DBKeyType> &, BaseMatrix *, size_t);
+template void kmermatcherLinfinity<short, true, unsigned short>(Parameters &, DBReader<DBKeyType> &, BaseMatrix *, size_t, float);
+template void kmermatcherLinfinity<short, false, unsigned short>(Parameters &, DBReader<DBKeyType> &, BaseMatrix *, size_t, float);
+template void kmermatcherLinfinity<int, true, unsigned short>(Parameters &, DBReader<DBKeyType> &, BaseMatrix *, size_t, float);
+template void kmermatcherLinfinity<int, false, unsigned short>(Parameters &, DBReader<DBKeyType> &, BaseMatrix *, size_t, float);
+template void kmermatcherLinfinity<int, true, int>(Parameters &, DBReader<DBKeyType> &, BaseMatrix *, size_t, float);
+template void kmermatcherLinfinity<int, false, int>(Parameters &, DBReader<DBKeyType> &, BaseMatrix *, size_t, float);
