@@ -1465,16 +1465,16 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 size_t targetLength = seqDbr->getSeqLen(targetId);
                 unsigned short diagonal = targetsWithDiagonal[targetIdx].second.diagonal;
                 const bool isReverse = reversePrefilterResult && targetsWithDiagonal[targetIdx].second.prefScore < 0;
-                if (scoring.isNucleotide) {
-                    // align the queued targets once they fill the lanes, within a rep unless member checks wait
-                    if (memberChecks.isMemberCheckDeferred == false && swipeTargets.targetKeys.size() >= SwipeExtender::LANES * SwipeExtender::LANES) {
-                        alignPendingResults(false);
-                        for (const ClusterPair &pair : swipePairs) {
-                            if (pair.repKey == queryKey) {
-                                clusterResult.memberIds.push_back(getSeqId(pair.memberKey));
-                            }
+                // align the queued targets once they fill the lanes, within a rep unless member checks wait
+                if (memberChecks.isMemberCheckDeferred == false && swipeTargets.targetKeys.size() >= SwipeExtender::LANES * SwipeExtender::LANES) {
+                    alignPendingResults(false);
+                    for (const ClusterPair &pair : swipePairs) {
+                        if (pair.repKey == queryKey) {
+                            clusterResult.memberIds.push_back(getSeqId(pair.memberKey));
                         }
                     }
+                }
+                if (scoring.isNucleotide) {
                     copyNucleotides(scoring.subMat, targetSequence, targetLength, false, targetSeqBuffer);
                     targetSequence = targetSeqBuffer.c_str();
                 }
