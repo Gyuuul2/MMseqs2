@@ -1209,6 +1209,13 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 prefRepSizePair[i].id = seqDbr->getId(clusterId);
                 prefRepSizePair[i].len = static_cast<DBLocalId>(seqDbr->getSeqLen(prefRepSizePair[i].id));
                 prefRepSizePair[i].size = (*data == '\0') ? 1 : Util::countLines(data, dataSize);
+                // a target on both strands has a reverse line after its forward line
+                DBKeyType prevKey = DB_KEY_INVALID;
+                for (char *line = (char *) data; reversePrefilterResult && *line != '\0'; line = Util::skipLine(line)) {
+                    DBKeyType key = Util::fast_atoi<DBKeyType>(line);
+                    prefRepSizePair[i].size -= (key == prevKey);
+                    prevKey = key;
+                }
             }
         }
         SORT_PARALLEL(prefRepSizePair, prefRepSizePair + dbSize, PrefInfo::compareBySizeAndId);
@@ -1432,6 +1439,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
             size_t alignmentId = alnDbr.getId(queryKey);
             char *alignmentData = alnDbr.getData(alignmentId, threadIdx);
             size_t prefSize = 0;
+            DBKeyType prevKey = DB_KEY_INVALID;
             while (*alignmentData != '\0') {
                 hit_t hit = QueryMatcher::parsePrefilterHit(alignmentData);
                 size_t targetId = getSeqId(hit.seqId);
@@ -1439,7 +1447,8 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                     targetsWithDiagonal.push_back(std::make_pair(targetId, hit));
                 }
                 alignmentData = Util::skipLine(alignmentData);
-                prefSize++;
+                prefSize += (hit.seqId != prevKey);
+                prevKey = hit.seqId;
             }
             clusterResult.prefSize = prefSize;
 
@@ -1464,6 +1473,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
             swipeTargets.startRep(queryKey);
             // defer extensions while the deferred sets fit their memory
             std::vector<SwipeSeed> *swipeSeeds = (isDeferring && deferredSetBytes <= deferredSetLimit) ? &clusterResult.swipeSeeds : NULL;
+            size_t forwardAcceptedTarget = SIZE_MAX;
 
             for (size_t targetIdx = 0; targetIdx < targetsWithDiagonal.size(); targetIdx++) {
                 if (loadAssignedCluster(assignedCluster, representativeId) != DB_LOCAL_ID_INVALID) {
@@ -1490,11 +1500,15 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 if (loadAssignedCluster(assignedCluster, targetId) != DB_LOCAL_ID_INVALID) {
                     continue;
                 }
+                const bool isReverse = reversePrefilterResult && targetsWithDiagonal[targetIdx].second.prefScore < 0;
+                // the reverse line of a target on both strands aligns only if its forward line did not pass
+                if (isReverse && targetId == forwardAcceptedTarget) {
+                    continue;
+                }
 
                 const char *targetSequence = seqDbr->getData(targetId, threadIdx);
                 size_t targetLength = seqDbr->getSeqLen(targetId);
                 unsigned short diagonal = targetsWithDiagonal[targetIdx].second.diagonal;
-                const bool isReverse = reversePrefilterResult && targetsWithDiagonal[targetIdx].second.prefScore < 0;
                 // align the queued targets once they fill the lanes, within a rep unless member checks wait
                 if (memberChecks.isMemberCheckDeferred == false && swipeTargets.targetKeys.size() >= SwipeExtender::LANES * SwipeExtender::LANES) {
                     alignPendingResults(false);
@@ -1513,6 +1527,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 if (isReverse == false) {
                     isAccepted = alignTarget(par, blockAligner, blockAlignerInitialized, query, target, scoring.scorePerColThreshold, diagonal, assignedCluster, targetId,
                                              includeAlignFiles ? &targetResult : NULL, isTargetSwipeEnabled ? &swipeTargets : NULL, swipeSeeds);
+                    forwardAcceptedTarget = isAccepted ? targetId : SIZE_MAX;
                 }
                 // without a prefilter strand, a nucleotide target not accepted here, queued or not, also goes to the reverse complemented rep
                 if (isReverse || (isAccepted == false && scoring.isNucleotide && reversePrefilterResult == false)) {

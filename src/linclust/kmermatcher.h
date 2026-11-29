@@ -85,7 +85,18 @@ struct __attribute__((__packed__)) AdjacentData<false> {
     unsigned char get(int) const { return '\0'; }
 };
 
-// [ isWholeSequence | k-mer | adjKey | maxSeqLen - seqLen | id | pos ]
+// nucleotide records: strands of the sequence that hold the k-mer, pairs: strands of the rep the target aligns to
+static const unsigned int STRAND_BITS = 2;
+static const unsigned int FORWARD_STRAND = 1;
+static const unsigned int REVERSE_STRAND = 2;
+
+// a pair aligns forward if rep and member share a strand, reverse if they have opposite ones
+static inline unsigned int getStrandMask(unsigned int repStrands, unsigned int memberStrands) {
+    unsigned int oppositeStrands = ((memberStrands << 1) | (memberStrands >> 1)) & (FORWARD_STRAND | REVERSE_STRAND);
+    return ((repStrands & memberStrands) ? FORWARD_STRAND : 0) | ((repStrands & oppositeStrands) ? REVERSE_STRAND : 0);
+}
+
+// [ isWholeSequence | k-mer | adjKey | maxSeqLen - seqLen | id | strands | pos ]
 struct PackedKmerPosition {
     static const unsigned int WHOLE_SEQUENCE_SHIFT = 127;
     static const unsigned int RESIDUE_BITS = 5;
@@ -93,11 +104,14 @@ struct PackedKmerPosition {
     static unsigned int adjKeyShift;
     static unsigned int seqLenShift;
     static unsigned int idShift;
+    // 0 for amino acids
+    static unsigned int strandBits;
+    static size_t unknownPos;
     static size_t maxSeqLen;
     __extension__ typedef unsigned __int128 uint128;
     uint128 value;
 
-    void set(size_t kmer, unsigned int adjKey, size_t seqLen, DBKeyType id, size_t pos, bool isWholeSequence) {
+    void set(size_t kmer, unsigned int adjKey, size_t seqLen, DBKeyType id, size_t pos, unsigned int strands, bool isWholeSequence) {
         value = (static_cast<uint128>(isWholeSequence) << WHOLE_SEQUENCE_SHIFT)
                 | (static_cast<uint128>(id) << idShift);
         // linfinity records have no length and position
@@ -109,7 +123,7 @@ struct PackedKmerPosition {
         } else {
             value |= (static_cast<uint128>(kmer) << kmerShift) | (static_cast<uint128>(adjKey) << adjKeyShift);
         }
-        value |= pos & getUnknownPos();
+        value |= (pos & unknownPos) | (static_cast<size_t>(strands) << (idShift - strandBits));
     }
 
     bool isWholeSequence() const { return (value >> WHOLE_SEQUENCE_SHIFT) != 0; }
@@ -119,9 +133,11 @@ struct PackedKmerPosition {
     unsigned char getAdjacentSeq(int index) const { return getAdjacentSeq(getAdjKey(), index); }
     size_t getSeqLen() const { return maxSeqLen - getBits(seqLenShift, adjKeyShift); }
     DBKeyType getId() const { return getBits(idShift, seqLenShift); }
-    size_t getPos() const { return getBits(0, idShift); }
-    static size_t getUnknownPos() { return (static_cast<size_t>(1) << idShift) - 1; }
-    bool hasPos() const { return getPos() != getUnknownPos(); }
+    size_t getPos() const { return static_cast<size_t>(value) & unknownPos; }
+    bool hasPos() const { return getPos() != unknownPos; }
+    unsigned int getStrands() const { return (static_cast<size_t>(value) >> (idShift - strandBits)) & ((1u << strandBits) - 1); }
+    // id with the strands below it
+    size_t getIdAndStrands() const { return getBits(idShift - strandBits, seqLenShift); }
 
     bool operator<(const PackedKmerPosition &other) const {
         uint64_t upper = static_cast<uint64_t>(value >> 64);
@@ -149,7 +165,7 @@ struct PackedDiagonalKmerPosition {
     __extension__ typedef unsigned __int128 uint128;
     uint128 value;
 
-    void set(size_t kmer, unsigned int adjKey, size_t seqLen, DBKeyType id, size_t pos, bool) {
+    void set(size_t kmer, unsigned int adjKey, size_t seqLen, DBKeyType id, size_t pos, unsigned int, bool) {
         bool isWholeSequence = (static_cast<uint128>(kmer) >> (WHOLE_SEQUENCE_SHIFT - kmerShift)) != 0;
         unsigned int shift = isWholeSequence ? idShift - 1 : 0;
         value = (static_cast<uint128>(isWholeSequence) << WHOLE_SEQUENCE_SHIFT)
@@ -252,6 +268,7 @@ struct __attribute__((__packed__)) KmerPosition {
     DBKeyType getId() const { return id; }
     size_t getPos() const { return pos; }
     bool hasPos() const { return pos >= 0; }
+    unsigned int getStrands() const { return 0; }
     void setRepSequenceAndIdAndDiag(size_t repSeqId, DBKeyType id, T diagonal) {
         kmer = repSeqId;
         this->id = id;
@@ -337,11 +354,36 @@ struct __attribute__((__packed__)) KmerPosition {
     }
 };
 
+// nucleotide k-mers without diagonal: bit 63 of the k-mer marks the forward strand, seed members have no position and both strands
+template <typename T, bool includeAdjacency = false, typename L = T>
+struct __attribute__((__packed__)) KmerPositionRev : public KmerPosition<T, includeAdjacency, L> {
+    size_t getKmer() const { return BIT_CLEAR(this->kmer, 63); }
+    unsigned int getStrands() const {
+        if (this->hasPos() == false) {
+            return FORWARD_STRAND | REVERSE_STRAND;
+        }
+        return BIT_CHECK(this->kmer, 63) ? FORWARD_STRAND : REVERSE_STRAND;
+    }
+
+    static bool compareKmer(const KmerPositionRev &first, const KmerPositionRev &second) {
+        return first.getKmer() < second.getKmer();
+    }
+
+    static bool compareKmerAndAdjKeyAndSeqLenAndIdAndPos(const KmerPositionRev &first, const KmerPositionRev &second) {
+        if(first.getKmer() != second.getKmer()) return first.getKmer() < second.getKmer();
+        if(first.getAdjKey() != second.getAdjKey()) return first.getAdjKey() < second.getAdjKey();
+        if(first.seqLen != second.seqLen) return first.seqLen > second.seqLen;
+        if(first.id != second.id) return first.id < second.id;
+        if(first.getStrands() != second.getStrands()) return first.getStrands() < second.getStrands();
+        return first.pos < second.pos;
+    }
+};
+
 struct __attribute__((__packed__)) KmerEntry {
     DBKeyType seqId;
     short diagonal;
     unsigned char score;
-    void setReverse(bool ){
+    void setReverse(unsigned char ){
         ;
     }
     unsigned char getRev(){
@@ -353,8 +395,9 @@ struct __attribute__((__packed__)) KmerEntryRev {
     DBKeyType seqId;
     short diagonal;
     unsigned char score;
+    // diagonal path: 1 if reverse, without diagonal: the strand mask
     unsigned char rev;
-    void setReverse(bool rev){
+    void setReverse(unsigned char rev){
         this->rev = rev;
     }
     unsigned char getRev(){
@@ -397,7 +440,7 @@ public:
 };
 
 template <int TYPE, typename T, bool includeAdjacency = false>
-void mergeKmerFilesAndOutput(DBWriter & dbw, std::vector<std::string> tmpFiles, std::vector<char> &repSequence, int numThreads = 1, int maxIter = 1);
+void mergeKmerFilesAndOutput(DBWriter & dbw, std::vector<std::string> tmpFiles, std::vector<char> &repSequence, int numThreads = 1, int maxIter = 1, bool isStrandMask = false);
 
 typedef std::priority_queue<FileKmerPosition, std::vector<FileKmerPosition>, CompareResultBySeqId> KmerPositionQueue;
 

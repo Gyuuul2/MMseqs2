@@ -1929,6 +1929,8 @@ private:
         }
         size_t firstRecord = parse.firstRecord;
         size_t firstTarget = parse.firstTarget;
+        // nucleotide targets carry the strand mask in the low bits
+        const unsigned int strandBits = Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES) ? STRAND_BITS : 0;
         parse.nextEntry = forEachEntryChunk(parse.nextEntry, partCount, 1, isOneStep, [&](size_t begin, size_t end) {
             std::vector<TargetSplitPiece> pieces(prefDbs.size());
             size_t fetchSize = 0;
@@ -1952,8 +1954,9 @@ private:
                             size_t targetCount = (((passClasses >> sizeClass) & 1) != 0) ? pieces[i].targetCount : 0;
                             DBKeyType target = prefFiles[i].firstKey - 1;
                             for (size_t k = 0; k < targetCount; k++) {
-                                target += Util::getPrefKey(data);
-                                repTargets[repTargetCount++] = target;
+                                uint64_t code = Util::getPrefKey(data);
+                                target += code >> strandBits;
+                                repTargets[repTargetCount++] = (target << strandBits) | (code & ((1u << strandBits) - 1));
                             }
                             pieces[i].next();
                         }
@@ -1966,12 +1969,12 @@ private:
                     for (size_t first = 0; first < repTargetCount; first += maxRecordTargetCount, j++) {
                         RepTargetsRecord &record = records[j];
                         record.repOrderKeyFirstTarget.repKey = (sizeClassCount - 1 - sizeClass) * paddedDbSize + repKey;
-                        record.repOrderKeyFirstTarget.memberKey = repTargets[first];
+                        record.repOrderKeyFirstTarget.memberKey = repTargets[first] >> strandBits;
                         record.targetCount = static_cast<unsigned int>(std::min(repTargetCount - first, maxRecordTargetCount));
                         record.targetOffset = repTargets + first - targets.data();
                         record.readSize = repSize;
                         for (unsigned int i = 0; i < record.targetCount; i++) {
-                            size_t targetLength = seqDbr.getSeqLenFromRange(targetRange, repTargets[first + i]);
+                            size_t targetLength = seqDbr.getSeqLenFromRange(targetRange, repTargets[first + i] >> strandBits);
                             record.readSize += targetLength + 2 + FETCHED_KEY_SIZE;
                             alignCells += (repSize - FETCHED_KEY_SIZE - 2) * targetLength;
                         }
@@ -2819,6 +2822,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     size_t memberSplitSize = memoryLimit / MEMBER_SPLIT_MEMORY_DIVISOR;
     size_t pageSize = Util::getPageSize();
     AlignmentScoring scoring(par, representativeResidues, seqDbr.getDbtype());
+    // nucleotide prefilter targets carry the strand mask below the key
+    const unsigned int strandBits = scoring.isNucleotide ? STRAND_BITS : 0;
     unsigned int swMode = Alignment::initSWMode(par.alignmentMode, par.covThr, par.seqIdThr);
     const std::string acceptedFile = par.db3 + "_accepted." + SSTR(rank);
     FILE *acceptedHandle = FileUtil::openAndDelete(acceptedFile.c_str(), "w");
@@ -3309,8 +3314,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 size_t entry = sequences.recordEntryOffsets[i - sequences.begin];
                 const DBKeyType *targets = prefilterTargets[sequences.prefilterBuffer].data() + record.targetOffset;
                 for (unsigned int j = 0; j < record.targetCount; j++) {
-                    if (isAssigned(targets[j]) == false) {
-                        threadRecordKeys[thread_idx].emplace_back(targets[j], entry + 1 + j);
+                    if (isAssigned(targets[j] >> strandBits) == false) {
+                        threadRecordKeys[thread_idx].emplace_back(targets[j] >> strandBits, entry + 1 + j);
                     }
                 }
                 if (threadRecordKeys[thread_idx].size() > targetsBegin) {
@@ -4606,7 +4611,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 size_t repLength = seqDbr.getSeqLenFromRange(repRange, record.repOrderKeyFirstTarget.repKey % paddedDbSize);
                 size_t targetRange = SIZE_MAX;
                 for (unsigned int j = 0; j + 1 < record.targetCount && recordEndCells * maxBatches > fetchAlignmentCells * batchOffsets.size(); j++) {
-                    cells += repLength * seqDbr.getSeqLenFromRange(targetRange, targets[j]);
+                    cells += repLength * seqDbr.getSeqLenFromRange(targetRange, targets[j] >> strandBits);
                     if (cells * maxBatches >= fetchAlignmentCells * batchOffsets.size()) {
                         batchOffsets.push_back(i);
                         batchFirstTargets.push_back(j + 1);
@@ -4677,7 +4682,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                     bool blockAlignerInitialized = false;
                     const DBKeyType *targets = prefilterTargets[currentSequences.prefilterBuffer].data() + record.targetOffset;
                     for (unsigned int j = firstTarget; j < endTarget && isAssigned(record.repOrderKeyFirstTarget.repKey) == false; j++) {
-                        DBKeyType targetKey = targets[j];
+                        DBKeyType targetKey = targets[j] >> strandBits;
+                        unsigned int strandMask = scoring.isNucleotide ? (targets[j] & (FORWARD_STRAND | REVERSE_STRAND)) : FORWARD_STRAND;
                         if (isAssigned(targetKey)) {
                             continue;
                         }
@@ -4710,10 +4716,13 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                         }
                         aligners->target.mapSequence(targetKey, targetKey, targetData, targetLength);
                         unsigned short diagonal = 0;
-                        bool isAccepted = alignTarget(par, aligners->blockAligner, blockAlignerInitialized, aligners->query, aligners->target, scoring.scorePerColThreshold, diagonal, NULL, 0, NULL,
-                                                      isSwipeEnabled ? &aligners->swipeTargets : NULL);
-                        // a target not accepted here, queued or not, also goes to the reverse complemented rep
-                        if (isAccepted == false && scoring.isNucleotide) {
+                        bool isAccepted = false;
+                        if (strandMask & FORWARD_STRAND) {
+                            isAccepted = alignTarget(par, aligners->blockAligner, blockAlignerInitialized, aligners->query, aligners->target, scoring.scorePerColThreshold, diagonal, NULL, 0, NULL,
+                                                     isSwipeEnabled ? &aligners->swipeTargets : NULL);
+                        }
+                        // with the reverse strand in its mask, a target not accepted forward, queued or not, goes to the reverse complemented rep
+                        if (isAccepted == false && (strandMask & REVERSE_STRAND)) {
                             isAccepted = alignReverseTarget(par, *aligners->nucleotideAligners, aligners->query, aligners->target, scoring.scorePerColThreshold, diagonal, NULL, 0, NULL,
                                                             isSwipeEnabled ? &aligners->swipeTargets : NULL, NULL);
                         }

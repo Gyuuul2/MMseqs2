@@ -160,6 +160,8 @@ struct KmerExchange {
     unsigned int adjKeyCodeBits;
     unsigned int kmerHashShift;
     unsigned int globalIdBits;
+    // nucleotide ids carry the strands below them
+    unsigned int strandBits;
     size_t maxRepSeqCount;
     size_t partitionsPerRange;
     float kmersPerSequenceScale;
@@ -263,8 +265,8 @@ static bool compareKmerHash(const PackedKmerPosition &kmer, uint64_t hash) {
 
 static size_t addKeySplits(const Parameters &par, DBReader<DBKeyType> &seqDbr, const KmerExchange &exchange, size_t dbFrom, size_t from, size_t to, size_t kmerCapacity,
                            std::vector<size_t> &keySplitOffsets) {
-    // ids must fit next to the hash and the adjKey
-    size_t keyLimit = (1ULL << (128 - 1 - 64 - exchange.adjKeyBits)) - 1;
+    // ids must fit next to the hash, the adjKey and the strands
+    size_t keyLimit = (1ULL << (128 - 1 - 64 - exchange.adjKeyBits - exchange.strandBits)) - 1;
     const DBReader<DBKeyType>::Index *index = seqDbr.getIndex();
     size_t firstRange = (to > from) ? seqDbr.findIdRange(from) : seqDbr.getIndexSize();
     size_t keySplitKmers = 0;
@@ -1222,10 +1224,12 @@ static void closeKeySplitAnswers(const Parameters &par, KeySplitPref &pref, Answ
 }
 
 static void setKeySplitShifts(const KmerExchange &exchange, const KeySplit &keySplit) {
-    PackedKmerPosition::idShift = 0;
-    PackedKmerPosition::seqLenShift = keySplit.idBits;
-    PackedKmerPosition::adjKeyShift = keySplit.idBits;
-    PackedKmerPosition::kmerShift = keySplit.idBits + exchange.adjKeyBits;
+    PackedKmerPosition::strandBits = exchange.strandBits;
+    PackedKmerPosition::unknownPos = 0;
+    PackedKmerPosition::idShift = exchange.strandBits;
+    PackedKmerPosition::seqLenShift = exchange.strandBits + keySplit.idBits;
+    PackedKmerPosition::adjKeyShift = exchange.strandBits + keySplit.idBits;
+    PackedKmerPosition::kmerShift = exchange.strandBits + keySplit.idBits + exchange.adjKeyBits;
     PackedKmerPosition::maxSeqLen = 0;
 }
 
@@ -1868,6 +1872,19 @@ static ExchangeReads readFingerprintMarks(const KeySplitPref &pref, AnswerGroupP
     return readKeySplitAnswers(pref, markParts, punches, ownKeySplit, marks.data, marks.dataSize, isAsync, batchReader);
 }
 
+// ids sorted, one entry per id with its strands ORed below it
+static void uniqueMembers(std::vector<DBKeyType> &members, unsigned int strandBits) {
+    size_t memberCount = 0;
+    for (size_t i = 0; i < members.size(); i++) {
+        if (memberCount > 0 && (members[memberCount - 1] >> strandBits) == (members[i] >> strandBits)) {
+            members[memberCount - 1] |= members[i];
+        } else {
+            members[memberCount++] = members[i];
+        }
+    }
+    members.resize(memberCount);
+}
+
 static size_t putCandidateRow(const KmerExchange &exchange, const KeySplitPref &pref, const KeySplit &keySplit, const PackedKmerPosition *kmers,
                               const std::vector<std::pair<size_t, size_t> > *sentGroups, size_t hashRange, KmerCodeWriter *writer) {
     size_t sentCounts[GROUP_KINDS] = {sentGroups[KMER_GROUPS].size(), sentGroups[WHOLE_SEQUENCE_GROUPS].size()};
@@ -1879,6 +1896,7 @@ static size_t putCandidateRow(const KmerExchange &exchange, const KeySplitPref &
         putEliasGamma(*writer, sentCounts[KMER_GROUPS] + 1);
         putEliasGamma(*writer, sentCounts[WHOLE_SEQUENCE_GROUPS] + 1);
     }
+    std::vector<DBKeyType> members;
     size_t owner = std::upper_bound(pref.hashRangeNodeOffsets.begin(), pref.hashRangeNodeOffsets.end(), hashRange) - pref.hashRangeNodeOffsets.begin() - 1;
     bool isBelowFingerprint = hashRange - pref.hashRangeNodeOffsets[owner] < pref.keptMarkedHashRanges[owner];
     for (size_t kind = 0; kind < GROUP_KINDS; kind++) {
@@ -1897,7 +1915,7 @@ static size_t putCandidateRow(const KmerExchange &exchange, const KeySplitPref &
             for (size_t pos = groupStart + 1; kind == KMER_GROUPS && pos < groupEnd; pos++) {
                 candidateCount += (kmers[pos].getAdjKey() != kmers[pos - 1].getAdjKey());
             }
-            bits += (isBelowFingerprint ? fingerprintLowBits + (fingerprintLowBits > 0) : getRiceSize(gap, lowBits)) + 1 + candidateCount * keySplit.idBits;
+            bits += (isBelowFingerprint ? fingerprintLowBits + (fingerprintLowBits > 0) : getRiceSize(gap, lowBits)) + 1 + candidateCount * (keySplit.idBits + exchange.strandBits);
             if (kind == KMER_GROUPS) {
                 bits += getEliasGammaSize(candidateCount) + candidateCount * exchange.adjKeyCodeBits;
             }
@@ -1916,12 +1934,25 @@ static size_t putCandidateRow(const KmerExchange &exchange, const KeySplitPref &
             if (kind == KMER_GROUPS) {
                 putEliasGamma(*writer, candidateCount);
             }
+            // a candidate carries the strands of its id in the whole group
+            if (exchange.strandBits > 0) {
+                members.clear();
+                for (size_t pos = groupStart; pos < groupEnd; pos++) {
+                    members.push_back(kmers[pos].getIdAndStrands());
+                }
+                SORT_SERIAL(members.begin(), members.end());
+                uniqueMembers(members, exchange.strandBits);
+            }
             for (size_t pos = groupStart; pos < groupEnd; pos++) {
                 if (pos == groupStart || (kind == KMER_GROUPS && kmers[pos].getAdjKey() != kmers[pos - 1].getAdjKey())) {
                     if (kind == KMER_GROUPS) {
                         putAdjKeyCode(*writer, exchange, kmers[pos].getAdjKey());
                     }
-                    putBits(*writer, kmers[pos].getId(), keySplit.idBits);
+                    DBKeyType id = kmers[pos].getId() << exchange.strandBits;
+                    if (exchange.strandBits > 0) {
+                        id = *std::lower_bound(members.begin(), members.end(), id);
+                    }
+                    putBits(*writer, id, keySplit.idBits + exchange.strandBits);
                 }
             }
         }
@@ -1966,7 +1997,7 @@ static size_t putNeededRow(const KmerExchange &exchange, const KeySplit &keySpli
             candidates.clear();
             bool isSorted = true;
             for (size_t pos = groupStart; pos < groupEnd; pos++) {
-                members.push_back(kmers[pos].getId());
+                members.push_back(kmers[pos].getIdAndStrands());
                 isSorted &= (pos == groupStart || members[members.size() - 2] <= members.back());
                 if (pos == groupStart || kmers[pos].getAdjKey() != kmers[pos - 1].getAdjKey()) {
                     GroupCandidate candidate = { kmers[pos].getAdjKey(), kmers[pos].getId() };
@@ -1976,12 +2007,12 @@ static size_t putNeededRow(const KmerExchange &exchange, const KeySplit &keySpli
             if (isSorted == false) {
                 SORT_SERIAL(members.begin(), members.end());
             }
-            members.erase(std::unique(members.begin(), members.end()), members.end());
-            bits += getEliasGammaSize(members.size()) + members.size() * keySplit.idBits;
+            uniqueMembers(members, exchange.strandBits);
+            bits += getEliasGammaSize(members.size()) + members.size() * (keySplit.idBits + exchange.strandBits);
             if (writer != NULL) {
                 putEliasGamma(*writer, members.size());
                 for (size_t member = 0; member < members.size(); member++) {
-                    putBits(*writer, members[member], keySplit.idBits);
+                    putBits(*writer, members[member], keySplit.idBits + exchange.strandBits);
                 }
             }
             if (segment != SENT_KMER_GROUPS && segment != LOCAL_KMER_GROUPS) {
@@ -2011,7 +2042,7 @@ static size_t putNeededRow(const KmerExchange &exchange, const KeySplit &keySpli
             if (writer != NULL) {
                 putEliasGamma(*writer, reps.size());
                 for (size_t rep = 0; rep < reps.size(); rep++) {
-                    putBits(*writer, std::lower_bound(members.begin(), members.end(), reps[rep]) - members.begin(), memberIndexBits);
+                    putBits(*writer, std::lower_bound(members.begin(), members.end(), reps[rep] << exchange.strandBits) - members.begin(), memberIndexBits);
                 }
             }
         }
@@ -2024,7 +2055,7 @@ static size_t getSpillReserve(const KmerExchange &exchange, const KeySplitPref &
     size_t largestSpill = neededRowSize;
     for (size_t next = firstKeySplit; next < pref.maxKmerCounts.size(); next++) {
         size_t kmerCount = pref.maxKmerCounts[next];
-        size_t bound = (kmerCount * (2 * pref.keySplits[getKeySplitIndex(pref, next)].idBits + 6) + 11 * std::min(kmerCount, pref.hashRangeCount) + CHAR_BIT - 1) / CHAR_BIT;
+        size_t bound = (kmerCount * (2 * pref.keySplits[getKeySplitIndex(pref, next)].idBits + exchange.strandBits + 6) + 11 * std::min(kmerCount, pref.hashRangeCount) + CHAR_BIT - 1) / CHAR_BIT;
         spillLeft += bound;
         largestSpill = std::max(largestSpill, bound);
     }
@@ -2149,27 +2180,30 @@ static std::string sendCandidates(Parameters &par, DBReader<DBKeyType> &seqDbr, 
 }
 
 static size_t getRepAnswerBits(const KmerExchange &exchange, const size_t *groupCounts) {
-    size_t repBits = 1 + std::max(exchange.globalIdBits, exchange.adjKeyCodeBits);
+    size_t repBits = 1 + std::max(exchange.globalIdBits + exchange.strandBits, exchange.adjKeyCodeBits);
     return groupCounts[KMER_GROUPS] * (getEliasGammaSize(exchange.maxRepSeqCount + 1) + exchange.maxRepSeqCount * repBits)
-           + groupCounts[WHOLE_SEQUENCE_GROUPS] * (getEliasGammaSize(2) + 1 + exchange.globalIdBits);
+           + groupCounts[WHOLE_SEQUENCE_GROUPS] * (getEliasGammaSize(2) + 1 + exchange.globalIdBits + exchange.strandBits);
 }
 
+// nucleotide reps carry their strands below the id
 static void putRepAnswer(KmerCodeWriter &answer, const std::vector<DBKeyType> &reps, const std::vector<size_t> &repIndexes, size_t candidateCount,
-                         const std::pair<DBKeyType, DBKeyType> &repKeys) {
+                         const std::pair<DBKeyType, DBKeyType> &repKeys, unsigned int strandBits) {
+    DBKeyType repBegin = repKeys.first << strandBits;
+    DBKeyType repEnd = repKeys.second << strandBits;
     size_t repCount = 0;
     for (size_t rep = 0; rep < reps.size(); rep++) {
-        repCount += reps[rep] >= repKeys.first && reps[rep] < repKeys.second;
+        repCount += reps[rep] >= repBegin && reps[rep] < repEnd;
     }
     putEliasGamma(answer, repCount + 1);
     for (size_t rep = 0; rep < reps.size(); rep++) {
-        if (reps[rep] < repKeys.first || reps[rep] >= repKeys.second) {
+        if (reps[rep] < repBegin || reps[rep] >= repEnd) {
             continue;
         }
         putBits(answer, repIndexes[rep] != SIZE_MAX, 1);
         if (repIndexes[rep] != SIZE_MAX) {
             putBits(answer, repIndexes[rep], getBitWidth(candidateCount - 1));
         } else {
-            putBits(answer, reps[rep] - repKeys.first, getBitWidth(repKeys.second - repKeys.first - 1));
+            putBits(answer, reps[rep] - repBegin, getBitWidth(repKeys.second - repKeys.first - 1) + strandBits);
         }
     }
 }
@@ -2191,6 +2225,7 @@ static void pickReps(const KmerExchange &exchange, const KeySplitPref &pref, siz
     RowValueQueue adjKeyQueue;
     std::vector<DBKeyType> reps;
     std::vector<unsigned int> valueRows;
+    const unsigned int strandBits = exchange.strandBits;
 
     for (size_t kind = 0; kind < GROUP_KINDS; kind++) {
         RowValueQueue queue;
@@ -2223,7 +2258,7 @@ static void pickReps(const KmerExchange &exchange, const KeySplitPref &pref, siz
                     const KeySplit &keySplit = pref.keySplits[read.keySplit];
                     for (size_t j = rowCandidateOffsets[i]; j < rowCandidateOffsets[i + 1]; j++) {
                         candidates[j].adjKey = (kind == WHOLE_SEQUENCE_GROUPS) ? 0 : getAdjKeyCode(read.reader, exchange);
-                        candidates[j].id = keySplit.firstKey + getBits(read.reader, keySplit.idBits);
+                        candidates[j].id = (keySplit.firstKey << strandBits) + getBits(read.reader, keySplit.idBits + strandBits);
                     }
                 }
                 size_t candidateCount = rowCandidateOffsets.back();
@@ -2250,7 +2285,7 @@ static void pickReps(const KmerExchange &exchange, const KeySplitPref &pref, siz
                             }
                         }
                     }
-                    putRepAnswer(rows[valueRows[i]]->answer, reps, repIndexes, rowCandidateCount, pref.keySplitRepKeys[rows[valueRows[i]]->keySplit]);
+                    putRepAnswer(rows[valueRows[i]]->answer, reps, repIndexes, rowCandidateCount, pref.keySplitRepKeys[rows[valueRows[i]]->keySplit], strandBits);
                 }
             } else {
                 if (hasTwoMembers && kind == WHOLE_SEQUENCE_GROUPS) {
@@ -2258,7 +2293,7 @@ static void pickReps(const KmerExchange &exchange, const KeySplitPref &pref, siz
                     for (size_t i = 0; i < valueRows.size(); i++) {
                         const KeySplit &keySplit = pref.keySplits[rows[valueRows[i]]->keySplit];
                         KmerCodeReader candidateRead = candidateStarts[i];
-                        DBKeyType id = keySplit.firstKey + getBits(candidateRead, keySplit.idBits);
+                        DBKeyType id = (keySplit.firstKey << strandBits) + getBits(candidateRead, keySplit.idBits + strandBits);
                         rep = (i == 0) ? id : std::min(rep, id);
                     }
                     reps.push_back(rep);
@@ -2283,7 +2318,7 @@ static void pickReps(const KmerExchange &exchange, const KeySplitPref &pref, siz
                             RowValue candidate = adjKeyQueue.top();
                             adjKeyQueue.pop();
                             const KeySplit &keySplit = pref.keySplits[rows[valueRows[rowOrder[candidate.row].second]]->keySplit];
-                            DBKeyType id = keySplit.firstKey + getBits(candidateReads[candidate.row], keySplit.idBits);
+                            DBKeyType id = (keySplit.firstKey << strandBits) + getBits(candidateReads[candidate.row], keySplit.idBits + strandBits);
                             visit(static_cast<unsigned int>(candidate.value), id);
                             if (--candidatesLeft[candidate.row] > 0) {
                                 adjKeyQueue.push(RowValue(getAdjKeyCode(candidateReads[candidate.row], exchange), candidate.row));
@@ -2300,14 +2335,14 @@ static void pickReps(const KmerExchange &exchange, const KeySplitPref &pref, siz
                         if (kind == KMER_GROUPS) {
                             getAdjKeyCode(read.reader, exchange);
                         }
-                        DBKeyType id = keySplit.firstKey + getBits(read.reader, keySplit.idBits);
+                        DBKeyType id = (keySplit.firstKey << strandBits) + getBits(read.reader, keySplit.idBits + strandBits);
                         for (size_t rep = 0; rep < reps.size(); rep++) {
                             if (repIndexes[rep] == SIZE_MAX && id == reps[rep]) {
                                 repIndexes[rep] = j;
                             }
                         }
                     }
-                    putRepAnswer(read.answer, reps, repIndexes, rowCandidateCount, pref.keySplitRepKeys[read.keySplit]);
+                    putRepAnswer(read.answer, reps, repIndexes, rowCandidateCount, pref.keySplitRepKeys[read.keySplit], strandBits);
                 }
             }
             for (size_t i = 0; i < valueRows.size(); i++) {
@@ -2850,7 +2885,9 @@ static void putPieceCounts(PartitionWriter &writer, size_t partition, size_t tar
     writer.pieces.insert(writer.pieces.end(), repCounts.begin(), repCounts.end());
 }
 
-static void writeTaskPartitions(const KeySplitPref &pref, DBReader<DBKeyType> &seqDbr, const KeySplit &keySplit, const ClusterPair *pairs, size_t pairCount, PartitionWriter &writer) {
+// nucleotide targets carry the ORed strand masks of their pairs in the low bits of the gap
+static void writeTaskPartitions(const KeySplitPref &pref, DBReader<DBKeyType> &seqDbr, const KeySplit &keySplit, const ClusterPair *pairs, size_t pairCount, unsigned int strandBits,
+                                PartitionWriter &writer) {
     writer.data.clear();
     writer.indexData.clear();
     writer.pieces.clear();
@@ -2887,10 +2924,16 @@ static void writeTaskPartitions(const KeySplitPref &pref, DBReader<DBKeyType> &s
         DBKeyType prevTarget = keySplit.firstKey - 1;
         size_t targetRange = SIZE_MAX;
         size_t targetResidues = 0;
-        for (size_t i = repStart; i < repEnd; i++) {
-            putPrefKey(writer.data, pairs[i].memberKey - prevTarget);
-            prevTarget = pairs[i].memberKey;
-            targetResidues += seqDbr.getSeqLenFromRange(targetRange, pairs[i].memberKey);
+        size_t targetCount = 0;
+        for (size_t i = repStart; i < repEnd; targetCount++) {
+            DBKeyType target = pairs[i].memberKey >> strandBits;
+            DBKeyType targetCode = 0;
+            for (; i < repEnd && (pairs[i].memberKey >> strandBits) == target; i++) {
+                targetCode |= pairs[i].memberKey;
+            }
+            putPrefKey(writer.data, targetCode - (prevTarget << strandBits));
+            prevTarget = target;
+            targetResidues += seqDbr.getSeqLenFromRange(targetRange, target);
         }
         writer.data.push_back('\0');
         writer.prevRep = rep;
@@ -2898,7 +2941,7 @@ static void writeTaskPartitions(const KeySplitPref &pref, DBReader<DBKeyType> &s
         cost += (seqDbr.getIndex()[seqDbr.findIdRange(rep)].length - 2) * targetResidues;
         repCount++;
         putPrefKey(repCounts, rep - prevCountRep);
-        putPrefKey(repCounts, repEnd - repStart);
+        putPrefKey(repCounts, targetCount);
         prevCountRep = rep;
     }
     if (repCount > 0) {
@@ -3091,6 +3134,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
         }
         DBKeyType keySplitRepBegin = pref.keySplitRepKeys[keySplitIndex].first;
         DBKeyType keySplitRepEnd = pref.keySplitRepKeys[keySplitIndex].second;
+        const unsigned int strandBits = exchange.strandBits;
         std::string &dataName = dataNames[order % 2];
         dataName = par.db2 + "." + SSTR(pref.keySplitFiles[keySplitIndex]);
         FILE *dataFile = FileUtil::openAndDelete(dataName.c_str(), "w");
@@ -3248,7 +3292,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
                             for (size_t group = 0; group < segmentGroups[segment]; group++) {
                                 members.resize(getEliasGamma(neededRead));
                                 for (size_t member = 0; member < members.size(); member++) {
-                                    members[member] = keySplit.firstKey + getBits(neededRead, keySplit.idBits);
+                                    members[member] = (keySplit.firstKey << strandBits) + getBits(neededRead, keySplit.idBits + strandBits);
                                 }
                                 unsigned int memberIndexBits = getBitWidth(members.size() - 1);
                                 candidateMembers.assign(1, 0);
@@ -3264,7 +3308,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
                                     for (size_t rep = 0; rep < repCount; rep++) {
                                         bool isOwn = getBits(repRead, 1) != 0;
                                         reps.push_back(isOwn ? members[candidateMembers[getBits(repRead, getBitWidth(candidateMembers.size() - 1))]]
-                                                            : keySplitRepBegin + getBits(repRead, getBitWidth(keySplitRepEnd - keySplitRepBegin - 1)));
+                                                            : (keySplitRepBegin << strandBits) + getBits(repRead, getBitWidth(keySplitRepEnd - keySplitRepBegin - 1) + strandBits));
                                     }
                                 } else {
                                     for (size_t rep = 0; rep < candidateMembers.size(); rep++) {
@@ -3272,19 +3316,25 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
                                     }
                                 }
                                 for (size_t rep = 0; rep < reps.size(); rep++) {
-                                    if (reps[rep] < repBegin || reps[rep] >= repEnd) {
+                                    DBKeyType repKey = reps[rep] >> strandBits;
+                                    if (repKey < repBegin || repKey >= repEnd) {
                                         continue;
                                     }
-                                    if (reps[rep] != coveredRep) {
-                                        coveredRep = reps[rep];
+                                    if (repKey != coveredRep) {
+                                        coveredRep = repKey;
                                         coveredKeys = pref.rangeCoveredKeys[seqDbr.findIdRange(coveredRep)];
                                     }
                                     for (size_t member = 0; member < members.size(); member++) {
-                                        if (members[member] < coveredKeys.first || members[member] >= coveredKeys.second || members[member] == reps[rep]) {
+                                        DBKeyType memberKey = members[member] >> strandBits;
+                                        if (memberKey < coveredKeys.first || memberKey >= coveredKeys.second || memberKey == repKey) {
                                             continue;
                                         }
-                                        ClusterPair pair = { reps[rep], members[member] };
-                                        ClusterPair &recent = recentPairs[(reps[rep] * 0x9E3779B97F4A7C15ULL + members[member]) & (RECENT_PAIR_SLOTS - 1)];
+                                        ClusterPair pair = { repKey, members[member] };
+                                        if (strandBits > 0) {
+                                            pair.memberKey = (memberKey << strandBits)
+                                                             | getStrandMask(reps[rep] & (FORWARD_STRAND | REVERSE_STRAND), members[member] & (FORWARD_STRAND | REVERSE_STRAND));
+                                        }
+                                        ClusterPair &recent = recentPairs[(pair.repKey * 0x9E3779B97F4A7C15ULL + pair.memberKey) & (RECENT_PAIR_SLOTS - 1)];
                                         if (isSameClusterPair()(recent, pair)) {
                                             continue;
                                         }
@@ -3351,7 +3401,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
                     writer.isOpen = false;
                     writer.prevRep = taskReps[task];
                 }
-                writeTaskPartitions(pref, seqDbr, keySplit, taskPairs, taskPairCount, writer);
+                writeTaskPartitions(pref, seqDbr, keySplit, taskPairs, taskPairCount, exchange.strandBits, writer);
                 repSplitPairCount += taskPairCount;
                 size_t taskEndPartition = std::lower_bound(pref.partitionFirstKeys.begin(), pref.partitionFirstKeys.end(), static_cast<size_t>(taskReps[task + 1])) - pref.partitionFirstKeys.begin();
                 if (pref.partitionFirstKeys[taskEndPartition] == taskReps[task + 1]) {
@@ -4148,11 +4198,12 @@ void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatr
     exchange.adjKeyBase = includeAdjacency ? adjSubMat->alphabetSize : 1;
     exchange.adjKeyCodeBits = includeAdjacency ? getBitWidth(MathUtil::ipow<size_t>(exchange.adjKeyBase, 6) - 1) : 0;
     exchange.kmerHashShift = 64 - getKmerBits(subMat, par.kmerSize);
+    exchange.strandBits = Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES) ? STRAND_BITS : 0;
 
     exchange.globalIdBits = getBitWidth(seqDbr.getSize() - 1);
     exchange.maxRepSeqCount = 1 + (includeAdjacency ? par.adjIteration : 0);
-    size_t receiverKmerSize = (2 * exchange.globalIdBits + exchange.adjKeyCodeBits + CHAR_BIT - 1) / CHAR_BIT;
-    size_t pairTargetSize = (exchange.globalIdBits + CHAR_BIT - 1) / CHAR_BIT + sizeof(DBKeyType);
+    size_t receiverKmerSize = (2 * (exchange.globalIdBits + exchange.strandBits) + exchange.adjKeyCodeBits + CHAR_BIT - 1) / CHAR_BIT;
+    size_t pairTargetSize = (exchange.globalIdBits + exchange.strandBits + CHAR_BIT - 1) / CHAR_BIT + sizeof(DBKeyType);
 
     MMseqsNode::WorkQueue sendQueue(par.db2 + ".send_splits", exchange.sendSplitCount);
     sendQueue.removeTakenItemFiles();
