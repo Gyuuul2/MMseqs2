@@ -357,9 +357,11 @@ AlignmentScoring::AlignmentScoring(const Parameters &par, size_t dbResidues, int
       fastMatrix(SubstitutionMatrix::createAsciiSubMat(*subMat)),
       gapOpen(isNucleotide ? par.gapOpen.values.nucleotide() : par.gapOpen.values.aminoacid()),
       gapExtend(isNucleotide ? par.gapExtend.values.nucleotide() : par.gapExtend.values.aminoacid()),
-      // nucleotides skip the ungapped filter, as in linclust version 1
-      scorePerColThreshold(isNucleotide ? 0.0f : parsePrecisionLib((par.covMode == Parameters::COV_MODE_BIDIRECTIONAL) ? getCovSeqidQscPercMinDiag() : getCovSeqidQscPercMinDiagTargetCov(),
-                                                                   par.seqIdThr, par.covThr, 0.98)),
+      // nucleotide tables from searches of a 10 % NT sample
+      scorePerColThreshold(parsePrecisionLib((par.covMode == Parameters::COV_MODE_BIDIRECTIONAL)
+                                                 ? (isNucleotide ? getNuclCovSeqidQscPercMinDiag() : getCovSeqidQscPercMinDiag())
+                                                 : (isNucleotide ? getNuclCovSeqidQscPercMinDiagTargetCov() : getCovSeqidQscPercMinDiagTargetCov()),
+                                             par.seqIdThr, par.covThr, 0.98)),
       evaluer(dbResidues, subMat, gapOpen, gapExtend) {}
 
 static bool canBeCoveredOnDiagonals(const Parameters &par, int queryLength, int targetLength, int &minDiag, int &maxDiag) {
