@@ -382,6 +382,8 @@ bool alignNucleotideMember(const Parameters &par, BlockAligner &blockAligner, Nu
 bool alignTarget(const Parameters &par, BlockAligner &blockAligner, bool &blockAlignerInitialized, Sequence &query, Sequence &target,
                  float scorePerColThreshold, unsigned short &diagonal, const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result,
                  SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds = NULL);
+bool alignReverseTarget(const Parameters &par, NucleotideAligners &nucleotideAligners, Sequence &query, Sequence &target, float scorePerColThreshold, unsigned short &diagonal,
+                        const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result, SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds);
 bool doSwipeExtensionsPass(const Parameters &par, SwipeTargets &swipeTargets, size_t i);
 int align2clustLinfinity(Parameters &par);
 

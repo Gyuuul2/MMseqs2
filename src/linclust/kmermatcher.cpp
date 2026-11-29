@@ -35,6 +35,8 @@
 #endif
 
 static float diagCovScale = 0.0f;
+// linclust2: a nucleotide k-mer and its reverse complement are one k-mer, the strand only picks the adjacent residues
+static bool strandlessKmers = false;
 
 BaseMatrix *adjSubMat = NULL;
 
@@ -189,6 +191,7 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
     // linfinity: mixed k-mer index, id relative to the key split
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(querySeqType) & Parameters::DBTYPE_EXTENDED_LINFINITY;
     unsigned int kmerBits = isLinfinity ? getKmerBits(subMat, par.kmerSize) : 0;
+    const bool isStrandless = TYPE == Parameters::DBTYPE_NUCLEOTIDES && strandlessKmers;
     size_t keySplitFirstKey = readChunkOffsets.front();
     // skip chunks without representatives
     std::vector<size_t> readChunks;
@@ -330,7 +333,7 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                         }
                         size_t revSeqHash = BIT_CLEAR(hashUInt64(Util::hash(revSequence.data(), seq.L), par.hashShift), 63);
                         seqHash = BIT_CLEAR(seqHash, 63);
-                        seqHash = (revSeqHash < seqHash) ? revSeqHash : BIT_SET(seqHash, 63);
+                        seqHash = (revSeqHash < seqHash || isStrandless) ? std::min(revSeqHash, seqHash) : BIT_SET(seqHash, 63);
                         // linfinity: no strand bit, and the top bits cut the hash ranges
                         if (isLinfinity) {
                             seqHash = hashUInt64(BIT_CLEAR(seqHash, 63), par.hashShift);
@@ -618,7 +621,8 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                                 threadHashDist[(kmers + kmerIdx)->score]++;
                                 continue;
                             }
-                            threadKmerBuffer[bufferPos].kmer = isLinfinity ? mixKmerIndex((kmers + kmerIdx)->kmer, kmerBits) : (kmers + kmerIdx)->kmer;
+                            size_t kmer = isStrandless ? BIT_CLEAR((kmers + kmerIdx)->kmer, 63) : (kmers + kmerIdx)->kmer;
+                            threadKmerBuffer[bufferPos].kmer = isLinfinity ? mixKmerIndex(kmer, kmerBits) : kmer;
                             threadKmerBuffer[bufferPos].id = seqId;
                             threadKmerBuffer[bufferPos].pos = isSeedMember ? memberPos : static_cast<T>((kmers + kmerIdx)->pos);
                             threadKmerBuffer[bufferPos].seqLen = recordSeqLen;
@@ -1675,8 +1679,14 @@ static KmerPositionType *doComputationWithoutDiagonal(size_t totalKmers, size_t 
     KmerPositionType *hashSeqPair = new(std::nothrow) KmerPositionType[totalKmers];
     Util::checkAllocation(hashSeqPair, "Can not allocate hashSeqPair memory in doComputationWithoutDiagonal");
     Timer timer;
-    size_t elementsToSort = fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, T, includeAdjacency, L>(
-        hashSeqPair, totalKmers, seqDbr, par, subMat, true, hashStartRange, hashEndRange, NULL).first;
+    size_t elementsToSort;
+    if (Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)) {
+        elementsToSort = fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, T, includeAdjacency, L>(
+            hashSeqPair, totalKmers, seqDbr, par, subMat, true, hashStartRange, hashEndRange, NULL).first;
+    } else {
+        elementsToSort = fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, T, includeAdjacency, L>(
+            hashSeqPair, totalKmers, seqDbr, par, subMat, true, hashStartRange, hashEndRange, NULL).first;
+    }
     Debug(Debug::INFO) << "Time for fill k-mers: " << timer.lap() << "\n";
     if (hashEndRange == SIZE_T_MAX) {
         seqDbr.unmapData();
@@ -1842,10 +1852,12 @@ std::vector<std::pair<size_t, size_t>> setupCountTable(
     return hashRanges;
 }
 
+// hasStrand: nucleotide hits of the diagonal path
 template <bool includeAdjacency>
-static void mergeKmerSplitFiles(Parameters &par, DBReader<DBKeyType> &seqDbr, DBWriter &dbw, const std::vector<std::string> &splitFiles, std::vector<char> &repSequence, int maxIter) {
+static void mergeKmerSplitFiles(Parameters &par, DBReader<DBKeyType> &seqDbr, DBWriter &dbw, const std::vector<std::string> &splitFiles, std::vector<char> &repSequence, int maxIter,
+                                bool hasStrand) {
     seqDbr.unmapData();
-    if (Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)) {
+    if (hasStrand) {
         mergeKmerFilesAndOutput<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev, includeAdjacency>(dbw, splitFiles, repSequence, par.threads, maxIter);
     } else {
         mergeKmerFilesAndOutput<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry, includeAdjacency>(dbw, splitFiles, repSequence, par.threads, maxIter);
@@ -1945,13 +1957,13 @@ static void kmermatcherWithoutDiagonalInner(Parameters &par, DBReader<DBKeyType>
 
     std::vector<char> repSequence(seqDbr.getLastKey()+1);
     std::fill(repSequence.begin(), repSequence.end(), false);
-    DBWriter dbw(par.db2.c_str(), par.db2Index.c_str(), par.threads, par.compressed,
-                 (Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)) ? Parameters::DBTYPE_PREFILTER_REV_RES : Parameters::DBTYPE_PREFILTER_RES );
+    // no strand, align2clust aligns nucleotide targets to both strands of the rep
+    DBWriter dbw(par.db2.c_str(), par.db2Index.c_str(), par.threads, par.compressed, Parameters::DBTYPE_PREFILTER_RES);
     dbw.open();
 
     Timer timer;
     if (splits > 1) {
-        mergeKmerSplitFiles<includeAdjacency>(par, seqDbr, dbw, splitFiles, repSequence, 1);
+        mergeKmerSplitFiles<includeAdjacency>(par, seqDbr, dbw, splitFiles, repSequence, 1, false);
     } else {
         writeKmerMatcherResultWithoutDiagonal(dbw, hashSeqPair, kmerCount, groupRepSeqs, groupRepSeqCount, par.covMode, par.covThr, repSequence, par.threads);
     }
@@ -2151,7 +2163,7 @@ static void kmermatcherWithDiagonalInner(Parameters &par, DBReader<DBKeyType> &s
 
         Timer timer;
         if (splits > 1 || par.needWriteBuffer) {
-            mergeKmerSplitFiles<includeAdjacency>(par, seqDbr, dbw, splitFiles, repSequence, maxIter);
+            mergeKmerSplitFiles<includeAdjacency>(par, seqDbr, dbw, splitFiles, repSequence, maxIter, Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES));
         } else if (Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)) {
             writeKmerMatcherResult<Parameters::DBTYPE_NUCLEOTIDES, T>(dbw, hashSeqPair, totalKmersPerSplit, repSequence, 1);
         } else {
@@ -2231,6 +2243,7 @@ int kmermatcherInner(Parameters& par, DBReader<DBKeyType>& seqDbr) {
                    ? Parameters::CLUST_LINEAR_DIAG_COV_SCALE : 0.0f;
 
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(querySeqType) & Parameters::DBTYPE_EXTENDED_LINFINITY;
+    strandlessKmers = isLinfinity || par.linclustVersion == Parameters::LINCLUST_VERSION2;
     size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
     size_t seedMemberMemory = seedMembers.capacity() * sizeof(SeedMember);
     if (seedMemberMemory >= memoryLimit) {
@@ -2252,7 +2265,8 @@ int kmermatcherInner(Parameters& par, DBReader<DBKeyType>& seqDbr) {
         for (size_t i = 0; i < seedMembers.size(); i++) {
             totalKmers += computeSeqKmerCount(static_cast<int>(seedMembers[i].seqLen), par.kmerSize, par.kmersPerSequence, kmersPerSequenceScale);
         }
-        if (par.linclustVersion == Parameters::LINCLUST_VERSION2 && Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS)) {
+        if (par.linclustVersion == Parameters::LINCLUST_VERSION2
+            && (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS) || Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES))) {
             runKmermatcherWithoutDiagonal<T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, totalKmers);
         } else {
             runKmermatcherWithDiagonal<T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, totalKmers);
@@ -2494,15 +2508,16 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
         }
     }
 
-    const bool withoutDiagonal = isLinfinity || (par.linclustVersion == Parameters::LINCLUST_VERSION2 && Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS));
+    const bool withoutDiagonal = isLinfinity || (par.linclustVersion == Parameters::LINCLUST_VERSION2
+                                                 && (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS) || Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES)));
     if (withoutDiagonal) {
         if (par.includeOnlyExtendable && par.PARAM_INCLUDE_ONLY_EXTENDABLE.wasSet && MMseqsNode::isMaster()) {
-            Debug(Debug::WARNING) << "--include-only-extendable cannot be combined with --linclust-version 2 on amino acid databases\n";
+            Debug(Debug::WARNING) << "--include-only-extendable cannot be combined with --linclust-version 2\n";
             Debug(Debug::WARNING) << "We recompute with --include-only-extendable 0\n";
         }
         par.includeOnlyExtendable = false;
         if (par.PARAM_WEIGHT_FILE.wasSet && MMseqsNode::isMaster()) {
-            Debug(Debug::WARNING) << "--weights cannot be combined with --linclust-version 2 on amino acid databases and is ignored\n";
+            Debug(Debug::WARNING) << "--weights cannot be combined with --linclust-version 2 and is ignored\n";
         }
         par.needWriteBuffer = false;
     }

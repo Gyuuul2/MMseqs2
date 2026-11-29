@@ -4714,12 +4714,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                                                       isSwipeEnabled ? &aligners->swipeTargets : NULL);
                         // a target not accepted here, queued or not, also goes to the reverse complemented rep
                         if (isAccepted == false && scoring.isNucleotide) {
-                            NucleotideAligners &nucleotide = *aligners->nucleotideAligners;
-                            nucleotide.mapReverseQuery(aligners->query);
-                            aligners->swipeTargets.swapStrand();
-                            isAccepted = alignTarget(par, nucleotide.reverseBlockAligner, nucleotide.reverseBlockAlignerInitialized, nucleotide.reverseQuery, aligners->target,
-                                                     scoring.scorePerColThreshold, diagonal, NULL, 0, NULL, isSwipeEnabled ? &aligners->swipeTargets : NULL);
-                            aligners->swipeTargets.swapStrand();
+                            isAccepted = alignReverseTarget(par, *aligners->nucleotideAligners, aligners->query, aligners->target, scoring.scorePerColThreshold, diagonal, NULL, 0, NULL,
+                                                            isSwipeEnabled ? &aligners->swipeTargets : NULL, NULL);
                         }
                         if (isAccepted) {
                             const ClusterPair pair = { record.repOrderKeyFirstTarget.repKey, targetKey };
