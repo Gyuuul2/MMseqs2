@@ -320,13 +320,10 @@ void FileUtil::pwriteAll(int fd, const char *fileName, const char *data, size_t 
     unsigned int attempts = 0;
     int writeError;
     for (size_t done = tryPwriteAll(fd, data, size, offset, writeError); done < size;) {
-        // no retry on EIO, NFS may have lost written back data
-        if ((writeError != EAGAIN && writeError != ESTALE) || waitBeforeRetry(fileName, strerror(writeError), failedSince, attempts) == false) {
+        // EIO and ESTALE may have lost written data
+        if (writeError != EAGAIN || waitBeforeRetry(fileName, strerror(writeError), failedSince, attempts) == false) {
             Debug(Debug::ERROR) << "Cannot write " << fileName << " at offset " << offset + done << ": " << (writeError == 0 ? "no bytes written" : strerror(writeError)) << "\n";
             EXIT(EXIT_FAILURE);
-        }
-        if (attempts > 1 && writeError == ESTALE) {
-            reopenFile(fd, fileName);
         }
         size_t count = tryPwriteAll(fd, data + done, size - done, offset + done, writeError);
         attempts = (count > 0) ? 0 : attempts;
