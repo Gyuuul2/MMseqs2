@@ -1,4 +1,6 @@
 #!/bin/sh -e
+# read the whole script before running it, it lives in the shared tmp folder
+{
 fail() {
     echo "Error: $1"
     exit 1
@@ -69,7 +71,7 @@ if [ -n "$CLUSTHASH" ]; then
     INPUT="${TMP_PATH}/input_clusthash_clust_redundancy"
 fi
 
-# 1. k-mer matching, align2clust removes .partitions before the pref files
+# 1. k-mer matching
 STEP=$((STEP + 1))
 if { notExists "${TMP_PATH}/pref.dbtype" || notExists "${TMP_PATH}/pref.partitions"; } && notExistsBeforeRefinement "${CLUDB}.dbtype"; then
     echo "Clustering step $STEP of $STEPS: find pairs of sequences that share k-mers (kmermatcher)"
@@ -199,3 +201,4 @@ done
 if [ -n "$REMOVE_TMP" ]; then
     rm -f "${TMP_PATH}/lin8clust.sh"
 fi
+}

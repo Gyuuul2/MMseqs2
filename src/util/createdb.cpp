@@ -874,10 +874,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         Debug(Debug::ERROR) << "Cannot write " << exchangeFile << "\n";
         EXIT(EXIT_FAILURE);
     }
-    if (fclose(exchangeHandle) != 0) {
-        Debug(Debug::ERROR) << "Cannot close " << exchangeFile << "\n";
-        EXIT(EXIT_FAILURE);
-    }
+    FileUtil::closeSharedFile(exchangeHandle, exchangeFile);
     if (isSpooled == false) {
         std::vector<SentLengthRow>().swap(sentRows);
     }
@@ -1019,7 +1016,8 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         size_t dataBytes = dataFileBytes[fileType * MMseqsNode::count + MMseqsNode::rank];
         size_t truncatedSize = dataBytes + ((fileType == HEADER_OFFSETS) ? sizeof(uint64_t) : 0);
         if (ftruncate(fileno(dataFiles[fileType]), truncatedSize) != 0) {
-            Debug(Debug::ERROR) << "Cannot resize " << dataFileNames[fileType] << " to " << truncatedSize << " bytes: " << strerror(errno) << ". Run on more nodes if the file system limits the file size\n";
+            int error = errno;
+            Debug(Debug::ERROR) << "Cannot resize " << dataFileNames[fileType] << " to " << truncatedSize << " bytes: " << strerror(error) << ". Run on more nodes if the file system limits the file size\n";
             EXIT(EXIT_FAILURE);
         }
         if (fileType == HEADER_OFFSETS) {
@@ -1373,15 +1371,11 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
 
         if (isSpooled) {
             for (unsigned int file = 0; file < MMseqsNode::count; file++) {
-                if (sequenceFds[file] != -1 && file != MMseqsNode::rank && close(sequenceFds[file]) != 0) {
-                    Debug(Debug::ERROR) << "Cannot close " << sequenceFileNames[file] << "\n";
-                    EXIT(EXIT_FAILURE);
+                if (sequenceFds[file] != -1 && file != MMseqsNode::rank) {
+                    FileUtil::closeSharedFd(sequenceFds[file], sequenceFileNames[file]);
                 }
             }
-            if (fclose(edgeHandle) != 0) {
-                Debug(Debug::ERROR) << "Cannot close " << edgeFile << "\n";
-                EXIT(EXIT_FAILURE);
-            }
+            FileUtil::closeSharedFile(edgeHandle, edgeFile);
             for (size_t i = 0; i < spoolHandles.size(); i++) {
                 if (fclose(spoolHandles[i]) != 0) {
                     Debug(Debug::ERROR) << "Cannot close " << spoolFiles[i] << "\n";
@@ -1445,19 +1439,13 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                 Debug(Debug::ERROR) << "Can not write to data file " << tmpHeaderName << "\n";
                 EXIT(EXIT_FAILURE);
             }
-            if (fclose(tmpHeaderFile) != 0) {
-                Debug(Debug::ERROR) << "Cannot close data file " << tmpHeaderName << "\n";
-                EXIT(EXIT_FAILURE);
-            }
+            FileUtil::closeSharedFile(tmpHeaderFile, tmpHeaderName);
         }
     }
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (size_t i = 0; i < DATA_FILE_TYPE_COUNT; i++) {
-        if (fclose(dataFiles[i]) != 0) {
-            Debug(Debug::ERROR) << "Cannot close data file " << dataFileNames[i] << "\n";
-            EXIT(EXIT_FAILURE);
-        }
+        FileUtil::closeSharedFile(dataFiles[i], dataFileNames[i]);
     }
 
     if (par.compressHeaders) {

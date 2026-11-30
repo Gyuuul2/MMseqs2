@@ -1,4 +1,6 @@
 #!/bin/sh -e
+# read the whole script before running it, it lives in the shared tmp folder
+{
 fail() {
     echo "Error: $1"
     exit 1
@@ -63,3 +65,4 @@ if [ -n "${REMOVE_TMP}" ]; then
     find "${TMP_PATH}/clu_tmp" ! -type d ! -name '*.nodes.log' -exec rm -f {} +
     rm -f "${TMP_PATH}/easylin8clust.sh"
 fi
+}

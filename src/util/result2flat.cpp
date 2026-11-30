@@ -213,7 +213,9 @@ int result2flat(int argc, const char **argv, const Command &command) {
         }
     }
 
-    if (fclose(fastaFP) != 0) {
+    if (isLinfinity) {
+        FileUtil::closeSharedFile(fastaFP, fastaFile);
+    } else if (fclose(fastaFP) != 0) {
         Debug(Debug::ERROR) << "Cannot close file " << fastaFile << "\n";
         EXIT(EXIT_FAILURE);
     }

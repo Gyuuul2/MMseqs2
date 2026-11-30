@@ -57,7 +57,8 @@ typedef std::priority_queue<RowValue> RowValueQueue;
 // best effort
 static void removeExchangeFile(const std::string &file) {
     if (unlink(file.c_str()) != 0 && errno != ENOENT) {
-        Debug(Debug::WARNING) << "Cannot delete " << file << ": " << strerror(errno) << "\n";
+        int error = errno;
+        Debug(Debug::WARNING) << "Cannot delete " << file << ": " << strerror(error) << "\n";
     }
 }
 
@@ -392,7 +393,8 @@ struct LocalExchangeFile {
     void close() const {
         for (size_t part = 0; part < fds.size(); part++) {
             if (fds[part] >= 0 && ::close(fds[part]) != 0) {
-                Debug(Debug::WARNING) << "Cannot close " << names[part] << ": " << strerror(errno) << "\n";
+                int error = errno;
+                Debug(Debug::WARNING) << "Cannot close " << names[part] << ": " << strerror(error) << "\n";
             }
         }
     }
@@ -417,7 +419,8 @@ struct PrefExchangeWriter {
             }
             // kept own rows may leave a hole
             if (ftruncate(fileno(file), getPartOffset(size)) != 0) {
-                Debug(Debug::ERROR) << "Cannot truncate " << partName << ": " << strerror(errno) << "\n";
+                int error = errno;
+                Debug(Debug::ERROR) << "Cannot truncate " << partName << ": " << strerror(error) << "\n";
                 EXIT(EXIT_FAILURE);
             }
             MMseqsNode::publishExchangeFile(file, partName, getPartOffset(size), "", std::vector<uint64_t>(1, 0));
@@ -658,7 +661,8 @@ struct MarkedFingerprints {
     void close() {
         freeBlocks();
         if (fd >= 0 && ::close(fd) != 0) {
-            Debug(Debug::WARNING) << "Cannot close " << name << ": " << strerror(errno) << "\n";
+            int error = errno;
+            Debug(Debug::WARNING) << "Cannot close " << name << ": " << strerror(error) << "\n";
         }
         fd = -1;
         std::vector<size_t>().swap(rowOffsets);
@@ -947,7 +951,8 @@ static void closePrefExchangeFiles(PrefExchangeParts &parts) {
     for (size_t node = 0; node < parts.fds.size(); node++) {
         for (size_t part = 0; part < parts.fds[node].size(); part++) {
             if (close(parts.fds[node][part]) != 0) {
-                Debug(Debug::WARNING) << "Cannot close " << parts.names[node][part] << ": " << strerror(errno) << "\n";
+                int error = errno;
+                Debug(Debug::WARNING) << "Cannot close " << parts.names[node][part] << ": " << strerror(error) << "\n";
             }
         }
     }

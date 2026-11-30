@@ -79,6 +79,9 @@ private:
     bool isRingWorkerCountLimited;
     unsigned int inflightReadRequestCount;
     unsigned int inflightReadLimit;
+    std::vector<ReadRequest> failedReadRequests;
+    int failedReadError;
+    const char *failedReadFileName;
     char *ring;
     size_t ringSize;
     io_uring_sqe *sqes;

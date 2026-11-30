@@ -79,7 +79,7 @@ public:
         ~PolledFile();
         void publish(const std::string &content);
         bool read(std::string &content);
-        // 0 while missing or on a transient error
+        // 0 while missing, a transient error is retried
         size_t read(char *data, size_t size, size_t offset);
         void decideMode();
 

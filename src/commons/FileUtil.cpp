@@ -115,7 +115,7 @@ bool FileUtil::hasFailedTooLong(time_t &failedSince, unsigned int &attempts) {
     if (attempts++ == 0) {
         failedSince = now;
     }
-    return attempts >= 100 && now - failedSince >= 60;
+    return attempts >= 100 && now - failedSince >= 300;
 }
 
 bool FileUtil::waitBeforeRetry(const char *file, const char *error, time_t &failedSince, unsigned int &attempts) {
@@ -183,20 +183,19 @@ int FileUtil::openSharedFd(const std::string &file, int flags, size_t *size) {
     unsigned int attempts = 0;
     for (;;) {
         int fd = openListedFile(file, flags | O_CLOEXEC);
-        if (fd >= 0) {
-            struct stat sb;
+        struct stat sb;
+        if (fd >= 0 && (size == NULL || fstat(fd, &sb) == 0)) {
             if (size != NULL) {
-                if (fstat(fd, &sb) != 0) {
-                    Debug(Debug::ERROR) << "Cannot read " << file << "\n";
-                    EXIT(EXIT_FAILURE);
-                }
                 *size = sb.st_size;
             }
             return fd;
         }
         int openError = errno;
+        if (fd >= 0) {
+            close(fd);
+        }
         if (canRetryRead(file, openError, failedSince, attempts) == false) {
-            Debug(Debug::ERROR) << "Cannot open " << file << ": " << strerror(openError) << "\n";
+            Debug(Debug::ERROR) << "Cannot " << ((fd < 0) ? "open " : "read ") << file << ": " << strerror(openError) << "\n";
             EXIT(EXIT_FAILURE);
         }
     }
@@ -399,28 +398,54 @@ void FileUtil::publishFile(const std::string &file, const std::string &content) 
     }
 }
 
-// NFS caches missing names, unknown storage counts as NFS
-bool FileUtil::needsDirectoryRefresh(const std::string &file) {
+static StorageKind getDirectoryStorageKind(const std::string &file) {
     static std::mutex directoriesMutex;
-    static std::map<std::string, bool> directories;
-    std::string directory = dirName(file);
+    static std::map<std::string, StorageKind> directories;
+    std::string directory = FileUtil::dirName(file);
     std::lock_guard<std::mutex> lock(directoriesMutex);
-    std::map<std::string, bool>::const_iterator it = directories.find(directory);
+    std::map<std::string, StorageKind>::const_iterator it = directories.find(directory);
     if (it != directories.end()) {
         return it->second;
     }
-    bool needsRefresh = true;
+    StorageKind storage = STORAGE_UNKNOWN;
 #ifdef __linux__
     int fd = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) {
-        return true;
+        return STORAGE_UNKNOWN;
     }
-    StorageKind storage = getStorageKind(fd);
+    storage = getStorageKind(fd);
     close(fd);
-    needsRefresh = storage == STORAGE_NFS || storage == STORAGE_UNKNOWN;
 #endif
-    directories[directory] = needsRefresh;
-    return needsRefresh;
+    directories[directory] = storage;
+    return storage;
+}
+
+// NFS caches missing names, unknown storage counts as NFS
+bool FileUtil::needsDirectoryRefresh(const std::string &file) {
+    StorageKind storage = getDirectoryStorageKind(file);
+    return storage == STORAGE_NFS || storage == STORAGE_UNKNOWN;
+}
+
+// Lustre and GPFS drop the unsynced pages of a node they evict, NFS reports write errors at close
+static bool needsSyncBeforeClose(const std::string &file) {
+    StorageKind storage = getDirectoryStorageKind(file);
+    return storage == STORAGE_PARALLEL_FS || storage == STORAGE_UNKNOWN;
+}
+
+void FileUtil::closeSharedFile(FILE *file, const std::string &fileName) {
+    if (fflush(file) != 0 || (needsSyncBeforeClose(fileName) && fsync(fileno(file)) != 0) || fclose(file) != 0) {
+        int error = errno;
+        Debug(Debug::ERROR) << "Cannot close " << fileName << ": " << strerror(error) << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+}
+
+void FileUtil::closeSharedFd(int fd, const std::string &fileName) {
+    if ((needsSyncBeforeClose(fileName) && fsync(fd) != 0) || close(fd) != 0) {
+        int error = errno;
+        Debug(Debug::ERROR) << "Cannot close " << fileName << ": " << strerror(error) << "\n";
+        EXIT(EXIT_FAILURE);
+    }
 }
 
 // opening a directory makes NFS look up missing names again
@@ -680,9 +705,14 @@ void FileUtil::remove(const char * file ) {
 }
 
 void FileUtil::removeSharedFile(const std::string &file) {
-    if (std::remove(file.c_str()) != 0 && errno != ENOENT) {
-        Debug(Debug::ERROR) << "Could not delete " << file << "!\n";
-        EXIT(EXIT_FAILURE);
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    while (std::remove(file.c_str()) != 0 && errno != ENOENT) {
+        int removeError = errno;
+        if (canRetryRead(file, removeError, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Could not delete " << file << "!\n";
+            EXIT(EXIT_FAILURE);
+        }
     }
 }
 
@@ -776,13 +806,15 @@ void FileUtil::fixRlimitNoFile() {
         increasedRlimitNoFile = true;
         struct rlimit limit;
         if (getrlimit(RLIMIT_NOFILE, &limit) != 0) {
-            Debug(Debug::WARNING) << "Could not increase maximum number of open files (getrlimit " << errno << "). Use ulimit manually\n";
+            int error = errno;
+            Debug(Debug::WARNING) << "Could not increase maximum number of open files (getrlimit " << error << "). Use ulimit manually\n";
             return;
         }
         limit.rlim_cur = std::min(std::max((rlim_t)8192, limit.rlim_cur), limit.rlim_max);
         limit.rlim_max = std::min(RLIM_INFINITY, limit.rlim_max);
         if (setrlimit(RLIMIT_NOFILE, &limit) != 0) {
-            Debug(Debug::WARNING) << "Could not increase maximum number of open files (setrlimit " << errno << "). Use ulimit manually\n";
+            int error = errno;
+            Debug(Debug::WARNING) << "Could not increase maximum number of open files (setrlimit " << error << "). Use ulimit manually\n";
         }
     }
 }
@@ -790,7 +822,8 @@ void FileUtil::fixRlimitNoFile() {
 void FileUtil::checkRlimitNoFile(size_t minOpenFiles) {
     struct rlimit limit;
     if (getrlimit(RLIMIT_NOFILE, &limit) != 0) {
-        Debug(Debug::WARNING) << "Could not check maximum number of open files (getrlimit " << errno << "). Use ulimit -n " << minOpenFiles << " manually\n";
+        int error = errno;
+        Debug(Debug::WARNING) << "Could not check maximum number of open files (getrlimit " << error << "). Use ulimit -n " << minOpenFiles << " manually\n";
         return;
     }
     struct rlimit raised = { (rlim_t) minOpenFiles, limit.rlim_max };

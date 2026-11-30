@@ -144,10 +144,7 @@ public:
             return;
         }
         flush();
-        if (fclose(file) != 0) {
-            Debug(Debug::ERROR) << "Cannot close " << fileName << "\n";
-            EXIT(EXIT_FAILURE);
-        }
+        FileUtil::closeSharedFile(file, fileName);
         file = NULL;
         runs.merge(fileName, 1, getSetCoverReadSize(memoryLimit),
                    [](const ClusterPair *first, const ClusterPair *second) { return ClusterPair::compareByRep(*first, *second); },
@@ -278,10 +275,7 @@ private:
             unlink(path.c_str());
             return;
         }
-        if (fclose(setSizeFile.writer) != 0) {
-            Debug(Debug::ERROR) << "Cannot close " << path << "\n";
-            EXIT(EXIT_FAILURE);
-        }
+        FileUtil::closeSharedFile(setSizeFile.writer, path);
         setSizeFile.writer = NULL;
         setSizeFile.runs.merge(path, count, getSetCoverReadSize(memoryLimit),
                                [](const DBKeyType *first, const DBKeyType *second) { return first[0] < second[0]; },
@@ -499,10 +493,7 @@ private:
     }
     void finishRun(size_t run, FILE *file) {
         flushWrites(file);
-        if (fclose(file) != 0) {
-            Debug(Debug::ERROR) << "Cannot close " << runs[run].path << "\n";
-            EXIT(EXIT_FAILURE);
-        }
+        FileUtil::closeSharedFile(file, runs[run].path);
         runs[run].words = writtenSize / sizeof(DBKeyType) - totalRunWords;
         totalRunWords = writtenSize / sizeof(DBKeyType);
         pushHead(run);
@@ -1530,17 +1521,6 @@ static uint64_t addClassSizes(const std::vector<RepTargetsRecord> &records, size
     return sizeClasses;
 }
 
-// .partitions first, so a rerun repeats kmermatcher
-static void removePrefFile(const std::string &pref, const std::string &file) {
-    const std::string files[] = { pref + ".partitions", pref + "." + file, pref + ".index." + file };
-    for (size_t i = 0; i < ARRAY_SIZE(files); i++) {
-        if (unlink(files[i].c_str()) != 0 && errno != ENOENT) {
-            Debug(Debug::WARNING) << "Cannot delete " << files[i] << ": " << strerror(errno) << "\n";
-            return;
-        }
-    }
-}
-
 struct PrefPassReader {
     PrefPassReader(size_t memoryLimit, size_t sizeClassCount)
         : maxPrefilterBufferSize(std::max((size_t) 1, memoryLimit / PREFILTER_BUFFER_MEMORY_DIVISOR)), prefReadPos(0), passClasses((sizeClassCount > 1) ? ~0ULL : 1), endClass(0),
@@ -1586,7 +1566,6 @@ protected:
     std::vector<size_t> classSize;
     bool isLoaded;
     PrefReadParse parse;
-    std::vector<size_t> lastNodeWindows;
     size_t bufferFetchSize;
     size_t bufferAlignmentCells;
     bool isFilling;
@@ -1595,19 +1574,6 @@ protected:
     virtual void startBuffer(std::vector<RepTargetsRecord> &records, std::vector<DBKeyType> &targets) = 0;
     virtual bool parseStep(std::vector<RepTargetsRecord> &records, std::vector<DBKeyType> &targets, bool isOneStep) = 0;
     virtual void readStep(std::vector<RepTargetsRecord> &records, std::vector<DBKeyType> &targets, size_t maxReadSize) = 0;
-
-    bool takeLastNodeRead(size_t node, size_t window) {
-        if (endClass != 0 || lastNodeWindows.empty() || lastNodeWindows[node] != window) {
-            return false;
-        }
-        for (size_t i = prefReadPos; i < prefReads.size() && prefReads[i].window == window; i++) {
-            if (prefReads[i].prefNode == node && (prefReads[i].sizeClasses & passClasses) != 0) {
-                return false;
-            }
-        }
-        lastNodeWindows[node] = SIZE_MAX;
-        return true;
-    }
 
     size_t findPassPrefRead(size_t prefRead) {
         while (prefRead < prefReads.size() && (prefReads[prefRead].sizeClasses & passClasses) == 0) {
@@ -1673,7 +1639,7 @@ struct TargetSplitPiece {
 
 struct TargetSplitReader : PrefPassReader {
     TargetSplitReader(Parameters &par, DBReader<DBKeyType> &seqDbr, const std::vector<PrefWindow> &windows, size_t maxRecordSize, size_t memoryLimit,
-                      size_t paddedDbSize, size_t sizeClassCount, bool isRemovingPrefFiles)
+                      size_t paddedDbSize, size_t sizeClassCount)
         : PrefPassReader(memoryLimit, sizeClassCount), maxRecordSize(maxRecordSize), par(par), seqDbr(seqDbr), windows(windows),
           targetSplitCount(targetSplitBlockOffsets.size() - 1), paddedDbSize(paddedDbSize), sizeClassCount(sizeClassCount),
           maxRecordTargetCount(std::min((size_t) UINT_MAX, std::max((size_t) 1, maxRecordSize / std::max(seqDbr.getMaxSeqLen() + 2, Util::getPageSize())))),
@@ -1684,14 +1650,6 @@ struct TargetSplitReader : PrefPassReader {
             }
         }
         prefOffsets.resize(keySplitFirstKeys.size() - 1 + MMseqsNode::count * targetSplitCount);
-        if (isRemovingPrefFiles) {
-            lastNodeWindows.assign(MMseqsNode::count, windows.size());
-            for (size_t window = 0; window < windows.size(); window++) {
-                if (windows[window].alignmentCells > 0) {
-                    lastNodeWindows[windows[window].node] = window;
-                }
-            }
-        }
     }
 
     void countSizeClasses() {
@@ -1712,18 +1670,6 @@ struct TargetSplitReader : PrefPassReader {
 
     void close() {
         closePrefDbs();
-        for (size_t node = 0; node < lastNodeWindows.size(); node++) {
-            if (lastNodeWindows[node] != SIZE_MAX) {
-                removePrefFiles(node);
-            }
-        }
-        // key split files are read by every node's windows
-        if (lastNodeWindows.empty() == false) {
-            std::vector<PrefFile> files = getPrefFiles(0);
-            for (size_t i = targetSplits.size(); i < files.size(); i++) {
-                removePrefFile(par.db2, SSTR(files[i].number));
-            }
-        }
     }
 
     const size_t maxRecordSize;
@@ -1769,7 +1715,6 @@ private:
                 isLoaded = false;
                 break;
             } else if (records.empty() == false || startPass() == false) {
-                // closing frees the removed pref files
                 if (records.empty()) {
                     closePrefDbs();
                 }
@@ -1828,13 +1773,6 @@ private:
         }
         prefDbs.clear();
         prefNode = SIZE_MAX;
-    }
-
-    void removePrefFiles(size_t node) {
-        std::vector<PrefFile> files = getPrefFiles(node);
-        for (size_t i = 0; i < targetSplits.size(); i++) {
-            removePrefFile(par.db2, SSTR(files[i].number));
-        }
     }
 
     bool takeWindow() {
@@ -1913,10 +1851,6 @@ private:
                 prefDbs[i]->prefetchData(prefReads[prefReadPos].firstEntry - prefFiles[i].firstEntry,
                                          prefReads[prefReadPos].endEntry - prefFiles[i].firstEntry);
             }
-        }
-        // open DBs keep the removed files until they are closed
-        if (takeLastNodeRead(prefRead.prefNode, prefRead.window)) {
-            removePrefFiles(prefRead.prefNode);
         }
         entryPartOffsets.resize(parse.entryCount + 1);
         entryPartOffsets[0] = 0;
@@ -5608,9 +5542,7 @@ int align2clustLinfinity(Parameters &par) {
     windows.resize(std::min(windows.size(), window + 1));
     MMseqsNode::addPhaseValue(phaseValues, "Candidate pair entries", SSTR(prefEntryCount) + ", read in " + SSTR(windows.size()) + " windows");
 
-    // align node of a pref file is its only reader
-    bool isRemovingPrefFiles = par.removeTmpFiles && isAligningNode;
-    TargetSplitReader targetSplitReader(par, seqDbr, windows, maxRecordSize, memoryLimit, paddedDbSize, sizeClassCount, isRemovingPrefFiles);
+    TargetSplitReader targetSplitReader(par, seqDbr, windows, maxRecordSize, memoryLimit, paddedDbSize, sizeClassCount);
     if (sizeClassCount > 1) {
         targetSplitReader.countSizeClasses();
     }

@@ -342,10 +342,7 @@ static void writeClusterTsvLines(const std::string &sortedByRepIndex, const std:
 
     Util::releasePages(memberAccessions, memberAccessionCapacity * sizeof(MemberAccession));
     free(memberAccessions);
-    if (fclose(tsvHandle) != 0) {
-        Debug(Debug::ERROR) << "Cannot close " << tsvFile << "\n";
-        EXIT(EXIT_FAILURE);
-    }
+    FileUtil::closeSharedFile(tsvHandle, tsvFile);
     MMseqsNode::closeExchangeFiles(repFiles, sortedByRep);
 }
 

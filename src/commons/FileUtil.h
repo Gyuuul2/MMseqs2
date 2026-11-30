@@ -50,8 +50,9 @@ public:
     static bool statSharedFile(const std::string &file, struct stat *sb = NULL);
     static std::string readFile(const std::string &file);
 
+    // stale NFS handles and lost connections that the file system reconnects
     static bool isTransientError(int error) {
-        return error == EIO || error == ESTALE;
+        return error == EIO || error == ESTALE || error == ESHUTDOWN || error == ENOTCONN || error == ETIMEDOUT;
     }
     // bytes done, fewer after an error or end of file (error 0)
     static size_t tryPreadAll(int fd, char *data, size_t size, size_t offset, int &readError);
@@ -72,6 +73,9 @@ public:
 
     static bool needsDirectoryRefresh(const std::string &file);
     static void refreshDirectory(const std::string &file);
+    // fsync first on parallel file systems
+    static void closeSharedFile(FILE *file, const std::string &fileName);
+    static void closeSharedFd(int fd, const std::string &fileName);
 
     static std::string baseName(const std::string &file);
 
