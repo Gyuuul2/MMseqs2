@@ -152,7 +152,7 @@ To search with multiple servers, call the `search` or `cluster` workflow with th
     RUNNER="mpirun -pernode -np 42" mmseqs search queryDB targetDB resultDB tmp
 
 ### Clustering billions of sequences on many nodes (lin8clust)
-`easy-lin8clust` and `lin8clust` run the steps of `linclust --linclust-version 2` (`clusthashfast`, `kmermatcher`, `align2clust` and `mergeclusters`) on one or many nodes. They cluster protein sequences only. The nodes exchange data only through files, so the database, the temporary folder and the output have to be on storage shared by all nodes.
+`easy-lin8clust` and `lin8clust` run the steps of `linclust --linclust-version 2` (`clusthashfast`, `kmermatcher`, `align2clust` and `mergeclusters`) on one or many nodes. They cluster protein and nucleotide sequences. The nodes exchange data only through files, so the database, the temporary folder and the output have to be on storage shared by all nodes.
 
 Inside a SLURM allocation, pass the command that starts one task per node with `--node-runner`. `srun` steps do not inherit `--cpus-per-task`, so give `-c`:
 
@@ -169,11 +169,17 @@ The workflow can also be run step by step. `createdb --createdb-mode 3` writes a
 
 The input can be FASTA files, also compressed with `.gz`, `.bz2` or `.zst`. Large files are split over the threads and nodes only if they are uncompressed or compressed with `pzstd`. `.gz`, `.bz2` and other `.zst` files are each read by one thread on one node, and `createdb` warns about such large files.
 
+For nucleotide sequences, `clusthashfast` groups sequences of the same length by the smaller hash of both strands, like `clusthash`. `kmermatcher` stores each k-mer as the smaller of itself and its reverse complement and keeps its strand, and `align2clust` aligns a target to the strands of the representative that it shares k-mers with, the representative itself or its reverse complement. Before the gapped alignment, `align2clust` drops targets whose ungapped score per column is below a threshold that it looks up by `--min-seq-id` and `-c`. Nucleotide databases have their own tables for this, made from searches of a 10 % sample of NT (`data/resources/NuclCovSeqidQscPercMinDiag*.lib`). The linfinity `createdb` stops with an error at a nucleotide entry longer than `--max-seq-len` (65535 by default).
+
 A file on ext4 and a Lustre object are limited to 16 TiB. At about 1 trillion sequences the k-mer, pair and prefilter files that each node writes to the temporary folder can pass this. On Lustre, stripe the temporary folder over all OSTs before the run, or run on more nodes, which makes the files of each node smaller:
 
     lfs setstripe -c -1 /shared/tmp
 
 Pass `--remove-tmp-files 1` for large runs, the temporary files are kept by default. The nodes free the exchange files while they read them by punching holes. `lin8clust` warns at the start if the temporary folder does not support this, then the exchange files stay whole until each step ends and need more space.
+
+The linfinity steps retry opening, reading and removing shared files for up to 300 s after transient file system errors (EIO, ESTALE, ESHUTDOWN, ENOTCONN, ETIMEDOUT). Writes are not retried after EIO or ESTALE, since the file system may have lost written data. If a step still fails, run the same command again: it skips the finished steps and starts the failed one over.
+
+Some advice for large runs: compress large inputs with `pzstd`, `zstd -T0` writes a single frame. Inputs in S3 can be read through Mountpoint for Amazon S3 (`mount-s3`) on every node. Point `--local-tmp` to node-local flash such as instance-store NVMe, not to a network volume. Copy the `mmseqs` binary to node-local disk and run it from there, the retries above cover the data files but not the binary.
 
 The memory limits default to 90 % of the physical memory of the machine and do not see the SLURM `--mem` limit. If several tasks share a machine, set `--split-memory-limit` per task. `clusthashfast`, `kmermatcher`, `align2clust`, `mergeclusters`, `createtsv`, `result2flat` and the linfinity `createdb` follow it.
 
