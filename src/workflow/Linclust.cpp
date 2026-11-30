@@ -43,9 +43,6 @@ int linclust(int argc, const char **argv, const Command& command) {
 
     const int dbType = FileUtil::parseDbType(par.db1.c_str());
     const bool isNucleotide = Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES);
-    if (isNucleotide && par.PARAM_LINCLUST_VERSION.wasSet == false) {
-        par.linclustVersion = Parameters::LINCLUST_VERSION1;
-    }
     if (par.PARAM_CLUST_HASH.wasSet == false) {
         par.clustHash = (par.linclustVersion == Parameters::LINCLUST_VERSION2);
     }
