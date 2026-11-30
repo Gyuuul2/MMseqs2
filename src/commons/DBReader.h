@@ -308,6 +308,7 @@ public:
     int writeLoadedData(const std::vector<int> &fds);
     bool copyCachedBlockData(size_t block, size_t offset, size_t size, char *data) const;
     bool isCachedBlock(size_t block) const { return cachedBlocks.find(block) != cachedBlocks.end(); }
+    double getReadWaitSeconds() const { return (batchReader != NULL) ? batchReader->getWaitSeconds() : 0; }
 
     // linfinity headers
     size_t getNamesSize(size_t keyBegin, size_t keyEnd);

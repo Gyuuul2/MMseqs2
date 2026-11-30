@@ -1517,7 +1517,7 @@ static uint64_t addClassSizes(const std::vector<RepTargetsRecord> &records, size
 
 struct PrefPassReader {
     PrefPassReader(size_t memoryLimit, size_t sizeClassCount)
-        : maxPrefilterBufferSize(std::max((size_t) 1, memoryLimit / PREFILTER_BUFFER_MEMORY_DIVISOR)), prefReadPos(0), passClasses((sizeClassCount > 1) ? ~0ULL : 1), endClass(0),
+        : parseSeconds(0), maxPrefilterBufferSize(std::max((size_t) 1, memoryLimit / PREFILTER_BUFFER_MEMORY_DIVISOR)), prefReadPos(0), passClasses((sizeClassCount > 1) ? ~0ULL : 1), endClass(0),
           classSize(sizeClassCount, 0), isLoaded(false), bufferFetchSize(0), bufferAlignmentCells(0), isFilling(false), fillMaxAlignmentCells(0) {}
 
     virtual ~PrefPassReader() {}
@@ -1536,7 +1536,9 @@ struct PrefPassReader {
         }
         do {
             if (parse.prefRead != SIZE_MAX) {
+                Timer parseTimer;
                 parseStep(records, targets, isOneStep);
+                parseSeconds += parseTimer.getTimediff();
             } else if (isLoaded == false) {
                 readStep(records, targets, maxReadSize);
             } else {
@@ -1550,6 +1552,8 @@ struct PrefPassReader {
         } while (isFilling && isOneStep == false && isReadStepNext() == false);
         return isFilling == false;
     }
+
+    double parseSeconds;
 
 protected:
     const size_t maxPrefilterBufferSize;
@@ -2142,7 +2146,7 @@ struct AcceptedPairClustering {
           nodeStepWords(std::max((size_t) 1, stepWords / MMseqsNode::count)),
           logReadBytesPerNode(std::max((size_t) 1, std::min(stepWords, memoryLimit / 64 / sizeof(uint64_t)) / MMseqsNode::count) * sizeof(uint64_t)),
           isWritingAssignedKeys(false), memberCount(0), pairFile(pairSets, setCoverPrefix + "_clustered_pairsets", stepWords, memoryLimit, assigned),
-          smallSetFiles(setCoverPrefix + "_clustered_sets", memoryLimit, assigned), largeSetFiles(setCoverPrefix + "_clustered_large", memoryLimit), waitSeconds(0),
+          smallSetFiles(setCoverPrefix + "_clustered_sets", memoryLimit, assigned), largeSetFiles(setCoverPrefix + "_clustered_large", memoryLimit), waitSeconds(0), logReadSeconds(0), assignedKeysWriteSeconds(0),
           clusteredOrderKey(0), isIdle(false), progress(100) {
 #ifdef MADV_HUGEPAGE
         // random probes of a bitmap larger than the TLB reach
@@ -2261,6 +2265,7 @@ struct AcceptedPairClustering {
             }
             repWordOffsets.push_back(word);
         }
+        logReadSeconds += pollTimer.getTimediff();
 
         // end the step at the first cut rep
         size_t stepRepOrderKey = doneRepOrderKey;
@@ -2637,6 +2642,8 @@ struct AcceptedPairClustering {
             assignedKeyWords.swap(writtenAssignedKeys);
             writeAssignedKeys(orderKeyEnd);
         }
+        MMseqsNode::addPhaseSeconds(phaseValues, "reading the accepted pairs", logReadSeconds);
+        MMseqsNode::addPhaseSeconds(phaseValues, "writing the assigned keys", assignedKeysWriteSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "clustering the accepted pairs", clusterTimer.getTimediff() - waitSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "waiting for the align nodes", waitSeconds);
         // published logs are synced
@@ -2690,9 +2697,11 @@ private:
     }
 
     void writeAssignedKeys(size_t clusteredKey) {
+        Timer writeTimer;
         size_t size = writtenAssignedKeys.size() * sizeof(uint64_t);
         MMseqsNode::publishLog(assignedKeysFd, assignedKeysLog, assignedKeysProgress, clusteredKey, (const char *) writtenAssignedKeys.data(), size, assignedKeysSize);
         assignedKeysSize += size;
+        assignedKeysWriteSeconds += writeTimer.getTimediff();
         isWritingAssignedKeys = false;
     }
 
@@ -2758,6 +2767,8 @@ private:
     SetCoverSmallSetFiles smallSetFiles;
     SetCoverLargeSetFiles largeSetFiles;
     double waitSeconds;
+    double logReadSeconds;
+    double assignedKeysWriteSeconds;
     Timer clusterTimer;
     MMseqsNode::WaitWarning waitWarning;
     size_t clusteredOrderKey;
@@ -2861,6 +2872,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     size_t clusteredAcceptedSize = 0;
     size_t headerWords = getAssignedKeysHeaderWords();
     size_t assignedKeysSize = 0;
+    double assignedKeysDecodeSeconds = 0;
     std::vector<uint64_t> assignedKeyWords;
     MMseqsNode::PolledFile assignedKeysProgress(assignedKeysLog + ".progress");
     const auto readAssignedKeys = [&](bool wait) {
@@ -2876,6 +2888,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         if (MMseqsNode::readLog(assignedKeysLog, assignedKeysSize, publishedSize, (char *) assignedKeyWords.data(), wait) == false) {
             return;
         }
+        Timer decodeTimer;
         for (const uint64_t *step = assignedKeyWords.data(); assignedKeysSize < publishedSize;) {
             size_t stepClusteredKey = step[0];
             size_t stepClusteredSize = step[1 + MMseqsNode::rank];
@@ -2901,6 +2914,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             __atomic_store_n(&clusteredOrderKey, stepClusteredKey, __ATOMIC_RELAXED);
             clusteredAcceptedSize = stepClusteredSize;
         }
+        assignedKeysDecodeSeconds += decodeTimer.getTimediff();
     };
 
     // buffer n is filled once the fetches use buffer n - 1
@@ -3468,6 +3482,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     std::vector<MemberAligners *> threadMemberAligners(par.threads, NULL);
     double waitSeconds = 0;
     double sequenceWaitSeconds = 0;
+    double longestSequenceWaitSeconds = 0;
+    double ownKeyCopySeconds = 0;
     double alignedCells = 0;
     double alignSeconds = 0;
     double memberLookupSeconds = 0;
@@ -3492,6 +3508,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     size_t servedFileCount = 0;
     size_t servedSize = 0;
     size_t servedEntrySize = 0;
+    double servedPackSeconds = 0;
+    double servedWriteSeconds = 0;
     // under sourceMutex
     std::vector<size_t> copyKeyBegins;
     // under serviceMutex
@@ -4164,6 +4182,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                     break;
                 }
                 missingRequestAttempts[node] = 0;
+                Timer packTimer;
                 // only the last byte of a code is below 0x80
                 const char *codesEnd = requesterCodes.data() + requesterCodes.size();
                 while (codesEnd > requesterCodes.data() && static_cast<unsigned char>(codesEnd[-1]) >= 0x80) {
@@ -4245,6 +4264,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                     requester.piece = 0;
                     requester.servedCount++;
                 }
+                servedPackSeconds += packTimer.getTimediff();
                 hasWorked = true;
                 break;
             }
@@ -4253,6 +4273,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         firstRequester = (deferredRequester == UINT_MAX) ? firstRequester : deferredRequester;
 
         if (passPieces.empty() == false) {
+            Timer writeTimer;
             // write the chunks, the header and the first page last
             std::string servedFile = getServedFile(rank, servedFileCount);
             FILE *file = FileUtil::openAndDelete(servedFile.c_str(), "w");
@@ -4277,6 +4298,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             servedFileData.clear();
             servedFileCount++;
             isServedProgressChanged = true;
+            servedWriteSeconds += writeTimer.getTimediff();
         }
 
         // pieces not yet deleted, per requester
@@ -4322,7 +4344,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         }
         size_t ownKeyEnd = sequences.fetchSourceKeyOffsets[rank + 1];
         copyEntries(sequences.keys.data() + ownKey, ownKeyEnd - ownKey, sequences.entryOffsets.data() + ownKey, sequences.entries, NULL, maxFetchSize);
-        sequenceWaitSeconds += copyTimer.getTimediff();
+        ownKeyCopySeconds += copyTimer.getTimediff();
     };
     const auto copyOwnKeysAhead = [&]() {
         std::unique_lock<std::mutex> taskLock(ownKeyCopyMutex, std::try_to_lock);
@@ -4458,7 +4480,13 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 serviceCondition.wait_for(lock, std::chrono::microseconds(10000u << std::min(polls++, 1u)), [&]() { return fetched.isReady || ioWork != seenWork; });
             }
         }
-        (waitsForMaster ? waitSeconds : sequenceWaitSeconds) += waitTimer.getTimediff();
+        double waited = waitTimer.getTimediff();
+        if (waitsForMaster) {
+            waitSeconds += waited;
+        } else {
+            sequenceWaitSeconds += waited;
+            longestSequenceWaitSeconds = std::max(longestSequenceWaitSeconds, waited);
+        }
     };
     const auto receiveMembers = [&]() {
         while (memberExchange->tryReceive() == false) {
@@ -5200,6 +5228,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         printStatus();
         MMseqsNode::addPhaseValue(phaseValues, "Sequence data exchanged", "sent " + MMseqsNode::formatBytes(servedSize) + " for " + MMseqsNode::formatBytes(servedEntrySize) + " of sequences, received "
                                   + MMseqsNode::formatBytes(receivedSize));
+        MMseqsNode::addPhaseSeconds(phaseValues, "packing the served sequences", servedPackSeconds);
+        MMseqsNode::addPhaseSeconds(phaseValues, "writing the served sequence files", servedWriteSeconds);
     }
     delete[] currentSequences.entries;
     for (size_t i = 0; i < fetchSlots.size(); i++) {
@@ -5228,8 +5258,12 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     if (isAligningNode) {
         MMseqsNode::addPhaseSeconds(phaseValues, "waiting for the master", waitSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "waiting for the sequences", sequenceWaitSeconds);
+        MMseqsNode::addPhaseSeconds(phaseValues, "the longest wait for sequences", longestSequenceWaitSeconds);
+        MMseqsNode::addPhaseSeconds(phaseValues, "copying the sequences of this node", ownKeyCopySeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "waiting for the candidate pairs", prefilterWaitSeconds);
+        MMseqsNode::addPhaseSeconds(phaseValues, "decoding the candidate pairs", prefilterReader.parseSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "computing alignments", alignSeconds);
+        MMseqsNode::addPhaseValue(phaseValues, "Assigned keys read", MMseqsNode::formatBytes(assignedKeysSize) + ", decoded in " + formatSeconds(assignedKeysDecodeSeconds));
     }
     MMseqsNode::addPhaseValue(phaseValues, "Accepted pairs published", SSTR(publishCount) + " times, " + SSTR(static_cast<size_t>(1e6 * publishCostSeconds / std::max((size_t) 1, publishCount))) + " us each on average with the log flush");
     if (memberLookup != NULL) {

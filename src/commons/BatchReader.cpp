@@ -85,7 +85,7 @@ static int getStorageMaxInflightRequests(StorageKind storage, int maxIoThreads) 
     }
 }
 
-BatchReader::BatchReader(int maxIoThreads, int fdToDetectStorage) : nextSplitReadRequest(0), readError(0), readErrorFileName(NULL) {
+BatchReader::BatchReader(int maxIoThreads, int fdToDetectStorage) : nextSplitReadRequest(0), readError(0), readErrorFileName(NULL), waitSeconds(0) {
     storage = getStorageKind(fdToDetectStorage);
     maxInflightRequests = std::max(1, std::min(getStorageMaxInflightRequests(storage, maxIoThreads), maxIoThreads));
 #ifdef HAVE_IO_URING
@@ -164,6 +164,7 @@ void BatchReader::readSync(const std::vector<ReadRequest> &requests) {
 }
 
 void BatchReader::waitAsyncRead() {
+    Timer waitTimer;
 #ifdef HAVE_IO_URING
     if (ringThread.joinable()) {
         ringThread.join();
@@ -177,6 +178,7 @@ void BatchReader::waitAsyncRead() {
         preadThreads[i].join();
     }
     preadThreads.clear();
+    waitSeconds += waitTimer.getTimediff();
     if (readError != 0) {
         Debug(Debug::ERROR) << "Cannot read " << readErrorFileName << ": " << (readError > 0 ? strerror(readError) : "unexpected end of file") << "\n";
         EXIT(EXIT_FAILURE);
@@ -367,7 +369,7 @@ const size_t BatchWriter::BUFFER_SIZE;
 
 BatchWriter::BatchWriter(size_t memorySize, int maxIoThreads, int fdToDetectStorage)
     : bufferSize(std::min(BUFFER_SIZE, std::max((size_t) 1, memorySize / 3))), currentBuffer(NULL), busyBufferCount(0), isClosing(false),
-      writtenBytes(0), reportSeconds(0), isReporting(false) {
+      writtenBytes(0), reportSeconds(0), isReporting(false), waitingCount(0), waitSeconds(0) {
     // each thread has a join buffer, threads take at most half
     size_t threads = std::max((size_t) 1, std::min((size_t) std::min(getStorageMaxInflightRequests(getStorageKind(fdToDetectStorage), maxIoThreads), maxIoThreads), memorySize / bufferSize / 2));
     size_t bufferCount = std::max((size_t) 2, memorySize / bufferSize - std::min(memorySize / bufferSize, threads));
@@ -457,11 +459,17 @@ void BatchWriter::setReport(const std::function<void(size_t)> &report, double re
 }
 
 void BatchWriter::wait(std::unique_lock<std::mutex> &lock) {
+    if (waitingCount++ == 0) {
+        waitTimer.reset();
+    }
     if (report) {
         freeCondition.wait_for(lock, std::chrono::duration<double>(reportSeconds));
         reportIfDue(lock, false);
     } else {
         freeCondition.wait(lock);
+    }
+    if (--waitingCount == 0) {
+        waitSeconds += waitTimer.getTimediff();
     }
 }
 

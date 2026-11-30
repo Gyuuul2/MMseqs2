@@ -57,6 +57,9 @@ public:
         return false;
 #endif
     }
+    double getWaitSeconds() const {
+        return waitSeconds;
+    }
 
 private:
     void startRead(const std::vector<ReadRequest> &requests, bool callingThreadReads);
@@ -70,6 +73,7 @@ private:
     // errno, -1 for an unexpected end of file
     int readError;
     const char *readErrorFileName;
+    double waitSeconds;
     std::vector<std::thread> preadThreads;
 #ifdef HAVE_IO_URING
     void readWithRing(bool waitForAll);
@@ -106,6 +110,10 @@ public:
     void waitWrites();
     // waiting callers or write threads call report about every reportSeconds, waitWrites at the end
     void setReport(const std::function<void(size_t)> &report, double reportSeconds);
+    // seconds with a caller waiting for a buffer or in waitWrites
+    double getWaitSeconds() const {
+        return waitSeconds;
+    }
 
 private:
     static const size_t BUFFER_SIZE = 64 * 1024 * 1024;
@@ -148,6 +156,9 @@ private:
     double reportSeconds;
     Timer reportTimer;
     bool isReporting;
+    size_t waitingCount;
+    double waitSeconds;
+    Timer waitTimer;
 };
 
 #endif

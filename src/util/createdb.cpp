@@ -374,6 +374,7 @@ static bool isNucleotideSequence(const char *seq, size_t len) {
 
 enum DataFileType { SEQUENCE_DATA, HEADER_DATA, HEADER_OFFSETS, DATA_FILE_TYPE_COUNT };
 static const char *const dataFileSuffixes[DATA_FILE_TYPE_COUNT] = {".", "_h.", "_h.index."};
+static const char *const dataFileWritePhases[DATA_FILE_TYPE_COUNT] = {"writing the sequence windows", "writing the header windows", "writing the header offset windows"};
 
 struct LengthRangeLayout {
     size_t length;
@@ -925,6 +926,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     MMseqsNode::addPhaseTime(phaseValues, "sending sequences", timer);
     std::string nodeLines = MMseqsNode::barrier(exchange + ".index", nodeLine + "\n");
     MMseqsNode::addPhaseTime(phaseValues, "waiting for the other nodes to send sequences", timer);
+    Timer partTimer;
 
     // every node computes the same layout
     std::vector<size_t> tableOffsets(MMseqsNode::count);
@@ -1294,6 +1296,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
             MMseqsNode::printProgress(writeProgress, writtenPercent, percent, 100);
             writtenPercent = std::max(writtenPercent, percent);
         }, 15);
+        MMseqsNode::addPhaseTime(phaseValues, "preparing the writes", partTimer);
         for (size_t fileType = 0; fileType < DATA_FILE_TYPE_COUNT; fileType++) {
             bool isCompressedHeader = par.compressHeaders && fileType == HEADER_DATA;
             for (size_t writeBufferBegin = 0; writeBufferBegin != SIZE_MAX; ) {
@@ -1403,9 +1406,11 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                     writeBufferBegin = nextOffset;
                 }
             }
+            MMseqsNode::addPhaseTime(phaseValues, dataFileWritePhases[fileType], partTimer);
         }
 
         batchWriter.waitWrites();
+        MMseqsNode::addPhaseTime(phaseValues, "waiting for the writes", partTimer);
         batchWriter.setReport(NULL, 0);
         MMseqsNode::printProgress(writeProgress, writtenPercent, 100, 100);
         Util::releasePages(writeBuffer, writeBufferSize + MAX_UNIT_SIZE);
@@ -1426,6 +1431,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                 }
             }
             MMseqsNode::addSentExchangeBytes(edgeSize, edgeSize);
+            MMseqsNode::addPhaseTime(phaseValues, "closing the files shared with other nodes", partTimer);
             Timer waitTimer;
             MMseqsNode::barrier(edges + ".index");
             waitSeconds = waitTimer.getTimediff();
@@ -1465,6 +1471,8 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                 }
             }
             MMseqsNode::closeExchangeFiles(edgeFiles, edges);
+            MMseqsNode::addPhaseSeconds(phaseValues, "writing the run edges", partTimer.getTimediff() - waitSeconds);
+            partTimer.reset();
         }
 
         if (par.compressHeaders) {
@@ -1490,6 +1498,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     for (size_t i = 0; i < DATA_FILE_TYPE_COUNT; i++) {
         FileUtil::closeSharedFile(dataFiles[i], dataFileNames[i]);
     }
+    MMseqsNode::addPhaseTime(phaseValues, "closing the sequence files", partTimer);
 
     if (par.compressHeaders) {
         FileUtil::move(tmpHeaderName.c_str(), dataFileNames[HEADER_DATA].c_str());
