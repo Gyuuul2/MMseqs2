@@ -77,6 +77,9 @@ int result2flat(int argc, const char **argv, const Command &command) {
     std::vector<std::string> taskFastaText(tasksPerBatch);
     std::vector<size_t> taskOffsets(tasksPerBatch + 1);
     size_t fastaBytes = 0;
+    // file bytes from writtenBytes to fastaBytes, written in aligned pieces
+    std::vector<char> writeBuffer;
+    size_t writtenBytes = 0;
     std::vector<DBKeyType> repKeys;
     timer.reset();
     double loadSeconds = 0;
@@ -197,11 +200,23 @@ int result2flat(int argc, const char **argv, const Command &command) {
                 taskOffsets[task - batchBegin + 1] = taskOffsets[task - batchBegin] + taskFastaText[task - batchBegin].size();
             }
             if (isLinfinity) {
+                size_t bufferedBytes = taskOffsets[batchEnd - batchBegin] - writtenBytes;
+                if (writeBuffer.size() < bufferedBytes) {
+                    writeBuffer.resize(bufferedBytes);
+                }
 #pragma omp parallel for schedule(dynamic, 1)
                 for (size_t task = batchBegin; task < batchEnd; task++) {
                     const std::string &buffer = taskFastaText[task - batchBegin];
-                    FileUtil::pwriteAll(fileno(fastaFP), fastaFile.c_str(), buffer.data(), buffer.size(), taskOffsets[task - batchBegin]);
+                    memcpy(writeBuffer.data() + taskOffsets[task - batchBegin] - writtenBytes, buffer.data(), buffer.size());
                 }
+                // concurrent writes share no page
+                size_t alignedBytes = bufferedBytes / BatchReader::MAX_READ_REQUEST_SIZE * BatchReader::MAX_READ_REQUEST_SIZE;
+#pragma omp parallel for schedule(dynamic, 1)
+                for (size_t offset = 0; offset < alignedBytes; offset += BatchReader::MAX_READ_REQUEST_SIZE) {
+                    FileUtil::pwriteAll(fileno(fastaFP), fastaFile.c_str(), writeBuffer.data() + offset, BatchReader::MAX_READ_REQUEST_SIZE, writtenBytes + offset);
+                }
+                memmove(writeBuffer.data(), writeBuffer.data() + alignedBytes, bufferedBytes - alignedBytes);
+                writtenBytes += alignedBytes;
             } else {
                 for (size_t task = batchBegin; task < batchEnd; task++) {
                     fwrite(taskFastaText[task - batchBegin].data(), sizeof(char), taskFastaText[task - batchBegin].size(), fastaFP);
@@ -214,6 +229,7 @@ int result2flat(int argc, const char **argv, const Command &command) {
     }
 
     if (isLinfinity) {
+        FileUtil::pwriteAll(fileno(fastaFP), fastaFile.c_str(), writeBuffer.data(), fastaBytes - writtenBytes, writtenBytes);
         FileUtil::closeSharedFile(fastaFP, fastaFile);
     } else if (fclose(fastaFP) != 0) {
         Debug(Debug::ERROR) << "Cannot close file " << fastaFile << "\n";
