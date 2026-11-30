@@ -983,7 +983,7 @@ static void fillExchangeReader(MMseqsNode::ExchangeReader &reader, size_t size, 
     size_t unusedSize = isEncoded ? reader.encodedEnd - reader.encodedPos : reader.bufferEnd - reader.bufferPos;
     size_t punchEnd = (reader.pos - unusedSize) / FileUtil::PUNCH_HOLE_ALIGNMENT * FileUtil::PUNCH_HOLE_ALIGNMENT;
     if (punchEnd >= reader.punchEnd + 1024 * 1024 * 1024) {
-        FileUtil::punchWholeBlocks(fileno(reader.file), reader.punchEnd, punchEnd - reader.punchEnd);
+        FileUtil::punchWholeBlocks(fileno(reader.file), reader.fileName, reader.punchEnd, punchEnd - reader.punchEnd);
         reader.punchEnd = punchEnd;
     }
 
@@ -1096,7 +1096,7 @@ static void releaseExchangeReader(MMseqsNode::ExchangeReader &reader) {
             free(reader.ownRecords);
             reader.ownRecords = NULL;
         } else {
-            FileUtil::punchWholeBlocks(fileno(reader.file), reader.punchEnd, reader.end - reader.punchEnd);
+            FileUtil::punchWholeBlocks(fileno(reader.file), reader.fileName, reader.punchEnd, reader.end - reader.punchEnd);
             std::vector<char>().swap(reader.buffer);
             std::vector<char>().swap(reader.encoded);
         }

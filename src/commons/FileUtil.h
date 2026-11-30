@@ -68,10 +68,10 @@ public:
     // pwrite and fsync, after a transient error opens file with flags again and writes all again
     static void pwriteSynced(int &fd, const std::string &file, int flags, const char *data, size_t size, size_t offset);
     // fd open for writing
-    static void punchHole(int fd, size_t offset, size_t size);
+    static void punchHole(int fd, const std::string &fileName, size_t offset, size_t size);
     static const size_t PUNCH_HOLE_ALIGNMENT = 1024 * 1024;
     // whole aligned blocks only, the edges may belong to other readers
-    static void punchWholeBlocks(int fd, size_t offset, size_t size);
+    static void punchWholeBlocks(int fd, const std::string &fileName, size_t offset, size_t size);
 
     static std::string dirName(const std::string &file);
 

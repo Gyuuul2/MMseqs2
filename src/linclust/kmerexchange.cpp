@@ -541,9 +541,14 @@ struct BackgroundRemoval {
         if (readRequests.empty()) {
             return;
         }
-        run([readRequests]() {
+        // closing the parts frees the names before the worker punches
+        std::vector<std::string> names;
+        for (size_t i = 0; i < readRequests.size(); i++) {
+            names.push_back(readRequests[i].fileName);
+        }
+        run([readRequests, names]() {
             for (size_t i = 0; i < readRequests.size(); i++) {
-                FileUtil::punchWholeBlocks(readRequests[i].fileToRead, readRequests[i].fileOffset, readRequests[i].bytesToRead);
+                FileUtil::punchWholeBlocks(readRequests[i].fileToRead, names[i], readRequests[i].fileOffset, readRequests[i].bytesToRead);
             }
         });
     }
@@ -1370,7 +1375,7 @@ static const KeySplitKmers &getKeySplitKmers(Parameters &par, DBReader<DBKeyType
         stopSequenceCopy(par, copy, std::string("cannot write to it: ") + strerror(sequenceCopyError));
         copyState = NOT_COPIED;
         for (size_t i = 0; i < copyReads.size(); i++) {
-            FileUtil::punchWholeBlocks(copyReads[i].fileToRead, copyReads[i].fileOffset, copyReads[i].bytesToRead);
+            FileUtil::punchWholeBlocks(copyReads[i].fileToRead, copyReads[i].fileName, copyReads[i].fileOffset, copyReads[i].bytesToRead);
         }
         copyReads.clear();
     } else if (isWritingCopy) {

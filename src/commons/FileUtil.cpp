@@ -13,6 +13,7 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <set>
 #include <stdio.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -358,27 +359,41 @@ void FileUtil::pwriteAll(int fd, const char *fileName, const char *data, size_t 
     }
 }
 
-void FileUtil::punchHole(int fd, size_t offset, size_t size) {
+void FileUtil::punchHole(int fd, const std::string &fileName, size_t offset, size_t size) {
 #ifdef FALLOC_FL_PUNCH_HOLE
     static std::atomic<bool> warned(false);
+    static std::mutex refusedMutex;
+    static std::set<std::string> refusedDirectories;
+    std::string directory = dirName(fileName);
+    {
+        std::lock_guard<std::mutex> lock(refusedMutex);
+        if (refusedDirectories.find(directory) != refusedDirectories.end()) {
+            return;
+        }
+    }
     if (size == 0 || fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, size) == 0) {
         return;
     }
     int error = errno;
+    // EIO or EINTR may pass next time
+    if (error == EOPNOTSUPP) {
+        std::lock_guard<std::mutex> lock(refusedMutex);
+        refusedDirectories.insert(directory);
+    }
     if (warned.exchange(true) == false) {
         Debug(Debug::WARNING) << "The file system cannot free the parts of temporary files that the nodes have read (" << strerror(error) << "). "
                               << "Each temporary file keeps its full size until its step deletes it, so the run needs more free temporary disk\n";
     }
 #else
-    (void) fd; (void) offset; (void) size;
+    (void) fd; (void) fileName; (void) offset; (void) size;
 #endif
 }
 
-void FileUtil::punchWholeBlocks(int fd, size_t offset, size_t size) {
+void FileUtil::punchWholeBlocks(int fd, const std::string &fileName, size_t offset, size_t size) {
     size_t start = (offset + PUNCH_HOLE_ALIGNMENT - 1) / PUNCH_HOLE_ALIGNMENT * PUNCH_HOLE_ALIGNMENT;
     size_t end = (offset + size) / PUNCH_HOLE_ALIGNMENT * PUNCH_HOLE_ALIGNMENT;
     if (end > start) {
-        punchHole(fd, start, end - start);
+        punchHole(fd, fileName, start, end - start);
     }
 }
 
@@ -972,7 +987,7 @@ std::string FileUtil::copyToLocalDir(const std::string &db, const std::string &l
             MMseqsNode::addPhaseValue(copyEnd, "Local tmp", "cannot reserve " + copies[firstCopy + chunks[chunkCount].first] + " at offset " + SSTR(chunks[chunkCount].second) + ": " + strerror(reserveError)
                                       + ", the copy ends there");
             MMseqsNode::printPhaseValues(copyEnd);
-            punchHole(fd, chunks[chunkCount].second, chunkBytes[chunkCount]);
+            punchHole(fd, copies[firstCopy + chunks[chunkCount].first], chunks[chunkCount].second, chunkBytes[chunkCount]);
             break;
         }
 #endif
