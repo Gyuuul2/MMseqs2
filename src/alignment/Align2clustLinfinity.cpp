@@ -612,12 +612,6 @@ static void failIfMissingTooLong(time_t &missingSince, unsigned int &attempts, c
     }
 }
 
-static std::string describeExchangeFile(size_t size, size_t observedSize, uint64_t fileNumber, uint64_t observedFileNumber, int error) {
-    return " (expected " + SSTR(size) + " bytes, observed " + (observedSize == SIZE_MAX ? std::string("unavailable") : SSTR(observedSize))
-           + " bytes; expected file number " + SSTR(fileNumber) + ", observed " + (observedFileNumber == UINT64_MAX ? std::string("unavailable") : SSTR(observedFileNumber))
-           + "; error " + SSTR(error) + ")\n";
-}
-
 static std::string formatSeconds(double seconds) {
     char buffer[32];
     snprintf(buffer, sizeof(buffer), "%.1f s", seconds);
@@ -3934,7 +3928,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                             EXIT(EXIT_FAILURE);
                         }
                         failIfMissingTooLong(missingServedSince[node], missingServedAttempts[node], "Cannot open complete served sequence file " + fileName
-                                             + describeExchangeFile(MMseqsNode::EXCHANGE_FILE_HEADER_BYTES + piece.fileSize, observedSize, piece.file, observedNumber, lastError));
+                                             + MMseqsNode::describeExchangeFile(MMseqsNode::EXCHANGE_FILE_HEADER_BYTES + piece.fileSize, observedSize, piece.file, observedNumber, lastError));
                         break;
                     }
                     if (receivedEntries.size() < piece.size) {
@@ -4161,7 +4155,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                         EXIT(EXIT_FAILURE);
                     }
                     failIfMissingTooLong(missingRequestSince[node], missingRequestAttempts[node], "Cannot read complete sequence request " + requestFile
-                                         + describeExchangeFile(requestSize, observedSize, requester.servedCount, observedNumber, lastError));
+                                         + MMseqsNode::describeExchangeFile(requestSize, observedSize, requester.servedCount, observedNumber, lastError));
                     break;
                 }
                 missingRequestAttempts[node] = 0;
@@ -4254,15 +4248,16 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         firstRequester = (deferredRequester == UINT_MAX) ? firstRequester : deferredRequester;
 
         if (passPieces.empty() == false) {
-            // write the chunks, the header last
+            // write the chunks, the header and the first page last
             std::string servedFile = getServedFile(rank, servedFileCount);
             FILE *file = FileUtil::openAndDelete(servedFile.c_str(), "w");
             const size_t chunkSize = BatchReader::MAX_READ_REQUEST_SIZE;
-            runSharedLoop((servedFileData.size() + chunkSize - 1) / chunkSize, [&](size_t chunk) {
-                size_t offset = chunk * chunkSize;
+            size_t headSize = MMseqsNode::getExchangeHeadSize(servedFileData.size());
+            runSharedLoop((servedFileData.size() - headSize + chunkSize - 1) / chunkSize, [&](size_t chunk) {
+                size_t offset = headSize + chunk * chunkSize;
                 FileUtil::pwriteAll(fileno(file), servedFile.c_str(), servedFileData.data() + offset, std::min(chunkSize, servedFileData.size() - offset), MMseqsNode::EXCHANGE_FILE_HEADER_BYTES + offset);
             });
-            MMseqsNode::finishExchangeFile(file, servedFile, servedFileCount, servedFileData.size(), "", std::vector<uint64_t>());
+            MMseqsNode::finishExchangeFile(file, servedFile, servedFileCount, servedFileData.data(), servedFileData.size(), "", std::vector<uint64_t>());
             for (size_t j = 0; j < passPieces.size(); j++) {
                 passPieces[j].second.fileSize = servedFileData.size();
                 requesters[passPieces[j].first].pieces.push_back(passPieces[j].second);

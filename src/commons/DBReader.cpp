@@ -34,7 +34,7 @@ threads(threads), dataMode(dataMode), dataFileName(strdup(dataFileName_)),
         totalDataSize(0), dataSize(0), lastKey(T()), closed(1), dbtype(Parameters::DBTYPE_GENERIC_DB),
         compressedBuffers(NULL), compressedBufferSizes(NULL), indexSize(0), index(NULL), id2local(NULL), local2id(NULL),
         index2dbfile(NULL), idRangeShift(0), hasBinaryIndex(false), batchReader(NULL), loadedBuffer(), prefetchBuffer(), readStepKeyEnd(0), readStepSize(0),
-        blockCacheSize(0), cachedBlockSize(0), localBlockCacheSize(0), cachedLocalBlockSize(0),
+        blockCacheSize(0), cachedBlockSize(0), localBlockCacheSize(0), cachedLocalBlockSize(0), localCopyNames(NULL),
         dataMapped(false), accessType(0), externalData(false), didMlock(false)
 {}
 
@@ -45,7 +45,7 @@ DBReader<T>::DBReader(DBReader<T>::Index *index, size_t size, size_t dataSize, T
         size(size), dataFiles(NULL), dataSizeOffset(NULL), dataFileCnt(0), totalDataSize(0), dataSize(dataSize), lastKey(lastKey),
         maxSeqLen(maxSeqLen), closed(1), dbtype(dbType), compressedBuffers(NULL), compressedBufferSizes(NULL), indexSize(size), index(index), sortedByOffset(true),
         id2local(NULL), local2id(NULL), index2dbfile(NULL), idRangeShift(0), hasBinaryIndex(false), batchReader(NULL), loadedBuffer(), prefetchBuffer(),
-        readStepKeyEnd(0), readStepSize(0), blockCacheSize(0), cachedBlockSize(0), localBlockCacheSize(0), cachedLocalBlockSize(0),
+        readStepKeyEnd(0), readStepSize(0), blockCacheSize(0), cachedBlockSize(0), localBlockCacheSize(0), cachedLocalBlockSize(0), localCopyNames(NULL),
         dataMapped(false), accessType(NOSORT), externalData(true), didMlock(false)
 {}
 
@@ -1117,7 +1117,8 @@ template <typename T> size_t DBReader<T>::planReadRequests(size_t keyBegin, size
             end = offsets[keyCount];
         }
 
-        int fd = (localCopyFds.empty() || isReadingOffsets) ? dataFds[fileIdx] : localCopyFds[fileIdx];
+        bool isLocalCopy = localCopyFds.empty() == false && isReadingOffsets == false;
+        int fd = isLocalCopy ? localCopyFds[fileIdx] : dataFds[fileIdx];
         bool isCompressedNames = frameOffsets.empty() == false && isReadingOffsets == false;
         if (isCompressedNames && frameOffsets[fileIdx].empty()) {
             size_t fileSize;
@@ -1159,7 +1160,8 @@ template <typename T> size_t DBReader<T>::planReadRequests(size_t keyBegin, size
 
         size_t alignment = isCompressedNames ? uncompressedFrameSizes[fileIdx] : pageSize;
         if (readRequests.empty() || readRequests.back().fileToRead != fd) {
-            const char *fileName = (fileIdx < dataFileNames.size()) ? dataFileNames[fileIdx].c_str() : entryOffsetsFileNames[fileIdx - dataFileNames.size()].c_str();
+            const char *fileName = isLocalCopy ? (*localCopyNames)[fileIdx].c_str()
+                                   : ((fileIdx < dataFileNames.size()) ? dataFileNames[fileIdx].c_str() : entryOffsetsFileNames[fileIdx - dataFileNames.size()].c_str());
             BatchReader::ReadRequest request = { fd, fileName, NULL, begin / alignment * alignment, 0, 0 };
             readRequests.push_back(request);
             requestFirstKeys.push_back(std::max(keyBegin, firstId));

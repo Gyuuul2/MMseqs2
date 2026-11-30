@@ -72,8 +72,8 @@ public:
     static void listDirectory(const std::string &directory, std::vector<std::string> &names);
 
     struct PolledFile {
-        PolledFile() : fd(-1), isModeKnown(false), isOpenedPerRead(false) {}
-        explicit PolledFile(const std::string &file) : file(file), fd(-1), isModeKnown(false), isOpenedPerRead(false) {}
+        PolledFile() : fd(-1), isModeKnown(false), isOpenedPerRead(false), invalidLineSince(0), invalidLineAttempts(0) {}
+        explicit PolledFile(const std::string &file) : file(file), fd(-1), isModeKnown(false), isOpenedPerRead(false), invalidLineSince(0), invalidLineAttempts(0) {}
         PolledFile(const PolledFile &) = delete;
         PolledFile &operator=(const PolledFile &) = delete;
         ~PolledFile();
@@ -88,6 +88,8 @@ public:
         bool isModeKnown;
         bool isOpenedPerRead;
         std::vector<char> buffer;
+        time_t invalidLineSince;
+        unsigned int invalidLineAttempts;
     };
 
     static void publishLog(FILE *file, const std::string &log, PolledFile &progress, size_t key, size_t size);
@@ -96,17 +98,27 @@ public:
     static bool readLog(const std::string &log, size_t from, size_t to, char *data, bool wait = true);
     static void removeLog(const std::string &log);
 
-    static void publishExchangeFile(FILE *file, const std::string &fileName, size_t size, const std::string &indexFile, const std::vector<uint64_t> &line);
+    // a wrong header ends the run unless mayRewrite, which needs region checksums for the data
+    static void checkExchangeFile(const std::string &fileName, size_t size, uint64_t exchangeFileNumber, const char *stage, bool mayRewrite);
+    static void publishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, size_t size, const std::string &indexFile, const std::vector<uint64_t> &line,
+                                    bool mayRewrite);
+    // a written line that stays invalid ends the run
     static size_t readExchangeIndexLines(PolledFile &index, size_t firstLine, size_t lineWords, std::vector<uint64_t> &lines);
     static const size_t EXCHANGE_FILE_HEADER_BYTES = 2 * sizeof(uint64_t);
     static FILE *createExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber);
     static void writeExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber, const char *data, size_t size, const std::string &indexFile,
                                   const std::vector<uint64_t> &line, int threads);
-    static void finishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, size_t size, const std::string &indexFile,
+    // data bytes written with the header, the caller writes the rest
+    static size_t getExchangeHeadSize(size_t size);
+    static void finishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, const char *data, size_t size, const std::string &indexFile,
                                    const std::vector<uint64_t> &line);
     static int tryOpenExchangeFile(const std::string &file, size_t expectedSize, uint64_t expectedNumber,
                                    size_t &observedSize, uint64_t &observedNumber, int &lastError, int openFlags = 0);
     static int waitForExchangeFile(const std::string &file, size_t size, uint64_t exchangeFileNumber);
+    static uint64_t getExchangeFileMagic();
+    static uint64_t getRecordChecksum(const char *data, size_t size);
+    static std::string describeExchangeFile(size_t size, size_t observedSize, uint64_t fileNumber, uint64_t observedFileNumber, int error);
+    static void checkRegion(const char *data, size_t size, uint64_t checksum, const char *fileName, size_t fileOffset);
 
     static std::string barrier(const std::string &file, const std::string &content = "");
     static void removeOnceRead(const std::string &file);

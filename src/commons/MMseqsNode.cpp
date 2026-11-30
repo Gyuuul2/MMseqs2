@@ -1,3 +1,7 @@
+// include xxhash early to avoid incompatibilites with SIMDe
+#define XXH_INLINE_ALL
+#include "xxhash.h"
+
 #include "MMseqsNode.h"
 #include "Debug.h"
 #include "FileUtil.h"
@@ -303,7 +307,7 @@ struct ExchangeFileHeader {
 };
 static_assert(sizeof(ExchangeFileHeader) == MMseqsNode::EXCHANGE_FILE_HEADER_BYTES, "Unexpected exchange file header layout");
 
-static uint64_t getExchangeFileMagic() {
+uint64_t MMseqsNode::getExchangeFileMagic() {
     uint64_t magic = 0x4d4d533258434831ULL;
     for (size_t i = 0; i < runId.size(); i++) {
         magic = (magic ^ static_cast<unsigned char>(runId[i])) * 1099511628211ULL;
@@ -311,12 +315,29 @@ static uint64_t getExchangeFileMagic() {
     return magic;
 }
 
-static uint64_t getRecordChecksum(const char *data, size_t size) {
-    uint64_t checksum = getExchangeFileMagic();
-    for (size_t i = 0; i < size; i++) {
-        checksum = (checksum ^ static_cast<unsigned char>(data[i])) * 1099511628211ULL;
+uint64_t MMseqsNode::getRecordChecksum(const char *data, size_t size) {
+    return XXH64(data, size, getExchangeFileMagic());
+}
+
+static std::string toHex(uint64_t value) {
+    char buffer[17];
+    snprintf(buffer, sizeof(buffer), "%016llx", static_cast<unsigned long long>(value));
+    return buffer;
+}
+
+void MMseqsNode::checkRegion(const char *data, size_t size, uint64_t checksum, const char *fileName, size_t fileOffset) {
+    uint64_t found = getRecordChecksum(data, size);
+    if (found != checksum) {
+        Debug(Debug::ERROR) << "Cannot read " << fileName << ": checksum " << toHex(found) << " of the " << size << " bytes at offset " << fileOffset << " expected " << toHex(checksum) << "\n"
+                            << "Run the same command again to redo this step\n";
+        EXIT(EXIT_FAILURE);
     }
-    return checksum;
+}
+
+std::string MMseqsNode::describeExchangeFile(size_t size, size_t observedSize, uint64_t fileNumber, uint64_t observedFileNumber, int error) {
+    return " (expected " + SSTR(size) + " bytes, observed " + (observedSize == SIZE_MAX ? std::string("unavailable") : SSTR(observedSize))
+           + " bytes; expected file number " + SSTR(fileNumber) + ", observed " + (observedFileNumber == UINT64_MAX ? std::string("unavailable") : SSTR(observedFileNumber))
+           + "; error " + SSTR(error) + ")\n";
 }
 
 MMseqsNode::PolledFile::~PolledFile() {
@@ -416,10 +437,46 @@ size_t MMseqsNode::PolledFile::read(char *data, size_t size, size_t offset) {
     }
 }
 
-void MMseqsNode::publishExchangeFile(FILE *file, const std::string &fileName, size_t size, const std::string &indexFile, const std::vector<uint64_t> &line) {
+void MMseqsNode::checkExchangeFile(const std::string &fileName, size_t size, uint64_t exchangeFileNumber, const char *stage, bool mayRewrite) {
+    ExchangeFileHeader expected = { getExchangeFileMagic(), exchangeFileNumber };
+    for (int attempt = 0;; attempt++) {
+        size_t fileSize;
+        int fd = FileUtil::openSharedFd(fileName, O_RDONLY, &fileSize);
+        ExchangeFileHeader found = { 0, 0 };
+        int readError = 0;
+        if (FileUtil::tryPreadAll(fd, (char *) &found, sizeof(found), 0, readError) == sizeof(found) && (size == SIZE_MAX || fileSize == size) && found.magic == expected.magic
+            && found.exchangeFileNumber == expected.exchangeFileNumber) {
+            close(fd);
+            return;
+        }
+        std::string state = "found " + SSTR(fileSize) + " bytes, magic " + toHex(found.magic) + ", number " + SSTR(found.exchangeFileNumber) + " expected "
+                            + ((size == SIZE_MAX) ? std::string() : SSTR(size) + " bytes, ") + "magic " + toHex(expected.magic) + ", number " + SSTR(expected.exchangeFileNumber);
+        if (attempt > 0 || mayRewrite == false) {
+            Debug(Debug::ERROR) << "Cannot write the header of " << fileName << " " << stage << ": " << state << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+        Debug(Debug::WARNING) << "Cannot verify " << fileName << " " << stage << ": " << state << ". Writing its header again\n";
+        // a partial page write can zero the rest of the page
+        std::vector<char> page(std::max(sizeof(expected), std::min(Util::getPageSize(), fileSize)), 0);
+        FileUtil::preadAll(fd, fileName.c_str(), page.data(), std::min(page.size(), fileSize), 0);
+        close(fd);
+        memcpy(page.data(), &expected, sizeof(expected));
+        fd = FileUtil::openSharedFd(fileName, O_WRONLY);
+        FileUtil::pwriteAll(fd, fileName.c_str(), page.data(), page.size(), 0);
+        if (fsync(fd) != 0 || close(fd) != 0) {
+            int error = errno;
+            Debug(Debug::ERROR) << "Cannot flush " << fileName << ": " << strerror(error) << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+    }
+}
+
+void MMseqsNode::publishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, size_t size, const std::string &indexFile, const std::vector<uint64_t> &line,
+                                     bool mayRewrite) {
     FileUtil::closeSharedFile(file, fileName);
+    checkExchangeFile(fileName, size, exchangeFileNumber, "after closing it", mayRewrite);
     addSentExchangeBytes(size, size);
-    // readers learn of the file from a run file
+    // without an index file a barrier announces it
     if (indexFile.empty()) {
         return;
     }
@@ -439,6 +496,14 @@ size_t MMseqsNode::readExchangeIndexLines(PolledFile &index, size_t firstLine, s
            && lines[(lineCount + 1) * lineWords - 1] == getExchangeFileMagic()) {
         lineCount++;
     }
+    if (lineCount > 0 || (lineCount + 1) * lineSize > readSize) {
+        index.invalidLineAttempts = 0;
+    } else if (FileUtil::hasFailedTooLong(index.invalidLineSince, index.invalidLineAttempts)) {
+        Debug(Debug::ERROR) << "Cannot read " << index.file << ": line " << firstLine << " has number " << lines[0] << " and magic " << toHex(lines[lineWords - 1]) << " expected " << firstLine
+                            << " and " << toHex(getExchangeFileMagic()) << "\n"
+                            << "Run the same command again to redo this step\n";
+        EXIT(EXIT_FAILURE);
+    }
     return lineCount;
 }
 
@@ -456,18 +521,24 @@ void MMseqsNode::writeExchangeFile(const std::string &fileName, uint64_t exchang
                                    const std::vector<uint64_t> &line, int threads) {
     FILE *file = FileUtil::openAndDelete(fileName.c_str(), "w");
 #pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
-    for (size_t offset = 0; offset < size; offset += BatchReader::MAX_READ_REQUEST_SIZE) {
+    for (size_t offset = getExchangeHeadSize(size); offset < size; offset += BatchReader::MAX_READ_REQUEST_SIZE) {
         FileUtil::pwriteAll(fileno(file), fileName.c_str(), data + offset, std::min(BatchReader::MAX_READ_REQUEST_SIZE, size - offset), EXCHANGE_FILE_HEADER_BYTES + offset);
     }
-    finishExchangeFile(file, fileName, exchangeFileNumber, size, indexFile, line);
+    finishExchangeFile(file, fileName, exchangeFileNumber, data, size, indexFile, line);
 }
 
-void MMseqsNode::finishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, size_t size, const std::string &indexFile,
+size_t MMseqsNode::getExchangeHeadSize(size_t size) {
+    return std::min(size, Util::getPageSize() - EXCHANGE_FILE_HEADER_BYTES);
+}
+
+void MMseqsNode::finishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, const char *data, size_t size, const std::string &indexFile,
                                     const std::vector<uint64_t> &line) {
-    // header last, a reader that sees it finds no hole
+    // header last with the rest of the first page, a reader that sees it finds no hole
     ExchangeFileHeader header = { getExchangeFileMagic(), exchangeFileNumber };
-    FileUtil::pwriteAll(fileno(file), fileName.c_str(), (const char *) &header, sizeof(header), 0);
-    publishExchangeFile(file, fileName, EXCHANGE_FILE_HEADER_BYTES + size, indexFile, line);
+    std::vector<char> page((const char *) &header, (const char *) &header + sizeof(header));
+    page.insert(page.end(), data, data + getExchangeHeadSize(size));
+    FileUtil::pwriteAll(fileno(file), fileName.c_str(), page.data(), page.size(), 0);
+    publishExchangeFile(file, fileName, exchangeFileNumber, EXCHANGE_FILE_HEADER_BYTES + size, indexFile, line, false);
 }
 
 int MMseqsNode::tryOpenExchangeFile(const std::string &file, size_t expectedSize, uint64_t expectedNumber,
@@ -490,7 +561,7 @@ int MMseqsNode::tryOpenExchangeFile(const std::string &file, size_t expectedSize
         if (observedSize == expectedSize) {
             ExchangeFileHeader header;
             bool isRead = FileUtil::tryPreadAll(fd, (char *) &header, sizeof(header), 0, lastError) == sizeof(header);
-            if (isRead) {
+            if (isRead && header.magic == getExchangeFileMagic()) {
                 observedNumber = header.exchangeFileNumber;
             }
             if (isRead && header.magic == getExchangeFileMagic() && header.exchangeFileNumber == expectedNumber) {
@@ -505,7 +576,6 @@ int MMseqsNode::tryOpenExchangeFile(const std::string &file, size_t expectedSize
 }
 
 int MMseqsNode::waitForExchangeFile(const std::string &file, size_t size, uint64_t exchangeFileNumber) {
-    WaitWarning warning;
     Timer waited;
     time_t failedSince = 0;
     unsigned int attempts = 0;
@@ -524,9 +594,13 @@ int MMseqsNode::waitForExchangeFile(const std::string &file, size_t size, uint64
             Debug(Debug::ERROR) << "Cannot open " << file << ": " << strerror(lastError) << "\n";
             EXIT(EXIT_FAILURE);
         }
-        attempts = 0;
+        // its node announced it after closing it
+        if (FileUtil::hasFailedTooLong(failedSince, attempts)) {
+            Debug(Debug::ERROR) << "Cannot open " << file << " after " << static_cast<size_t>(waited.getTimediff()) << " s"
+                                << describeExchangeFile(size, observedSize, exchangeFileNumber, observedNumber, lastError) << "Run the same command again to redo this step\n";
+            EXIT(EXIT_FAILURE);
+        }
         sleepInWait(waited);
-        warning.check(file);
     }
 }
 
