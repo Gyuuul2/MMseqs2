@@ -85,8 +85,7 @@ STEP=$((STEP + 1))
 if notExistsBeforeRefinement "${CLUDB}.dbtype"; then
     echo "Clustering step $STEP of $STEPS: align the pairs and cluster the sequences (align2clust)"
     removeClusterDb "${CLUDB}"
-    removeFiles "${CLUDB}.memory" "${CLUDB}.memory."* "${CLUDB}.merged" "${CLUDB}.merged."* "${CLUDB}_accepted."[0-9]* "${CLUDB}_assigned_keys" "${CLUDB}_assigned_keys."* "${CLUDB}_clustered."[0-9]* "${CLUDB}_clustered_pairsets."[0-9]* "${CLUDB}_clustered_sets."[0-9]* "${CLUDB}_clustered_large."[0-9]* "${CLUDB}_cluster_pairs."* "${CLUDB}_sequence_requests."[0-9]* "${CLUDB}_served_sequences."[0-9]*
-    rm -rf "${CLUDB}_sequence_requests" "${CLUDB}_served_sequences"
+    removeFiles "${CLUDB}.memory" "${CLUDB}.memory."[0-9]* "${CLUDB}.merged" "${CLUDB}.merged."[0-9]* "${CLUDB}.merged.read."[0-9]* "${CLUDB}_accepted."[0-9]* "${CLUDB}_assigned_keys" "${CLUDB}_assigned_keys.progress" "${CLUDB}_assigned_keys.bits" "${CLUDB}_assigned_keys.bits.progress" "${CLUDB}_clustered."[0-9]* "${CLUDB}_clustered_pairsets."[0-9]* "${CLUDB}_clustered_sets."[0-9]* "${CLUDB}_clustered_large."[0-9]* "${CLUDB}_cluster_pairs."[0-9]* "${CLUDB}_cluster_pairs.index" "${CLUDB}_cluster_pairs.index."[0-9]* "${CLUDB}_cluster_pairs.bins" "${CLUDB}_cluster_pairs.bins."[0-9]* "${CLUDB}_cluster_pairs.bins.read."[0-9]* "${CLUDB}_sequence_requests."[0-9]* "${CLUDB}_served_sequences."[0-9]* "${CLUDB}_sequence_requests/"[0-9]* "${CLUDB}_served_sequences/"[0-9]*
     # shellcheck disable=SC2086
     $RUNNER "$MMSEQS" align2clust "$INPUT" "${TMP_PATH}/pref" "$CLUDB" ${ALIGN2CLUST_PAR} \
         || fail "align2clust died"
@@ -108,7 +107,7 @@ if [ -n "$CLUSTHASH" ]; then
     if notExistsBeforeRefinement "${MERGED}.dbtype"; then
         echo "Clustering step $STEP of $STEPS: add the nearly identical sequences to the clusters (mergeclusters)"
         removeClusterDb "${MERGED}"
-        removeFiles "${MERGED}.cluster_key_offsets" "${MERGED}.cluster_key_offsets."* "${MERGED}.merged" "${MERGED}.merged."* "${MERGED}_by_member."* "${MERGED}_by_rep."*
+        removeFiles "${MERGED}.cluster_key_offsets" "${MERGED}.cluster_key_offsets."[0-9]* "${MERGED}.cluster_key_offsets.read."[0-9]* "${MERGED}.merged" "${MERGED}.merged."[0-9]* "${MERGED}.merged.read."[0-9]* "${MERGED}_by_member."[0-9]* "${MERGED}_by_member.index" "${MERGED}_by_member.index."[0-9]* "${MERGED}_by_rep."[0-9]* "${MERGED}_by_rep.index" "${MERGED}_by_rep.index."[0-9]* "${MERGED}_by_rep.bins" "${MERGED}_by_rep.bins."[0-9]* "${MERGED}_by_rep.bins.read."[0-9]* "${MERGED}_by_rep.bits."[0-9]*
         # shellcheck disable=SC2086
         $RUNNER "$MMSEQS" mergeclusters "$SOURCE" "$MERGED" \
             "${TMP_PATH}/input_clusthash_clust" "$CLUDB" ${MERGECLU_PAR} \
@@ -178,7 +177,7 @@ if [ "$LINCLUST_ITERATIONS" -ge 2 ]; then
     if notExists "$2.dbtype"; then
         echo "Clustering step $STEP of $STEPS: merge both rounds into the final clusters (mergeclusters)"
         removeClusterDb "$2"
-        removeFiles "${2}.cluster_key_offsets" "${2}.cluster_key_offsets."* "${2}.merged" "${2}.merged."* "${2}_by_member."* "${2}_by_rep."*
+        removeFiles "${2}.cluster_key_offsets" "${2}.cluster_key_offsets."[0-9]* "${2}.cluster_key_offsets.read."[0-9]* "${2}.merged" "${2}.merged."[0-9]* "${2}.merged.read."[0-9]* "${2}_by_member."[0-9]* "${2}_by_member.index" "${2}_by_member.index."[0-9]* "${2}_by_rep."[0-9]* "${2}_by_rep.index" "${2}_by_rep.index."[0-9]* "${2}_by_rep.bins" "${2}_by_rep.bins."[0-9]* "${2}_by_rep.bins.read."[0-9]* "${2}_by_rep.bits."[0-9]*
         # shellcheck disable=SC2086
         $RUNNER "$MMSEQS" mergeclusters "$SOURCE" "$2" \
             "$CLUDB" "${TMP_PATH}/clu_rep" ${MERGECLU_PAR} \
