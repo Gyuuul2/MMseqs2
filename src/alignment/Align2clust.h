@@ -167,6 +167,7 @@ struct SwipeTargets {
     std::vector<char> repSeqData;
     std::vector<size_t> repOffsets;
     std::vector<int> repLengths;
+    std::vector<bool> repIsReverse;
     std::vector<size_t> queryIds;
     std::vector<unsigned char> sequences;
     std::vector<size_t> offsets;
@@ -185,13 +186,14 @@ struct SwipeTargets {
     AlignmentTrace firstTarget;
     bool isReverseQueryInitialized;
     size_t reverseQueryId;
+    bool isReverse;
     int xDrop;
     int bandSide;
 
     SwipeTargets(AlignmentScoring &scoring)
         : extender(scoring.subMat, scoring.alignerGapOpen, scoring.gapExtend),
           evaluer(scoring.evaluer), repKey(0), isQueryInitialized(false), queryId(0), targetPairs(0), isReverseQueryInitialized(false), reverseQueryId(0),
-          xDrop(scoring.xDrop), bandSide(scoring.bandSide) {}
+          isReverse(false), xDrop(scoring.xDrop), bandSide(scoring.bandSide) {}
 
     void addTarget(Sequence &query, const int16_t *queryBias, Sequence &target, DBKeyType targetKey, int seedQuery, int seedTarget) {
         if (targetKeys.empty()) {
@@ -203,6 +205,7 @@ struct SwipeTargets {
             repOffsets.push_back(repSeqData.size());
             repSeqData.insert(repSeqData.end(), query.getSeqData(), query.getSeqData() + query.L);
             repLengths.push_back(query.L);
+            repIsReverse.push_back(isReverse);
             isQueryInitialized = true;
         }
         queryIds.push_back(queryId);
@@ -223,6 +226,7 @@ struct SwipeTargets {
         repSeqData.clear();
         repOffsets.clear();
         repLengths.clear();
+        repIsReverse.clear();
         queryIds.clear();
         sequences.clear();
         offsets.clear();
@@ -239,6 +243,7 @@ struct SwipeTargets {
         std::vector<char>().swap(repSeqData);
         std::vector<size_t>().swap(repOffsets);
         std::vector<int>().swap(repLengths);
+        std::vector<bool>().swap(repIsReverse);
         std::vector<size_t>().swap(queryIds);
         std::vector<unsigned char>().swap(sequences);
         std::vector<size_t>().swap(offsets);
@@ -266,6 +271,7 @@ struct SwipeTargets {
     void swapStrand() {
         std::swap(queryId, reverseQueryId);
         std::swap(isQueryInitialized, isReverseQueryInitialized);
+        isReverse = !isReverse;
     }
 };
 
@@ -316,6 +322,7 @@ struct MemberCheck {
     std::vector<size_t> memberIds;
     std::vector<int> lengths;
     std::vector<std::string> records;
+    std::string targetRecord;
     std::vector<unsigned char> isLaneMember;
     size_t nextMember;
     bool isPassing;
@@ -332,6 +339,7 @@ struct MemberChecks {
     std::vector<size_t> extendedMemberChecks;
     std::vector<size_t> gappedMembers;
     std::vector<ClusterPair> extendedPairs;
+    std::vector<Matcher::result_t> extendedResults;
     NucleotideAligners *nucleotideAligners;
 
     MemberChecks(SwipeBatch *swipeMembers, bool isMemberCheckDeferred, SwipeTargets *swipeTargets = NULL, NucleotideAligners *nucleotideAligners = NULL)
@@ -346,6 +354,7 @@ struct MemberChecks {
         check.startDiagonal = startDiagonal;
         check.memberKeys.clear();
         check.memberData.clear();
+        check.targetRecord.clear();
         check.isLaneMember.clear();
         return check;
     }
@@ -358,6 +367,7 @@ struct MemberChecks {
         std::vector<size_t>().swap(extendedMemberChecks);
         std::vector<size_t>().swap(gappedMembers);
         std::vector<ClusterPair>().swap(extendedPairs);
+        std::vector<Matcher::result_t>().swap(extendedResults);
     }
 };
 
@@ -381,11 +391,12 @@ bool alignTarget(const Parameters &par, BlockAligner &blockAligner, bool &blockA
                  SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds = NULL);
 bool alignReverseTarget(const Parameters &par, NucleotideAligners &nucleotideAligners, Sequence &query, Sequence &target, const AlignmentScoring &scoring, unsigned short &diagonal,
                         const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result, SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds);
-bool doSwipeExtensionsPass(const Parameters &par, SwipeTargets &swipeTargets, size_t i);
+bool doSwipeExtensionsPass(const Parameters &par, SwipeTargets &swipeTargets, size_t i, Matcher::result_t &result);
 int align2clustLinfinity(Parameters &par);
 
 template <typename Assigned>
-void alignTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const Assigned &isAssigned, std::vector<ClusterPair> &pairs) {
+void alignTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const Assigned &isAssigned, std::vector<ClusterPair> &pairs,
+                       std::vector<Matcher::result_t> *results = NULL) {
     int32_t xDrop = swipeTargets.xDrop;
     int bandSide = swipeTargets.bandSide;
     size_t count = 0;
@@ -443,10 +454,18 @@ void alignTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const 
     swipeTargets.backBacktraces.resize(count);
     swipeTargets.extender.extendBanded(count, swipeTargets.queryIds.data(), swipeTargets.targets.data(), swipeTargets.lengths.data(), swipeTargets.seedQueries.data(), swipeTargets.seedTargets.data(), true, xDrop,
                                bandSide, swipeTargets.backAligns.data(), swipeTargets.backBacktraces.data());
+    Matcher::result_t result;
     for (size_t i = 0; i < count; i++) {
-        if (swipeTargets.backAligns[i].score1 > 0 && doSwipeExtensionsPass(par, swipeTargets, i)) {
+        if (swipeTargets.backAligns[i].score1 > 0 && doSwipeExtensionsPass(par, swipeTargets, i, result)) {
             ClusterPair pair = { swipeTargets.repKeys[swipeTargets.queryIds[i]], swipeTargets.targetKeys[i] };
             pairs.push_back(pair);
+            if (results != NULL) {
+                // as alignReverseTarget
+                if (swipeTargets.repIsReverse[swipeTargets.queryIds[i]]) {
+                    std::swap(result.dbStartPos, result.dbEndPos);
+                }
+                results->push_back(result);
+            }
         }
     }
 }
@@ -454,7 +473,7 @@ void alignTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const 
 template <typename MapRep>
 void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, Matcher &matcher, Sequence &query, Sequence &element, DBReader<DBKeyType> *cluSeqDbr,
                             unsigned int swMode, unsigned int threadIdx, MemberChecks &memberChecks, const std::vector<size_t> &repMemberCheckOffsets,
-                            const std::vector<DBKeyType> &repKeys, const MapRep &mapRep) {
+                            const std::vector<DBKeyType> &repKeys, const MapRep &mapRep, bool withRecords = false, char *alnLineBuffer = NULL) {
     SwipeTargets &swipeTargets = *memberChecks.swipeTargets;
     SwipeBatch &swipeMembers = *memberChecks.swipeMembers;
     bool matcherInitialized = false;
@@ -475,23 +494,33 @@ void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, M
                 memberChecks.nucleotideAligners->mapQuery(query, blockAligner);
             }
             if (batchSize == 1) {
-                prepareMemberChecks(par, query, cluSeqDbr, false, memberChecks, repMemberCheckOffsets[rep], repMemberCheckOffsets[rep + 1]);
+                prepareMemberChecks(par, query, cluSeqDbr, withRecords, memberChecks, repMemberCheckOffsets[rep], repMemberCheckOffsets[rep + 1]);
             }
             swipeTargets.startRep(repKeys[rep]);
-            hasOpenCheck = alignNextMembers(par, blockAligner, matcher, matcherInitialized, query, element, cluSeqDbr, swMode, threadIdx, false, NULL, memberChecks,
+            hasOpenCheck = alignNextMembers(par, blockAligner, matcher, matcherInitialized, query, element, cluSeqDbr, swMode, threadIdx, withRecords, alnLineBuffer, memberChecks,
                                             repMemberCheckOffsets[rep], repMemberCheckOffsets[rep + 1], batchSize) || hasOpenCheck;
         }
         if (hasOpenCheck == false) {
             break;
         }
         memberChecks.extendedPairs.clear();
-        alignTargetsSwipe(par, swipeTargets, [](DBKeyType) { return false; }, memberChecks.extendedPairs);
+        memberChecks.extendedResults.clear();
+        alignTargetsSwipe(par, swipeTargets, [](DBKeyType) { return false; }, memberChecks.extendedPairs, withRecords ? &memberChecks.extendedResults : NULL);
         swipeTargets.clearTargets();
         for (size_t i = 0; i < memberChecks.extendedPairs.size(); i++) {
-            memberChecks.gappedMembers[memberChecks.extendedPairs[i].memberKey] = SIZE_MAX;
+            size_t gapped = memberChecks.extendedPairs[i].memberKey;
+            // a nucleotide member can pass on both strands
+            if (withRecords && memberChecks.gappedMembers[gapped] != SIZE_MAX) {
+                MemberCheck &check = memberChecks.checks[memberChecks.extendedMemberChecks[gapped]];
+                memberChecks.extendedResults[i].dbKey = check.memberKeys[memberChecks.gappedMembers[gapped]];
+                size_t len = Matcher::resultToBuffer(alnLineBuffer, memberChecks.extendedResults[i], par.addBacktrace);
+                check.records[memberChecks.gappedMembers[gapped]].assign(alnLineBuffer, len);
+            }
+            memberChecks.gappedMembers[gapped] = SIZE_MAX;
         }
         // nucleotide members that the lanes do not pass align again on both strands in the block aligner
         if (memberChecks.nucleotideAligners != NULL) {
+            Matcher::result_t result;
             for (size_t rep = 0, gapped = 0; rep < repKeys.size(); rep++) {
                 bool isRepMapped = false;
                 for (; gapped < memberChecks.extendedMemberChecks.size() && memberChecks.extendedMemberChecks[gapped] < repMemberCheckOffsets[rep + 1]; gapped++) {
@@ -505,7 +534,12 @@ void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, M
                         memberChecks.nucleotideAligners->mapQuery(query, blockAligner);
                         isRepMapped = true;
                     }
-                    check.isPassing = alignNucleotideMember(par, blockAligner, *memberChecks.nucleotideAligners, query, element, check, i, cluSeqDbr, threadIdx, NULL, NULL);
+                    check.isPassing = alignNucleotideMember(par, blockAligner, *memberChecks.nucleotideAligners, query, element, check, i, cluSeqDbr, threadIdx,
+                                                            withRecords ? &result : NULL, NULL);
+                    if (withRecords && check.isPassing) {
+                        size_t len = Matcher::resultToBuffer(alnLineBuffer, result, par.addBacktrace);
+                        check.records[i].assign(alnLineBuffer, len);
+                    }
                 }
             }
             continue;
@@ -534,7 +568,7 @@ void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, M
             mapRep(query, blockAligner, repKeys[rep]);
             swipeMembers.startRep();
             matcherInitialized = false;
-            alignMembersSwipe(par, matcher, matcherInitialized, memberChecks, query, element, cluSeqDbr, swMode, threadIdx, false, NULL);
+            alignMembersSwipe(par, matcher, matcherInitialized, memberChecks, query, element, cluSeqDbr, swMode, threadIdx, withRecords, alnLineBuffer);
         }
     }
 }
