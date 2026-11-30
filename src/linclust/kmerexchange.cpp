@@ -2362,6 +2362,7 @@ static bool reserveMarkedFingerprints(KeySplitPref &pref, size_t bound, size_t m
     if (marked.fd < 0 && marked.memorySize + bound <= memoryLimit) {
         return true;
     }
+    bool isOpened = false;
     if (marked.fd < 0 && pref.localExchange.nodes == 1) {
         marked.fd = open(marked.name.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (marked.fd >= 0 && unlink(marked.name.c_str()) != 0) {
@@ -2369,6 +2370,7 @@ static bool reserveMarkedFingerprints(KeySplitPref &pref, size_t bound, size_t m
             marked.fd = -1;
             removeExchangeFile(marked.name);
         }
+        isOpened = marked.fd >= 0;
     }
     size_t reserveStart = marked.blocks.empty() ? marked.rowOffsets.back() : 0;
     size_t reserveSize = marked.rowOffsets.back() + bound - reserveStart;
@@ -2381,6 +2383,11 @@ static bool reserveMarkedFingerprints(KeySplitPref &pref, size_t bound, size_t m
     }
 #endif
     if (failed != 0) {
+        // nothing is in the new file yet
+        if (isOpened) {
+            ::close(marked.fd);
+            marked.fd = -1;
+        }
         return false;
     }
     for (size_t i = 0; i < marked.blocks.size(); i++) {
@@ -3320,12 +3327,16 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
             taskCount = taskReps.size() - 1;
             taskWriters.resize(taskCount);
             size_t repSplitPairCount = 0;
+            // std::unique moves pairs, so find all bounds first
+            std::vector<ClusterPair *> taskPairStarts(taskCount + 1);
+            for (size_t task = 0; task <= taskCount; task++) {
+                ClusterPair first = { taskReps[task], 0 };
+                taskPairStarts[task] = std::lower_bound(pairs, pairs + pairEnd, first, compareClusterPairs());
+            }
 #pragma omp parallel for schedule(dynamic, 1) num_threads(par.threads) reduction(+:repSplitPairCount)
             for (size_t task = 0; task < taskCount; task++) {
-                ClusterPair first = { taskReps[task], 0 };
-                ClusterPair end = { taskReps[task + 1], 0 };
-                ClusterPair *taskPairs = std::lower_bound(pairs, pairs + pairEnd, first, compareClusterPairs());
-                size_t taskPairCount = std::unique(taskPairs, std::lower_bound(taskPairs, pairs + pairEnd, end, compareClusterPairs()), isSameClusterPair()) - taskPairs;
+                ClusterPair *taskPairs = taskPairStarts[task];
+                size_t taskPairCount = std::unique(taskPairs, taskPairStarts[task + 1], isSameClusterPair()) - taskPairs;
                 PartitionWriter &writer = taskWriters[task];
                 if (task == 0) {
                     writer.nextPartition = keySplitWriter.nextPartition;
