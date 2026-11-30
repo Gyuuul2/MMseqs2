@@ -47,7 +47,7 @@ int linclust(int argc, const char **argv, const Command& command) {
         par.linclustVersion = Parameters::LINCLUST_VERSION1;
     }
     if (par.PARAM_CLUST_HASH.wasSet == false) {
-        par.clustHash = (par.linclustVersion == Parameters::LINCLUST_VERSION2 && isNucleotide == false);
+        par.clustHash = (par.linclustVersion == Parameters::LINCLUST_VERSION2);
     }
 
     // Optionally switch to profile-consensus representatives after clustering.
