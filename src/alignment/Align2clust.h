@@ -47,12 +47,19 @@ typedef std::atomic<DBLocalId> ClusterAssignment;
 
 struct AlignmentScoring {
     bool isNucleotide;
+    int seqType;
     BaseMatrix *subMat;
     SubstitutionMatrix::FastMatrix fastMatrix;
     int gapOpen;
     int gapExtend;
+    // the aligners count the first extend in open; nucleotide gaps cost open + k * extend as in ksw2 and the e-value statistics
+    int alignerGapOpen;
     float scorePerColThreshold;
     EvalueComputation evaluer;
+    // nucleotides: the final X-drop of blastn, 100 bits
+    int xDrop;
+    // twice one past the longest gap within the X-drop
+    int bandSide;
 
     AlignmentScoring(const Parameters &par, size_t dbResidues, int dbtype);
 
@@ -93,9 +100,9 @@ struct SwipeBatch {
     std::vector<size_t> entries;
     std::vector<size_t> gapped;
 
-    SwipeBatch(const Parameters &par, BaseMatrix *subMat, EvalueComputation &evaluer, size_t maxSeqLen)
-        : aligner(subMat, maxSeqLen, par.compBiasCorrection, par.compBiasCorrectionScale, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid()),
-          evaluer(evaluer), isQueryInitialized(false) {}
+    SwipeBatch(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen)
+        : aligner(scoring.subMat, maxSeqLen, par.compBiasCorrection, par.compBiasCorrectionScale, scoring.alignerGapOpen, scoring.gapExtend),
+          evaluer(scoring.evaluer), isQueryInitialized(false) {}
 
     void startRep() {
         isQueryInitialized = false;
@@ -149,11 +156,6 @@ struct SwipeBatch {
     }
 };
 
-// the final X-drop of blastn, 100 bits
-inline int computeNucleotideXDrop(EvalueComputation &evaluer) {
-    return static_cast<int>(std::ceil(100 * std::log(2.0) / evaluer.getLambda()));
-}
-
 // SWIPE target extensions
 struct SwipeTargets {
     SwipeExtender extender;
@@ -184,17 +186,12 @@ struct SwipeTargets {
     bool isReverseQueryInitialized;
     size_t reverseQueryId;
     int xDrop;
-    // twice one past the longest gap within the X-drop
     int bandSide;
 
-    // the first extend is part of open
-    SwipeTargets(const Parameters &par, BaseMatrix *subMat, EvalueComputation &evaluer, bool isNucleotide = false)
-        : extender(subMat, isNucleotide ? par.gapOpen.values.nucleotide() + par.gapExtend.values.nucleotide() : par.gapOpen.values.aminoacid(),
-                   isNucleotide ? par.gapExtend.values.nucleotide() : par.gapExtend.values.aminoacid()),
-          evaluer(evaluer), repKey(0), isQueryInitialized(false), queryId(0), targetPairs(0), isReverseQueryInitialized(false), reverseQueryId(0),
-          xDrop(isNucleotide ? computeNucleotideXDrop(evaluer)
-                             : (MIN_SIZE * par.gapExtend.values.aminoacid() + par.gapOpen.values.aminoacid())),
-          bandSide(isNucleotide ? 2 * ((xDrop - par.gapOpen.values.nucleotide()) / par.gapExtend.values.nucleotide() + 1) : 2 * (MIN_SIZE + 2)) {}
+    SwipeTargets(AlignmentScoring &scoring)
+        : extender(scoring.subMat, scoring.alignerGapOpen, scoring.gapExtend),
+          evaluer(scoring.evaluer), repKey(0), isQueryInitialized(false), queryId(0), targetPairs(0), isReverseQueryInitialized(false), reverseQueryId(0),
+          xDrop(scoring.xDrop), bandSide(scoring.bandSide) {}
 
     void addTarget(Sequence &query, const int16_t *queryBias, Sequence &target, DBKeyType targetKey, int seedQuery, int seedTarget) {
         if (targetKeys.empty()) {
@@ -286,7 +283,7 @@ struct NucleotideAligners {
     bool isReverseQueryMapped;
     bool memberBlockAlignerInitialized;
     bool reverseBlockAlignerInitialized;
-    float scorePerColThreshold;
+    const AlignmentScoring &scoring;
     std::string reverseQuerySeqBuffer;
     std::string elementSeqBuffer;
     std::string querySeqBuffer;
@@ -295,9 +292,9 @@ struct NucleotideAligners {
     NucleotideAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen, int strandCount)
         : reverseQuery(maxSeqLen, Parameters::DBTYPE_NUCLEOTIDES, scoring.subMat, 0, false, par.compBiasCorrection),
           reverseBlockAligner(Parameters::DBTYPE_NUCLEOTIDES, maxSeqLen, scoring.subMat, &scoring.fastMatrix,
-                              &scoring.evaluer, par.compBiasCorrection, par.compBiasCorrectionScale, -scoring.gapOpen, -scoring.gapExtend),
+                              &scoring.evaluer, par.compBiasCorrection, par.compBiasCorrectionScale, -scoring.alignerGapOpen, -scoring.gapExtend),
           strandCount(strandCount), isReverseQueryMapped(false), memberBlockAlignerInitialized(false), reverseBlockAlignerInitialized(false),
-          scorePerColThreshold(scoring.scorePerColThreshold) {}
+          scoring(scoring) {}
 
     void startRep() {
         isReverseQueryMapped = false;
@@ -380,9 +377,9 @@ bool alignNucleotideMember(const Parameters &par, BlockAligner &blockAligner, Nu
                            const MemberCheck &check, size_t i, DBReader<DBKeyType> *cluSeqDbr, unsigned int threadIdx, Matcher::result_t *result,
                            std::vector<SwipeSeed> *memberSeeds);
 bool alignTarget(const Parameters &par, BlockAligner &blockAligner, bool &blockAlignerInitialized, Sequence &query, Sequence &target,
-                 float scorePerColThreshold, unsigned short &diagonal, const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result,
+                 const AlignmentScoring &scoring, unsigned short &diagonal, const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result,
                  SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds = NULL);
-bool alignReverseTarget(const Parameters &par, NucleotideAligners &nucleotideAligners, Sequence &query, Sequence &target, float scorePerColThreshold, unsigned short &diagonal,
+bool alignReverseTarget(const Parameters &par, NucleotideAligners &nucleotideAligners, Sequence &query, Sequence &target, const AlignmentScoring &scoring, unsigned short &diagonal,
                         const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result, SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds);
 bool doSwipeExtensionsPass(const Parameters &par, SwipeTargets &swipeTargets, size_t i);
 int align2clustLinfinity(Parameters &par);
@@ -493,7 +490,7 @@ void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, M
         for (size_t i = 0; i < memberChecks.extendedPairs.size(); i++) {
             memberChecks.gappedMembers[memberChecks.extendedPairs[i].memberKey] = SIZE_MAX;
         }
-        // nucleotide members that the lanes do not pass align from their seeds in the block aligner
+        // nucleotide members that the lanes do not pass align again on both strands in the block aligner
         if (memberChecks.nucleotideAligners != NULL) {
             for (size_t rep = 0, gapped = 0; rep < repKeys.size(); rep++) {
                 bool isRepMapped = false;

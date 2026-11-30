@@ -21,7 +21,6 @@ public:
     void initQuery(Sequence* query);
     void setQuery(Sequence* query);
     const int16_t* getQueryCompBias();
-    EvalueComputation* getEvaluer() { return evaluer; }
 
     typedef struct UngappedAln_res {
         int bitScore;

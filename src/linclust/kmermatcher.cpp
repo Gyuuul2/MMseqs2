@@ -2574,12 +2574,12 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
                                                  && (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS) || Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES)));
     if (withoutDiagonal) {
         if (par.includeOnlyExtendable && par.PARAM_INCLUDE_ONLY_EXTENDABLE.wasSet && MMseqsNode::isMaster()) {
-            Debug(Debug::WARNING) << "--include-only-extendable cannot be combined with --linclust-version 2\n";
+            Debug(Debug::WARNING) << "--include-only-extendable cannot be combined with --linclust-version 2 or linfinity databases\n";
             Debug(Debug::WARNING) << "We recompute with --include-only-extendable 0\n";
         }
         par.includeOnlyExtendable = false;
         if (par.PARAM_WEIGHT_FILE.wasSet && MMseqsNode::isMaster()) {
-            Debug(Debug::WARNING) << "--weights cannot be combined with --linclust-version 2 and is ignored\n";
+            Debug(Debug::WARNING) << "--weights cannot be combined with --linclust-version 2 or linfinity databases and is ignored\n";
         }
         par.needWriteBuffer = false;
     }
