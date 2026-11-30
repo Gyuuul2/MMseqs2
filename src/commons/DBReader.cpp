@@ -1475,7 +1475,7 @@ template <typename T> int DBReader<T>::writeLoadedData(const std::vector<int> &f
         const BatchReader::ReadRequest &request = loadedBuffer.readRequests[i];
         int writeError = 0;
         if (FileUtil::tryPwriteAll(fds[index2dbfile[findIdRange(loadedBuffer.requestFirstKeys[i])]], request.destination, request.minBytesToRead, request.fileOffset, writeError) < request.minBytesToRead) {
-            return (writeError != 0) ? writeError : EIO;
+            return writeError;
         }
     }
     return 0;

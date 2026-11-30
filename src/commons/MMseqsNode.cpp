@@ -229,6 +229,11 @@ void MMseqsNode::publishLog(FILE *file, const std::string &log, PolledFile &prog
     progress.publish(SSTR(key) + "\t" + SSTR(size) + "\n");
 }
 
+void MMseqsNode::publishLog(int &fd, const std::string &log, PolledFile &progress, size_t key, const char *data, size_t size, size_t offset) {
+    FileUtil::pwriteSynced(fd, log, O_WRONLY, data, size, offset);
+    progress.publish(SSTR(key) + "\t" + SSTR(offset + size) + "\n");
+}
+
 bool MMseqsNode::readLogProgress(PolledFile &progress, size_t &key, size_t &size) {
     std::string content;
     if (progress.read(content) == false) {
@@ -363,14 +368,7 @@ void MMseqsNode::PolledFile::publish(const std::string &content) {
         FileUtil::publishFile(file, record);
         return;
     }
-    if (fd < 0) {
-        fd = FileUtil::openSharedFd(file, O_WRONLY | O_CREAT);
-    }
-    FileUtil::pwriteAll(fd, file.c_str(), record.data(), record.size(), 0);
-    if (fsync(fd) != 0) {
-        Debug(Debug::ERROR) << "Cannot flush " << file << "\n";
-        EXIT(EXIT_FAILURE);
-    }
+    FileUtil::pwriteSynced(fd, file, O_WRONLY | O_CREAT, record.data(), record.size(), 0);
 }
 
 bool MMseqsNode::PolledFile::read(std::string &content) {
@@ -471,21 +469,39 @@ void MMseqsNode::checkExchangeFile(const std::string &fileName, size_t size, uin
     }
 }
 
-void MMseqsNode::publishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, size_t size, const std::string &indexFile, const std::vector<uint64_t> &line,
-                                     bool mayRewrite) {
-    FileUtil::closeSharedFile(file, fileName);
-    checkExchangeFile(fileName, size, exchangeFileNumber, "after closing it", mayRewrite);
-    addSentExchangeBytes(size, size);
+static void announceExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber, size_t size, const std::string &indexFile, const std::vector<uint64_t> &line,
+                                 bool mayRewrite) {
+    MMseqsNode::checkExchangeFile(fileName, size, exchangeFileNumber, "after closing it", mayRewrite);
+    MMseqsNode::addSentExchangeBytes(size, size);
     // without an index file a barrier announces it
     if (indexFile.empty()) {
         return;
     }
     std::vector<uint64_t> words(line.begin(), line.end() - 1);
-    words.push_back(getExchangeFileMagic());
+    words.push_back(MMseqsNode::getExchangeFileMagic());
     size_t lineSize = words.size() * sizeof(uint64_t);
-    int fd = FileUtil::openSharedFd(indexFile, O_WRONLY);
-    FileUtil::pwriteAll(fd, indexFile.c_str(), (const char *) words.data(), lineSize, words[0] * lineSize);
-    FileUtil::closeSharedFd(fd, indexFile);
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    for (;;) {
+        int fd = FileUtil::openSharedFd(indexFile, O_WRONLY);
+        int error;
+        FileUtil::tryPwriteAll(fd, (const char *) words.data(), lineSize, words[0] * lineSize, error);
+        int closeError = FileUtil::tryCloseSharedFd(fd, indexFile);
+        error = (error != 0) ? error : closeError;
+        if (error == 0) {
+            return;
+        }
+        if (FileUtil::canRetryWrite(indexFile, error, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot write " << indexFile << ": " << strerror(error) << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+    }
+}
+
+void MMseqsNode::publishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, size_t size, const std::string &indexFile, const std::vector<uint64_t> &line,
+                                     bool mayRewrite) {
+    FileUtil::closeSharedFile(file, fileName);
+    announceExchangeFile(fileName, exchangeFileNumber, size, indexFile, line, mayRewrite);
 }
 
 size_t MMseqsNode::readExchangeIndexLines(PolledFile &index, size_t firstLine, size_t lineWords, std::vector<uint64_t> &lines) {
@@ -520,11 +536,17 @@ FILE *MMseqsNode::createExchangeFile(const std::string &fileName, uint64_t excha
 void MMseqsNode::writeExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber, const char *data, size_t size, const std::string &indexFile,
                                    const std::vector<uint64_t> &line, int threads) {
     FILE *file = FileUtil::openAndDelete(fileName.c_str(), "w");
+    int writeError = 0;
 #pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
     for (size_t offset = getExchangeHeadSize(size); offset < size; offset += BatchReader::MAX_READ_REQUEST_SIZE) {
-        FileUtil::pwriteAll(fileno(file), fileName.c_str(), data + offset, std::min(BatchReader::MAX_READ_REQUEST_SIZE, size - offset), EXCHANGE_FILE_HEADER_BYTES + offset);
+        size_t bytes = std::min(BatchReader::MAX_READ_REQUEST_SIZE, size - offset);
+        int chunkError;
+        if (FileUtil::tryPwriteAll(fileno(file), data + offset, bytes, EXCHANGE_FILE_HEADER_BYTES + offset, chunkError) < bytes) {
+#pragma omp atomic write
+            writeError = chunkError;
+        }
     }
-    finishExchangeFile(file, fileName, exchangeFileNumber, data, size, indexFile, line);
+    finishExchangeFile(file, fileName, exchangeFileNumber, data, size, indexFile, line, writeError);
 }
 
 size_t MMseqsNode::getExchangeHeadSize(size_t size) {
@@ -532,13 +554,31 @@ size_t MMseqsNode::getExchangeHeadSize(size_t size) {
 }
 
 void MMseqsNode::finishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, const char *data, size_t size, const std::string &indexFile,
-                                    const std::vector<uint64_t> &line) {
+                                    const std::vector<uint64_t> &line, int writeError) {
     // header last with the rest of the first page, a reader that sees it finds no hole
     ExchangeFileHeader header = { getExchangeFileMagic(), exchangeFileNumber };
     std::vector<char> page((const char *) &header, (const char *) &header + sizeof(header));
-    page.insert(page.end(), data, data + getExchangeHeadSize(size));
-    FileUtil::pwriteAll(fileno(file), fileName.c_str(), page.data(), page.size(), 0);
-    publishExchangeFile(file, fileName, exchangeFileNumber, EXCHANGE_FILE_HEADER_BYTES + size, indexFile, line, false);
+    size_t headSize = getExchangeHeadSize(size);
+    page.insert(page.end(), data, data + headSize);
+    if (writeError == 0) {
+        FileUtil::tryPwriteAll(fileno(file), page.data(), page.size(), 0, writeError);
+    }
+    int closeError = FileUtil::tryCloseSharedFile(file, fileName);
+    writeError = (writeError != 0) ? writeError : closeError;
+    // the kernel may have dropped written pages, write all again from data
+    if (writeError != 0) {
+        time_t failedSince = 0;
+        unsigned int attempts = 0;
+        if (FileUtil::canRetryWrite(fileName, writeError, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot write " << fileName << ": " << strerror(writeError) << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+        int fd = -1;
+        FileUtil::pwriteSynced(fd, fileName, O_WRONLY | O_CREAT | O_TRUNC, data + headSize, size - headSize, EXCHANGE_FILE_HEADER_BYTES + headSize);
+        FileUtil::pwriteSynced(fd, fileName, O_WRONLY, page.data(), page.size(), 0);
+        close(fd);
+    }
+    announceExchangeFile(fileName, exchangeFileNumber, EXCHANGE_FILE_HEADER_BYTES + size, indexFile, line, false);
 }
 
 int MMseqsNode::tryOpenExchangeFile(const std::string &file, size_t expectedSize, uint64_t expectedNumber,

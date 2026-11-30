@@ -136,6 +136,10 @@ bool FileUtil::canRetryRead(const std::string &file, int error, time_t &failedSi
     return (FileUtil::isTransientError(error) || isCachedMissing) && FileUtil::waitBeforeRetry(file.c_str(), strerror(error), failedSince, attempts);
 }
 
+bool FileUtil::canRetryWrite(const std::string &file, int error, time_t &failedSince, unsigned int &attempts) {
+    return (error == EAGAIN || FileUtil::isTransientError(error)) && FileUtil::waitBeforeRetry(file.c_str(), strerror(error), failedSince, attempts);
+}
+
 // NFS caches a missing name for up to 60 s
 static bool isListed(const std::string &file) {
     if (FileUtil::needsDirectoryRefresh(file) == false) {
@@ -306,13 +310,36 @@ size_t FileUtil::tryPwriteAll(int fd, const char *data, size_t size, size_t offs
             continue;
         }
         if (count <= 0) {
-            writeError = (count < 0) ? errno : 0;
+            writeError = (count < 0) ? errno : EIO;
             return done;
         }
         done += count;
     }
     writeError = 0;
     return size;
+}
+
+void FileUtil::pwriteSynced(int &fd, const std::string &file, int flags, const char *data, size_t size, size_t offset) {
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    for (;;) {
+        if (fd < 0) {
+            fd = openSharedFd(file, flags);
+        }
+        int error;
+        if (tryPwriteAll(fd, data, size, offset, error) == size && fsync(fd) != 0) {
+            error = errno;
+        }
+        if (error == 0) {
+            return;
+        }
+        close(fd);
+        fd = -1;
+        if (canRetryWrite(file, error, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot write " << file << ": " << strerror(error) << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+    }
 }
 
 void FileUtil::pwriteAll(int fd, const char *fileName, const char *data, size_t size, size_t offset) {
@@ -322,7 +349,7 @@ void FileUtil::pwriteAll(int fd, const char *fileName, const char *data, size_t 
     for (size_t done = tryPwriteAll(fd, data, size, offset, writeError); done < size;) {
         // EIO and ESTALE may have lost written data
         if (writeError != EAGAIN || waitBeforeRetry(fileName, strerror(writeError), failedSince, attempts) == false) {
-            Debug(Debug::ERROR) << "Cannot write " << fileName << " at offset " << offset + done << ": " << (writeError == 0 ? "no bytes written" : strerror(writeError)) << "\n";
+            Debug(Debug::ERROR) << "Cannot write " << fileName << " at offset " << offset + done << ": " << strerror(writeError) << "\n";
             EXIT(EXIT_FAILURE);
         }
         size_t count = tryPwriteAll(fd, data + done, size - done, offset + done, writeError);
@@ -376,22 +403,27 @@ void FileUtil::writeFile(const std::string &pathToFile, const unsigned char *dat
 
 void FileUtil::publishFile(const std::string &file, const std::string &content) {
     std::string tmpFile = file + ".tmp";
-    FILE *handle = openAndDelete(tmpFile.c_str(), "w");
-    if (fwrite(content.c_str(), sizeof(char), content.size(), handle) != content.size()) {
-        Debug(Debug::ERROR) << "Cannot write " << tmpFile << "\n";
-        EXIT(EXIT_FAILURE);
-    }
-    if (fflush(handle) != 0 || fsync(fileno(handle)) != 0) {
-        Debug(Debug::ERROR) << "Cannot flush " << tmpFile << "\n";
-        EXIT(EXIT_FAILURE);
-    }
-    if (fclose(handle) != 0) {
-        Debug(Debug::ERROR) << "Cannot close " << tmpFile << "\n";
-        EXIT(EXIT_FAILURE);
-    }
-    if (rename(tmpFile.c_str(), file.c_str()) != 0) {
-        Debug(Debug::ERROR) << "Cannot rename " << tmpFile << " to " << file << "\n";
-        EXIT(EXIT_FAILURE);
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    for (;;) {
+        int fd = openSharedFd(tmpFile, O_WRONLY | O_CREAT | O_TRUNC);
+        int error;
+        if (tryPwriteAll(fd, content.data(), content.size(), 0, error) == content.size() && fsync(fd) != 0) {
+            error = errno;
+        }
+        if (close(fd) != 0 && error == 0) {
+            error = errno;
+        }
+        if (error == 0 && rename(tmpFile.c_str(), file.c_str()) != 0) {
+            error = errno;
+        }
+        if (error == 0) {
+            return;
+        }
+        if (canRetryWrite(file, error, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot write " << file << ": " << strerror(error) << "\n";
+            EXIT(EXIT_FAILURE);
+        }
     }
 }
 
@@ -429,17 +461,33 @@ static bool needsSyncBeforeClose(const std::string &file) {
     return storage == STORAGE_PARALLEL_FS || storage == STORAGE_UNKNOWN;
 }
 
+int FileUtil::tryCloseSharedFile(FILE *file, const std::string &fileName) {
+    int error = (fflush(file) != 0 || (needsSyncBeforeClose(fileName) && fsync(fileno(file)) != 0)) ? errno : 0;
+    if (fclose(file) != 0 && error == 0) {
+        error = errno;
+    }
+    return error;
+}
+
 void FileUtil::closeSharedFile(FILE *file, const std::string &fileName) {
-    if (fflush(file) != 0 || (needsSyncBeforeClose(fileName) && fsync(fileno(file)) != 0) || fclose(file) != 0) {
-        int error = errno;
+    int error = tryCloseSharedFile(file, fileName);
+    if (error != 0) {
         Debug(Debug::ERROR) << "Cannot close " << fileName << ": " << strerror(error) << "\n";
         EXIT(EXIT_FAILURE);
     }
 }
 
+int FileUtil::tryCloseSharedFd(int fd, const std::string &fileName) {
+    int error = (needsSyncBeforeClose(fileName) && fsync(fd) != 0) ? errno : 0;
+    if (close(fd) != 0 && error == 0) {
+        error = errno;
+    }
+    return error;
+}
+
 void FileUtil::closeSharedFd(int fd, const std::string &fileName) {
-    if ((needsSyncBeforeClose(fileName) && fsync(fd) != 0) || close(fd) != 0) {
-        int error = errno;
+    int error = tryCloseSharedFd(fd, fileName);
+    if (error != 0) {
         Debug(Debug::ERROR) << "Cannot close " << fileName << ": " << strerror(error) << "\n";
         EXIT(EXIT_FAILURE);
     }
@@ -854,7 +902,7 @@ int FileUtil::copyRange(int sourceFd, const char *sourceName, int copyFd, char *
     preadAll(sourceFd, sourceName, buffer, bytes, offset);
     int writeError;
     if (tryPwriteAll(copyFd, buffer, bytes, offset, writeError) < bytes) {
-        return (writeError != 0) ? writeError : EIO;
+        return writeError;
     }
     return 0;
 }

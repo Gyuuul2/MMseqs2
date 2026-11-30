@@ -43,6 +43,7 @@ public:
     static bool hasFailedTooLong(time_t &failedSince, unsigned int &attempts);
     static bool waitBeforeRetry(const char *file, const char *error, time_t &failedSince, unsigned int &attempts);
     static bool canRetryRead(const std::string &file, int error, time_t &failedSince, unsigned int &attempts);
+    static bool canRetryWrite(const std::string &file, int error, time_t &failedSince, unsigned int &attempts);
     static int openFile(const std::string &file, int flags = O_RDONLY);
     static int openListedFile(const std::string &file, int flags = O_RDONLY);
     static int openSharedFd(const std::string &file, int flags, size_t *size = NULL);
@@ -56,6 +57,7 @@ public:
     }
     // bytes done, fewer after an error or end of file (error 0)
     static size_t tryPreadAll(int fd, char *data, size_t size, size_t offset, int &readError);
+    // a pwrite that writes nothing is EIO
     static size_t tryPwriteAll(int fd, const char *data, size_t size, size_t offset, int &writeError);
     // readError <= 0 is an end of file
     static bool waitBeforeReadRetry(int fd, const char *fileName, int readError, const char *reason, time_t &failedSince, unsigned int &attempts);
@@ -63,6 +65,8 @@ public:
     // for pread/pwrite only, the file position starts at 0 again
     static void reopenFile(int fd, const char *fileName);
     static void pwriteAll(int fd, const char *fileName, const char *data, size_t size, size_t offset);
+    // pwrite and fsync, after a transient error opens file with flags again and writes all again
+    static void pwriteSynced(int &fd, const std::string &file, int flags, const char *data, size_t size, size_t offset);
     // fd open for writing
     static void punchHole(int fd, size_t offset, size_t size);
     static const size_t PUNCH_HOLE_ALIGNMENT = 1024 * 1024;
@@ -74,7 +78,9 @@ public:
     static bool needsDirectoryRefresh(const std::string &file);
     static void refreshDirectory(const std::string &file);
     // fsync first on parallel file systems
+    static int tryCloseSharedFile(FILE *file, const std::string &fileName);
     static void closeSharedFile(FILE *file, const std::string &fileName);
+    static int tryCloseSharedFd(int fd, const std::string &fileName);
     static void closeSharedFd(int fd, const std::string &fileName);
 
     static std::string baseName(const std::string &file);

@@ -2156,7 +2156,7 @@ struct AcceptedPairClustering {
             nodeClusteredLogs[node] = clusteredLog;
             nodeAcceptedProgress[node].file = accepted + "." + SSTR(node) + ".progress";
         }
-        assignedKeysHandle = FileUtil::openAndDelete(assignedKeysLog.c_str(), "w");
+        assignedKeysFd = FileUtil::openSharedFd(assignedKeysLog, O_WRONLY | O_CREAT | O_TRUNC);
         assignedKeysSize = 0;
     }
 
@@ -2639,22 +2639,13 @@ struct AcceptedPairClustering {
         }
         MMseqsNode::addPhaseSeconds(phaseValues, "clustering the accepted pairs", clusterTimer.getTimediff() - waitSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "waiting for the align nodes", waitSeconds);
-        if (fclose(assignedKeysHandle) != 0) {
-            Debug(Debug::ERROR) << "Cannot close " << assignedKeysLog << "\n";
-            EXIT(EXIT_FAILURE);
-        }
+        // published logs are synced
+        close(assignedKeysFd);
         if (assignedBits.empty() == false) {
-            FILE *assignedHandle = FileUtil::openAndDelete(assignedBits.c_str(), "w");
-            if (fwrite(assigned, sizeof(uint64_t), assignedWords, assignedHandle) != assignedWords) {
-                Debug(Debug::ERROR) << "Cannot write " << assignedBits << "\n";
-                EXIT(EXIT_FAILURE);
-            }
+            int assignedFd = FileUtil::openSharedFd(assignedBits, O_WRONLY | O_CREAT | O_TRUNC);
             MMseqsNode::PolledFile assignedBitsProgress(assignedBits + ".progress");
-            MMseqsNode::publishLog(assignedHandle, assignedBits, assignedBitsProgress, dbSize, assignedWords * sizeof(uint64_t));
-            if (fclose(assignedHandle) != 0) {
-                Debug(Debug::ERROR) << "Cannot close " << assignedBits << "\n";
-                EXIT(EXIT_FAILURE);
-            }
+            MMseqsNode::publishLog(assignedFd, assignedBits, assignedBitsProgress, dbSize, (const char *) assigned, assignedWords * sizeof(uint64_t), 0);
+            close(assignedFd);
         }
         free(assigned);
         for (size_t node = 0; node < MMseqsNode::count; node++) {
@@ -2699,12 +2690,9 @@ private:
     }
 
     void writeAssignedKeys(size_t clusteredKey) {
-        if (fwrite(writtenAssignedKeys.data(), sizeof(uint64_t), writtenAssignedKeys.size(), assignedKeysHandle) != writtenAssignedKeys.size()) {
-            Debug(Debug::ERROR) << "Cannot write " << assignedKeysLog << "\n";
-            EXIT(EXIT_FAILURE);
-        }
-        assignedKeysSize += writtenAssignedKeys.size() * sizeof(uint64_t);
-        MMseqsNode::publishLog(assignedKeysHandle, assignedKeysLog, assignedKeysProgress, clusteredKey, assignedKeysSize);
+        size_t size = writtenAssignedKeys.size() * sizeof(uint64_t);
+        MMseqsNode::publishLog(assignedKeysFd, assignedKeysLog, assignedKeysProgress, clusteredKey, (const char *) writtenAssignedKeys.data(), size, assignedKeysSize);
+        assignedKeysSize += size;
         isWritingAssignedKeys = false;
     }
 
@@ -2743,7 +2731,7 @@ private:
     std::vector<AcceptedLog> nodeAcceptedLogs;
     std::vector<MMseqsNode::PolledFile> nodeAcceptedProgress;
     MMseqsNode::PolledFile assignedKeysProgress;
-    FILE *assignedKeysHandle;
+    int assignedKeysFd;
     size_t assignedKeysSize;
     const size_t stepWords;
     const size_t nodeStepWords;
@@ -2826,19 +2814,21 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     const unsigned int strandBits = scoring.isNucleotide ? STRAND_BITS : 0;
     unsigned int swMode = Alignment::initSWMode(par.alignmentMode, par.covThr, par.seqIdThr);
     const std::string acceptedFile = par.db3 + "_accepted." + SSTR(rank);
-    FILE *acceptedHandle = FileUtil::openAndDelete(acceptedFile.c_str(), "w");
+    int acceptedFd = FileUtil::openSharedFd(acceptedFile, O_WRONLY | O_CREAT | O_TRUNC);
     MMseqsNode::PolledFile acceptedProgress(acceptedFile + ".progress");
     size_t acceptedSize = 0;
+    // logged since the last publish
     std::vector<uint64_t> acceptedWords;
     DBKeyType loggedRepOrderKey = DB_KEY_INVALID;
     size_t publishCount = 0;
     double publishCostSeconds = 0;
     std::atomic<double> publishPeriod(MIN_PUBLISH_SECONDS);
     std::atomic<size_t> publishedDoneRepKey(0);
-    const auto publishAccepted = [&](size_t repKey, size_t bytes) {
+    const auto publishAccepted = [&](size_t repKey, size_t bytes, const std::vector<uint64_t> &words) {
         Timer publishTimer;
         publishCount++;
-        MMseqsNode::publishLog(acceptedHandle, acceptedFile, acceptedProgress, repKey, bytes);
+        size_t size = words.size() * sizeof(uint64_t);
+        MMseqsNode::publishLog(acceptedFd, acceptedFile, acceptedProgress, repKey, (const char *) words.data(), size, bytes - size);
         publishedDoneRepKey.store(repKey);
         publishCostSeconds += publishTimer.getTimediff();
         publishPeriod.store(std::min(PUBLISH_SECONDS, std::max(MIN_PUBLISH_SECONDS, LOG_COST_FACTOR * publishCostSeconds / publishCount)));
@@ -2853,7 +2843,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     };
     // master drops pairs with assigned keys anyway
     const auto logAcceptedPairs = [&](const ClusterPair *pairs, size_t pairCount) {
-        acceptedWords.clear();
+        size_t wordCount = acceptedWords.size();
         for (size_t i = 0; i < pairCount; i++) {
             if (isAssigned(pairs[i].repKey) || isAssigned(pairs[i].memberKey)) {
                 continue;
@@ -2864,11 +2854,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             }
             acceptedWords.push_back(pairs[i].memberKey);
         }
-        if (acceptedWords.empty() == false && fwrite(acceptedWords.data(), sizeof(uint64_t), acceptedWords.size(), acceptedHandle) != acceptedWords.size()) {
-            Debug(Debug::ERROR) << "Cannot write " << acceptedFile << "\n";
-            EXIT(EXIT_FAILURE);
-        }
-        acceptedSize += acceptedWords.size() * sizeof(uint64_t);
+        acceptedSize += (acceptedWords.size() - wordCount) * sizeof(uint64_t);
     };
 
     size_t clusteredOrderKey = 0;
@@ -3448,7 +3434,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     filledPrefilterBufferCount = 1;
     usedPrefilterBufferCount = 1;
     selectRecordKeys(currentSequences, fetchSlots[0]);
-    publishAccepted(getFirstRepKey(currentSequences), 0);
+    publishAccepted(getFirstRepKey(currentSequences), 0, std::vector<uint64_t>());
     size_t publishedSize = 0;
     double publishTime = startTimer.getTimediff();
     double assignedKeysTime = publishTime;
@@ -4272,11 +4258,16 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             FILE *file = FileUtil::openAndDelete(servedFile.c_str(), "w");
             const size_t chunkSize = BatchReader::MAX_READ_REQUEST_SIZE;
             size_t headSize = MMseqsNode::getExchangeHeadSize(servedFileData.size());
+            std::atomic<int> writeError(0);
             runSharedLoop((servedFileData.size() - headSize + chunkSize - 1) / chunkSize, [&](size_t chunk) {
                 size_t offset = headSize + chunk * chunkSize;
-                FileUtil::pwriteAll(fileno(file), servedFile.c_str(), servedFileData.data() + offset, std::min(chunkSize, servedFileData.size() - offset), MMseqsNode::EXCHANGE_FILE_HEADER_BYTES + offset);
+                size_t bytes = std::min(chunkSize, servedFileData.size() - offset);
+                int chunkError;
+                if (FileUtil::tryPwriteAll(fileno(file), servedFileData.data() + offset, bytes, MMseqsNode::EXCHANGE_FILE_HEADER_BYTES + offset, chunkError) < bytes) {
+                    writeError = chunkError;
+                }
             });
-            MMseqsNode::finishExchangeFile(file, servedFile, servedFileCount, servedFileData.data(), servedFileData.size(), "", std::vector<uint64_t>());
+            MMseqsNode::finishExchangeFile(file, servedFile, servedFileCount, servedFileData.data(), servedFileData.size(), "", std::vector<uint64_t>(), writeError);
             for (size_t j = 0; j < passPieces.size(); j++) {
                 passPieces[j].second.fileSize = servedFileData.size();
                 requesters[passPieces[j].first].pieces.push_back(passPieces[j].second);
@@ -4415,7 +4406,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                     if (isCached == false) {
                         blockCopyError = FileUtil::copyRange(blockSourceFds[file], servedBlockCopy.dataFiles[file].c_str(), blockCopyFds[file], blockCopyBuffer.data(), bytes, begin);
                     } else if (FileUtil::tryPwriteAll(blockCopyFds[file], blockCopyBuffer.data(), bytes, begin, writeError) < bytes) {
-                        blockCopyError = (writeError != 0) ? writeError : EIO;
+                        blockCopyError = writeError;
                     }
                     if (blockCopyError == 0) {
                         // load plans and reads its blocks under sourceMutex
@@ -4450,7 +4441,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         if (publishThread.joinable()) {
             publishThread.join();
         }
-        publishAccepted(doneRepOrderKey, acceptedSize);
+        publishAccepted(doneRepOrderKey, acceptedSize, acceptedWords);
+        acceptedWords.clear();
         publishedSize = acceptedSize;
         publishTime = startTimer.getTimediff();
         Timer waitTimer;
@@ -4747,6 +4739,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 bool needsKeyRead = false;
                 size_t doneRepOrderKey = 0;
                 size_t doneSize = 0;
+                std::vector<uint64_t> doneWords;
                 std::unique_lock<std::mutex> publishLock(publishMutex, std::defer_lock);
                 {
                     std::lock_guard<std::mutex> lock(acceptedMutex);
@@ -4761,6 +4754,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                         if ((acceptedSize - publishedSize >= 4 * 1024 * 1024 || now - publishTime >= publishPeriod.load()) && publishLock.try_lock()) {
                             doneRepOrderKey = (firstUnfinishedBatch < batchCount) ? static_cast<size_t>(records[batchOffsets[firstUnfinishedBatch]].repOrderKeyFirstTarget.repKey) : nextRepKey;
                             doneSize = acceptedSize;
+                            doneWords.swap(acceptedWords);
                             publishedSize = acceptedSize;
                             publishTime = now;
                             needsKeyRead = doneRepOrderKey < orderKeyEnd;
@@ -4772,7 +4766,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                     }
                 }
                 if (publishLock.owns_lock()) {
-                    publishAccepted(doneRepOrderKey, doneSize);
+                    publishAccepted(doneRepOrderKey, doneSize, doneWords);
                     publishLock.unlock();
                 }
                 if (needsKeyRead) {
@@ -5141,7 +5135,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             if (publishThread.joinable()) {
                 publishThread.join();
             }
-            publishThread = std::thread(publishAccepted, getFirstUndoneRepKey(nextRepKey), acceptedSize);
+            publishThread = std::thread(publishAccepted, getFirstUndoneRepKey(nextRepKey), acceptedSize, std::move(acceptedWords));
             publishedSize = acceptedSize;
             publishTime = startTimer.getTimediff();
             if (nextRepKey < orderKeyEnd) {
@@ -5176,11 +5170,9 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     if (publishThread.joinable()) {
         publishThread.join();
     }
-    publishAccepted(orderKeyEnd, acceptedSize);
-    if (fclose(acceptedHandle) != 0) {
-        Debug(Debug::ERROR) << "Cannot close " << acceptedFile << "\n";
-        EXIT(EXIT_FAILURE);
-    }
+    publishAccepted(orderKeyEnd, acceptedSize, acceptedWords);
+    // published logs are synced
+    close(acceptedFd);
     // serve until every aligning node is done
     size_t alignedCopiedBlockCount = 0;
     if (isAligningNode) {

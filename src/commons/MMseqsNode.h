@@ -96,7 +96,9 @@ public:
         unsigned int invalidLineAttempts;
     };
 
+    // a stream cannot write its lost pages again
     static void publishLog(FILE *file, const std::string &log, PolledFile &progress, size_t key, size_t size);
+    static void publishLog(int &fd, const std::string &log, PolledFile &progress, size_t key, const char *data, size_t size, size_t offset);
     static bool readLogProgress(PolledFile &progress, size_t &key, size_t &size);
     static void waitForLog(const std::string &log, size_t &key, size_t &size);
     static bool readLog(const std::string &log, size_t from, size_t to, char *data, bool wait = true);
@@ -115,7 +117,7 @@ public:
     // data bytes written with the header, the caller writes the rest
     static size_t getExchangeHeadSize(size_t size);
     static void finishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, const char *data, size_t size, const std::string &indexFile,
-                                   const std::vector<uint64_t> &line);
+                                   const std::vector<uint64_t> &line, int writeError);
     static int tryOpenExchangeFile(const std::string &file, size_t expectedSize, uint64_t expectedNumber,
                                    size_t &observedSize, uint64_t &observedNumber, int &lastError, int openFlags = 0);
     static int waitForExchangeFile(const std::string &file, size_t size, uint64_t exchangeFileNumber);
