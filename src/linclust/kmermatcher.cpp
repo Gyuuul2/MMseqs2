@@ -220,6 +220,9 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
     }
 
     Debug::Progress progress(readChunkOffsets.back() - readChunkOffsets.front());
+    // k-mers of a sequence above the thread share of the memory limit are freed after it
+    size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
+    size_t threadMemory = memoryLimit / par.threads;
 #pragma omp parallel num_threads(par.threads)
     {
         unsigned int thread_idx = 0;
@@ -287,7 +290,8 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
             countTableKmerBuffer = new(std::nothrow) KmerPosition<T, includeAdjacency, L>[BUFFER_SIZE];
             Util::checkAllocation(countTableKmerBuffer, "Can not allocate countTableKmerBuffer memory in fillKmerPositionArray");
         }
-        SequencePosition * kmers = (SequencePosition *) malloc((par.pickNbest * (par.maxSeqLen + 1) + 1) * sizeof(SequencePosition) * 2);
+        size_t defaultKmerBytes = (par.pickNbest * (par.maxSeqLen + 1) + 1) * sizeof(SequencePosition) * 2;
+        SequencePosition * kmers = (SequencePosition *) malloc(defaultKmerBytes);
         Util::checkAllocation(kmers, "Can not allocate kmers memory in fillKmerPositionArray");
         size_t kmersArraySize = par.maxSeqLen;
         for (size_t readChunk = 0; readChunk < readChunks.size() + (seedMembers.empty() ? 0 : 1); readChunk++) {
@@ -367,9 +371,15 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                 }
                 size_t seqKmerCount = 0;
                 DBKeyType seqId = seq.getDbKey();
+                size_t reservedBytes = 0;
                 if (static_cast<size_t>(seq.L) > kmersArraySize) {
-                    kmersArraySize = seq.getMaxLen();
-                    SequencePosition *newKmers = (SequencePosition *) realloc(kmers, (par.pickNbest * (kmersArraySize + 1) + 1) * sizeof(SequencePosition) * 2);
+                    size_t kmerBytes = (par.pickNbest * (seq.L + 1) + 1) * sizeof(SequencePosition) * 2;
+                    if (kmerBytes > threadMemory) {
+                        reservedBytes = kmerBytes;
+                        Util::reserveMemory(reservedBytes, memoryLimit);
+                    }
+                    kmersArraySize = seq.L;
+                    SequencePosition *newKmers = (SequencePosition *) realloc(kmers, kmerBytes);
                     Util::checkAllocation(newKmers, "Can not reallocate kmers memory in fillKmerPositionArray");
                     kmers = newKmers;
                 }
@@ -691,6 +701,12 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                 }
                 for (size_t i = 0; i < seqKmerCount; i++) {
                     scoreDist[(kmers + i)->score] = 0;
+                }
+                if (reservedBytes > 0) {
+                    kmersArraySize = par.maxSeqLen;
+                    kmers = (SequencePosition *) realloc(kmers, defaultKmerBytes);
+                    Util::checkAllocation(kmers, "Can not reallocate kmers memory in fillKmerPositionArray");
+                    Util::releaseMemory(reservedBytes);
                 }
             }
             if (isLinfinity == false) {

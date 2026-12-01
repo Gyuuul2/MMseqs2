@@ -698,7 +698,6 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     char *planTextChar = (char *) planText.c_str();
     dbType = Util::fast_atoi<int>(planTextChar);
     planTextChar = Util::skipLine(planTextChar);
-    const bool isNucleotide = Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES);
     std::vector<InputSplit> nodeInputSplits;
     size_t currPos = planTextChar - planText.c_str();
     const char *cols[3];
@@ -857,10 +856,6 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                 if (e.sequence.l == 0) {
                     emptySequenceCount++;
                     continue;
-                }
-                if (isNucleotide && e.sequence.l > par.maxSeqLen) {
-                    Debug(Debug::ERROR) << "Entry " << e.name.s << " is longer than max seq. len " << par.maxSeqLen << "\n";
-                    EXIT(EXIT_FAILURE);
                 }
                 size_t entryBytes = e.sequence.l + nameLength + 4;
                 size_t dataSize = bufferPos + entryBytes + (entryCount + 1) * sizeof(uint64_t);

@@ -60,6 +60,9 @@ struct AlignmentScoring {
     int xDrop;
     // twice one past the longest gap within the X-drop
     int bandSide;
+    // aligner buffers above the thread share are reserved against it
+    size_t memoryLimit;
+    int threads;
 
     AlignmentScoring(const Parameters &par, size_t dbResidues, int dbtype);
 
@@ -191,7 +194,7 @@ struct SwipeTargets {
     int bandSide;
 
     SwipeTargets(AlignmentScoring &scoring)
-        : extender(scoring.subMat, scoring.alignerGapOpen, scoring.gapExtend),
+        : extender(scoring.subMat, scoring.alignerGapOpen, scoring.gapExtend, scoring.memoryLimit, scoring.threads),
           evaluer(scoring.evaluer), repKey(0), isQueryInitialized(false), queryId(0), targetPairs(0), isReverseQueryInitialized(false), reverseQueryId(0),
           isReverse(false), xDrop(scoring.xDrop), bandSide(scoring.bandSide) {}
 
@@ -297,8 +300,9 @@ struct NucleotideAligners {
 
     NucleotideAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen, int strandCount)
         : reverseQuery(maxSeqLen, Parameters::DBTYPE_NUCLEOTIDES, scoring.subMat, 0, false, par.compBiasCorrection),
-          reverseBlockAligner(Parameters::DBTYPE_NUCLEOTIDES, maxSeqLen, scoring.subMat, &scoring.fastMatrix,
-                              &scoring.evaluer, par.compBiasCorrection, par.compBiasCorrectionScale, -scoring.alignerGapOpen, -scoring.gapExtend),
+          reverseBlockAligner(Parameters::DBTYPE_NUCLEOTIDES, scoring.subMat, &scoring.fastMatrix,
+                              &scoring.evaluer, par.compBiasCorrection, par.compBiasCorrectionScale, -scoring.alignerGapOpen, -scoring.gapExtend,
+                              scoring.memoryLimit, scoring.threads),
           strandCount(strandCount), isReverseQueryMapped(false), memberBlockAlignerInitialized(false), reverseBlockAlignerInitialized(false),
           scoring(scoring) {}
 

@@ -20,6 +20,7 @@
 #include "Matcher.h"
 #include "SwipeAligner.h"
 #include "BlockAligner.h"
+#include "Util.h"
 
 const char* binary_name = "test_alignment";
 DEFAULT_PARAMETER_SINGLETON_INIT
@@ -71,7 +72,7 @@ int main (int, const char**) {
         query.mapSequence(0, 0, longText.data(), longText.size());
         longTarget.mapSequence(1, 1, longText.data(), longText.size());
         shortTarget.mapSequence(2, 2, shortText.data(), shortText.size());
-        SwipeExtender extender(&subMat, 11, 1);
+        SwipeExtender extender(&subMat, 11, 1, Util::computeMemory(0), 1);
         const std::vector<int16_t> queryBias(query.L, 0);
         const size_t queryId = extender.addQuery(&query, queryBias.data());
         const size_t ids[] = {queryId, queryId};
@@ -101,7 +102,7 @@ int main (int, const char**) {
         target.mapSequence(1, 1, letters.c_str(), letters.size());
         SubstitutionMatrix::FastMatrix fastMatrix = SubstitutionMatrix::createAsciiSubMat(subMat);
         EvalueComputation evaluer(100000, &subMat, 11, 1);
-        BlockAligner aligner(Parameters::DBTYPE_AMINO_ACIDS, 30001, &subMat, &fastMatrix, &evaluer, false, 0.0f, -11, -1);
+        BlockAligner aligner(Parameters::DBTYPE_AMINO_ACIDS, &subMat, &fastMatrix, &evaluer, false, 0.0f, -11, -1, Util::computeMemory(0), 1);
         aligner.setQuery(&query);
         if (static_cast<int16_t>(aligner.computeBestDiagonal(&target, -1000, 1000)) != 0) {
             std::cerr << "Saturated ungapped diagonal selected incorrectly\n";
@@ -117,7 +118,7 @@ int main (int, const char**) {
         target.mapSequence(1, 1, targetText.c_str(), targetText.size());
         SubstitutionMatrix::FastMatrix fastMatrix = SubstitutionMatrix::createAsciiSubMat(subMat);
         EvalueComputation evaluer(100000, &subMat, 11, 1);
-        BlockAligner aligner(Parameters::DBTYPE_AMINO_ACIDS, 101, &subMat, &fastMatrix, &evaluer, false, 0.0f, -11, -1);
+        BlockAligner aligner(Parameters::DBTYPE_AMINO_ACIDS, &subMat, &fastMatrix, &evaluer, false, 0.0f, -11, -1, Util::computeMemory(0), 1);
         aligner.setQuery(&query);
         if (aligner.computeBestDiagonal(&target, 0, 49) != 48) {
             std::cerr << "Ungapped diagonal depends on SIMD width\n";

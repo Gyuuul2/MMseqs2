@@ -100,7 +100,7 @@ class SwipeExtender {
 public:
     static const int LANES = VECSIZE_INT * 4;
 
-    SwipeExtender(BaseMatrix *subMat, int gapOpen, int gapExtend);
+    SwipeExtender(BaseMatrix *subMat, int gapOpen, int gapExtend, size_t memoryLimit, int threads);
     ~SwipeExtender();
 
     size_t addQuery(const Sequence *query, const int16_t *queryBias);
@@ -137,6 +137,8 @@ private:
     int gapOpen;
     int gapExtend;
     int matrixBias;
+    size_t memoryLimit;
+    size_t threadMemory;
 
     // forward then reversed
     std::vector<unsigned char> queries;

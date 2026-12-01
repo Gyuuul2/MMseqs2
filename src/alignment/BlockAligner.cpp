@@ -22,12 +22,12 @@ static const int DIAG_WORD_SATURATED = 32767 + DIAG_MIN_SCORE * DIAG_MAX_STEP;
 
 BlockAligner::BlockAligner(
     int dbtype,
-    size_t maxSequenceLength,
     BaseMatrix *m, SubstitutionMatrix::FastMatrix* fastMatrix, EvalueComputation * evaluer,
     bool compBiasCorrection, float compBiasCorrectionScale,
-    int8_t gapOpen, int8_t gapExtend
+    int8_t gapOpen, int8_t gapExtend, size_t memoryLimit, int threads
 ) : 
-    maxSequenceLength(maxSequenceLength),
+    memoryLimit(memoryLimit),
+    threadMemory(memoryLimit / threads),
     gaps({gapOpen, gapExtend}),
     compBiasCorrection(compBiasCorrection),
     compBiasCorrectionScale(compBiasCorrectionScale),
@@ -36,16 +36,9 @@ BlockAligner::BlockAligner(
     fastMatrix(fastMatrix),
     evaluer(evaluer) {
     range={MIN_SIZE, MAX_SIZE};
-    query = block_new_padded_aa(maxSequenceLength, range.max);
-    queryBias = block_new_pos_bias(maxSequenceLength, range.max);
-    queryRevNumSeq = new int8_t[maxSequenceLength];
-    memset(queryRevNumSeq, 0, maxSequenceLength * sizeof(int8_t));
-    targetRevNumSeq = new int8_t[maxSequenceLength];
     
     if (Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_HMM_PROFILE) == false) {
         querySeqType = dbtype;
-        target = block_new_padded_aa(maxSequenceLength, range.max);
-        targetBias = block_new_pos_bias(maxSequenceLength, range.max);
         matrix = block_new_simple_aamatrix(1, -1);
         for (int aa1 = 0; aa1 < subMat->alphabetSize; aa1++) {
 			for (int aa2 = 0; aa2 < subMat->alphabetSize; aa2++) {
@@ -62,17 +55,7 @@ BlockAligner::BlockAligner(
     blockTrace = NULL;
     blockNoTrace = NULL;
     cigar = NULL;
-    queryCompBias = new int16_t[maxSequenceLength];
-    targetCompBias = new int16_t[maxSequenceLength];
-    queryCompBiasRev = new int16_t[maxSequenceLength];
-    // read as positional bias even when compBiasCorrection never fills them, so zero them
-    memset(queryCompBias, 0, maxSequenceLength * sizeof(int16_t));
-    memset(queryCompBiasRev, 0, maxSequenceLength * sizeof(int16_t));
-    memset(targetCompBias, 0, maxSequenceLength * sizeof(int16_t));
     SwipeAligner::fillBiasTable(subMat, compBiasCorrectionScale, compBiasTable, compBiasTableOffsets);
-    diagProfileStride = maxSequenceLength + 4 * DIAG_GROUP;
-    diagProfileWord = new int16_t[subMat->alphabetSize * diagProfileStride];
-    diagProfileByte = new int8_t[subMat->alphabetSize * diagProfileStride];
     diagSubMatrix = new int8_t[subMat->alphabetSize * subMat->alphabetSize];
     for (int a = 0; a < subMat->alphabetSize; a++) {
         for (int b = 0; b < subMat->alphabetSize; b++) {
@@ -81,7 +64,8 @@ BlockAligner::BlockAligner(
     }
     isDiagProfileStale = true;
     isDiagWordProfileStale = true;
-    compBiasQuery = NULL;
+    allocQuery(0);
+    allocTarget(0);
 }
 
 BlockAligner::~BlockAligner() {
@@ -90,28 +74,92 @@ BlockAligner::~BlockAligner() {
         block_free_aa_trace_xdrop(blockTrace);
         block_free_aa_xdrop(blockNoTrace);
     }
+    freeQuery();
+    freeTarget();
+    block_free_aamatrix(matrix);
+    delete[] diagSubMatrix;
+}
+
+void BlockAligner::allocQuery(size_t length) {
+    queryCapacity = length;
+    compBiasQuery = NULL;
+    query = block_new_padded_aa(length, range.max);
+    queryBias = block_new_pos_bias(length, range.max);
+    queryRevNumSeq = new int8_t[length]();
+    // read as positional bias even when compBiasCorrection never fills them, so zero them
+    queryCompBias = new int16_t[length]();
+    queryCompBiasRev = new int16_t[length]();
+    diagProfileWord = new int16_t[subMat->alphabetSize * (length + 4 * DIAG_GROUP)];
+    diagProfileByte = new int8_t[subMat->alphabetSize * (length + 4 * DIAG_GROUP)];
+}
+
+void BlockAligner::freeQuery() {
     block_free_padded_aa(query);
     block_free_pos_bias(queryBias);
-    if (Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_HMM_PROFILE) == false) {
-        block_free_padded_aa(target);
-        block_free_pos_bias(targetBias);
-        block_free_aamatrix(matrix);
-    }
-    delete[] queryCompBias;
-    delete[] targetCompBias;
     delete[] queryRevNumSeq;
-    delete[] targetRevNumSeq;
+    delete[] queryCompBias;
     delete[] queryCompBiasRev;
     delete[] diagProfileWord;
     delete[] diagProfileByte;
-    delete[] diagSubMatrix;
+}
+
+// 8 bytes and 3 profile bytes per letter for each query residue
+void BlockAligner::resizeQuery(size_t length) {
+    if (length <= queryCapacity && (length == queryCapacity || queryCapacity * (8 + 3 * subMat->alphabetSize) <= threadMemory)) {
+        return;
+    }
+    freeQuery();
+    allocQuery(length);
+}
+
+void BlockAligner::allocTarget(size_t length) {
+    targetCapacity = length;
+    target = block_new_padded_aa(length, range.max);
+    targetBias = block_new_pos_bias(length, range.max);
+    targetRevNumSeq = new int8_t[length];
+    targetCompBias = new int16_t[length]();
+}
+
+void BlockAligner::freeTarget() {
+    block_free_padded_aa(target);
+    block_free_pos_bias(targetBias);
+    delete[] targetRevNumSeq;
+    delete[] targetCompBias;
+}
+
+// 6 target bytes per target residue
+size_t BlockAligner::reservePair(Sequence* currentTarget) {
+    size_t bytes = static_cast<size_t>(currentTarget->L) * 6 + block_trace_bytes(queryLength, currentTarget->L, range.max);
+    if (bytes > threadMemory) {
+        Util::reserveMemory(bytes, memoryLimit);
+    } else {
+        bytes = 0;
+    }
+    if (static_cast<size_t>(currentTarget->L) > targetCapacity) {
+        freeTarget();
+        allocTarget(currentTarget->L);
+    }
+    return bytes;
+}
+
+void BlockAligner::releasePair(size_t bytes) {
+    if (bytes == 0) {
+        return;
+    }
+    freeTarget();
+    allocTarget(0);
+    block_free_cigar(cigar);
+    block_free_aa_trace_xdrop(blockTrace);
+    blockTrace = block_new_aa_trace_xdrop(0, 0, range.max);
+    cigar = block_new_cigar(0, 0);
+    Util::releaseMemory(bytes);
 }
 
 void BlockAligner::initQuery(Sequence* query){
     if (cigar == NULL) {
-        blockTrace = block_new_aa_trace_xdrop(maxSequenceLength, maxSequenceLength, range.max);
-        blockNoTrace = block_new_aa_xdrop(maxSequenceLength, maxSequenceLength, range.max);
-        cigar = block_new_cigar(maxSequenceLength, maxSequenceLength);
+        blockTrace = block_new_aa_trace_xdrop(0, 0, range.max);
+        blockNoTrace = block_new_aa_xdrop(0, 0, range.max);
+        cigar = block_new_cigar(0, 0);
     }
     setQuery(query);
     computeQueryCompBias();
@@ -122,6 +170,7 @@ void BlockAligner::initQuery(Sequence* query){
 
 // initQuery without the reverse copies, enough for ungappedAlign
 void BlockAligner::setQuery(Sequence* query){
+    resizeQuery(query->L);
     currentQuery = query;
     querySeq = query->getSeqData();
     queryNumSeq = query->numSequence;
@@ -533,9 +582,11 @@ BlockAligner::align(
     float covThr,
     int covMode
 ) {
+    size_t pairBytes = reservePair(currentTarget);
     s_align local_aln = gappedLocalAlign(currentTarget, qIdx, tIdx, cigar, xdrop, covThr, covMode);
     // gappedLocalAlign returns before writing the CIGAR when it fails, so do not walk a stale one
     if (local_aln.evalue < 0) {
+        releasePair(pairBytes);
         return local_aln;
     }
 
@@ -569,6 +620,7 @@ BlockAligner::align(
         }
     }
 
+    releasePair(pairBytes);
     std::reverse(backtrace.begin(), backtrace.end());
     local_aln.qStartPos1 = (local_aln.qEndPos1+1) - queryPos;
 	local_aln.dbStartPos1 = (local_aln.dbEndPos1+1) - targetPos;
@@ -686,9 +738,11 @@ BlockAligner::bandedalignForward(
     int xdrop
 ) {
     //forward
+    size_t pairBytes = reservePair(currentTarget);
     s_align local_aln = gappedLocalAlignForward(currentTarget, qIdx, tIdx, cigar, xdrop);
     // Forward failed: the CIGAR was not (re)written, so do not walk it (it would be stale).
     if (local_aln.evalue < 0) {
+        releasePair(pairBytes);
         return local_aln;
     }
 
@@ -721,6 +775,7 @@ BlockAligner::bandedalignForward(
             backtrace.append(o.len,'D');
         }
     }
+    releasePair(pairBytes);
 
     local_aln.qEndPos1 = qIdx + queryPos -1;
     local_aln.dbEndPos1 = tIdx + targetPos -1;
@@ -743,9 +798,11 @@ BlockAligner::bandedalignBackward(
     int xdrop
 ) {
     //Backward
+    size_t pairBytes = reservePair(currentTarget);
     s_align local_aln = gappedLocalAlignBackward(currentTarget, qIdx, tIdx, cigar, xdrop);
     // Backward failed: the CIGAR was not (re)written, so do not walk it (it would be stale).
     if (local_aln.evalue < 0) {
+        releasePair(pairBytes);
         return local_aln;
     }
 
@@ -778,6 +835,7 @@ BlockAligner::bandedalignBackward(
             backtrace.append(o.len,'D');
         }
     }
+    releasePair(pairBytes);
 
     std::reverse(backtrace.begin(), backtrace.end());
     

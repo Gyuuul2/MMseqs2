@@ -2,6 +2,7 @@
 #include "SubstitutionMatrix.h"
 #include "Sequence.h"
 #include "Debug.h"
+#include "Util.h"
 
 #include <algorithm>
 
@@ -1001,8 +1002,8 @@ inline void laneCellScores<uint8_t>(const unsigned char *const *letters, const i
 #undef SWIPE_LOAD_LANES
 #undef SWIPE_WIDEN
 
-SwipeExtender::SwipeExtender(BaseMatrix *subMat, int gapOpen, int gapExtend)
-    : subMat(subMat), gapOpen(gapOpen), gapExtend(gapExtend), matrixBias(0),
+SwipeExtender::SwipeExtender(BaseMatrix *subMat, int gapOpen, int gapExtend, size_t memoryLimit, int threads)
+    : subMat(subMat), gapOpen(gapOpen), gapExtend(gapExtend), matrixBias(0), memoryLimit(memoryLimit), threadMemory(memoryLimit / threads),
       band(NULL), bandCapacity(0), trace(NULL), traceCapacity(0), laneTargets(ExtendLanes<uint8_t>::COUNT), laneTraces(ExtendLanes<uint8_t>::COUNT) {
     int alphabetSize = subMat->alphabetSize;
     if (alphabetSize > 32) {
@@ -1077,6 +1078,15 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
     size_t traceSteps = (size_t) 4 * 1024 * 1024 / (codesPerLane * traceWidth);
     reserveVectors(trace, traceCapacity, traceSteps * traceWidth);
     reserveVectors(band, bandCapacity, 2 * (width + 1));
+    // lanes that may need more than the thread share reserve it, push_back doubles them
+    size_t laneBytes = 0;
+    for (size_t j = 0; j < jobCount; j++) {
+        size_t rows = queryLengths[jobs[j].query] - jobs[j].seedRow;
+        laneBytes += 2 * ((rows > traceSteps) ? (rows - traceSteps) * traceWidth * sizeof(uint16_t) : 0) + jobs[j].left + targetLengths[jobs[j].id] + paddedWidth;
+    }
+    if (laneBytes > threadMemory) {
+        Util::reserveMemory(laneBytes, memoryLimit);
+    }
     simd_int *hRow = band;
     simd_int *fRow = band + width + 1;
     simd_int vZero = simdi_setzero();
@@ -1463,6 +1473,20 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
             }
         }
         step++;
+    }
+    // the lanes together keep at most the thread share
+    size_t laneCapacity = 0;
+    for (size_t l = 0; l < laneTargets.size(); l++) {
+        laneCapacity += laneTargets[l].capacity() + laneTraces[l].capacity() * sizeof(uint16_t);
+    }
+    if (laneCapacity > threadMemory) {
+        for (size_t l = 0; l < laneTargets.size(); l++) {
+            std::vector<unsigned char>().swap(laneTargets[l]);
+            std::vector<uint16_t>().swap(laneTraces[l]);
+        }
+    }
+    if (laneBytes > threadMemory) {
+        Util::releaseMemory(laneBytes);
     }
 }
 

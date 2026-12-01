@@ -10,10 +10,9 @@ class BlockAligner {
 public:
     BlockAligner(
         int dbtype,
-        size_t maxSequenceLength,
         BaseMatrix *m, SubstitutionMatrix::FastMatrix* fastMatrix, EvalueComputation * evaluer,
         bool compBiasCorrection, float compBiasCorrectionScale,
-        int8_t gapOpen, int8_t gapExtend
+        int8_t gapOpen, int8_t gapExtend, size_t memoryLimit, int threads
     );
 
     ~BlockAligner();
@@ -108,7 +107,19 @@ public:
 
    
 private:
-    size_t maxSequenceLength;    
+    // buffers grow to the sequences, a pair above the thread share of the memory limit frees them again
+    size_t memoryLimit;
+    size_t threadMemory;
+    size_t queryCapacity;
+    size_t targetCapacity;
+    void allocQuery(size_t length);
+    void freeQuery();
+    void resizeQuery(size_t length);
+    void allocTarget(size_t length);
+    void freeTarget();
+    size_t reservePair(Sequence* target);
+    void releasePair(size_t bytes);
+
 // holds values of the current active query
     Sequence * currentQuery;
 

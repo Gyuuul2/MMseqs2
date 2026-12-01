@@ -357,7 +357,8 @@ AlignmentScoring::AlignmentScoring(const Parameters &par, size_t dbResidues, int
                                              par.seqIdThr, par.covThr, 0.98)),
       evaluer(dbResidues, subMat, gapOpen, gapExtend),
       xDrop(isNucleotide ? static_cast<int>(std::ceil(100 * std::log(2.0) / evaluer.getLambda())) : MIN_SIZE * gapExtend + gapOpen),
-      bandSide(isNucleotide ? 2 * ((xDrop - gapOpen) / gapExtend + 1) : 2 * (MIN_SIZE + 2)) {}
+      bandSide(isNucleotide ? 2 * ((xDrop - gapOpen) / gapExtend + 1) : 2 * (MIN_SIZE + 2)),
+      memoryLimit(Util::computeMemory(par.splitMemoryLimit)), threads(par.threads) {}
 
 static bool canBeCoveredOnDiagonals(const Parameters &par, int queryLength, int targetLength, int &minDiag, int &maxDiag) {
     int diagBand = std::max(queryLength, targetLength) + targetLength;
@@ -1266,9 +1267,9 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         Sequence query(db_maxseqlen, seqType, scoring.subMat, 0, false, par.compBiasCorrection);
         Sequence target(db_maxseqlen, seqType, scoring.subMat, 0, false, par.compBiasCorrection);
         Sequence element(db_maxseqlen, seqType, scoring.subMat, 0, false, par.compBiasCorrection);
-        BlockAligner blockAligner(seqType, db_maxseqlen, scoring.subMat, &scoring.fastMatrix,
+        BlockAligner blockAligner(seqType, scoring.subMat, &scoring.fastMatrix,
                                  &scoring.evaluer, par.compBiasCorrection, par.compBiasCorrectionScale,
-                                 -scoring.alignerGapOpen, -scoring.gapExtend);
+                                 -scoring.alignerGapOpen, -scoring.gapExtend, scoring.memoryLimit, scoring.threads);
         // reverse hits align the reverse complement of the rep, as in upstream align
         NucleotideAligners *nucleotideAligners = scoring.isNucleotide ? new NucleotideAligners(par, scoring, db_maxseqlen, 2) : NULL;
         std::vector<std::pair<size_t, hit_t>> targetsWithDiagonal;

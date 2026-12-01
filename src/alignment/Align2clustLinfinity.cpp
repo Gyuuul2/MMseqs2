@@ -2014,9 +2014,9 @@ struct TargetAligners {
     TargetAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen)
         : query(maxSeqLen, scoring.seqType, scoring.subMat, 0, false, par.compBiasCorrection),
           target(maxSeqLen, scoring.seqType, scoring.subMat, 0, false, par.compBiasCorrection),
-          blockAligner(scoring.seqType, maxSeqLen, scoring.subMat, &scoring.fastMatrix,
+          blockAligner(scoring.seqType, scoring.subMat, &scoring.fastMatrix,
                        &scoring.evaluer, par.compBiasCorrection, par.compBiasCorrectionScale,
-                       -scoring.alignerGapOpen, -scoring.gapExtend),
+                       -scoring.alignerGapOpen, -scoring.gapExtend, scoring.memoryLimit, scoring.threads),
           swipeTargets(scoring),
           nucleotideAligners(scoring.isNucleotide ? new NucleotideAligners(par, scoring, maxSeqLen, 2) : NULL) {}
 
@@ -2038,9 +2038,9 @@ struct MemberAligners {
     MemberAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen, bool isSwipeEnabled)
         : query(maxSeqLen, scoring.seqType, scoring.subMat, 0, false, par.compBiasCorrection),
           element(maxSeqLen, scoring.seqType, scoring.subMat, 0, false, par.compBiasCorrection),
-          blockAligner(scoring.seqType, maxSeqLen, scoring.subMat, &scoring.fastMatrix,
+          blockAligner(scoring.seqType, scoring.subMat, &scoring.fastMatrix,
                        &scoring.evaluer, par.compBiasCorrection, par.compBiasCorrectionScale,
-                       -scoring.alignerGapOpen, -scoring.gapExtend),
+                       -scoring.alignerGapOpen, -scoring.gapExtend, scoring.memoryLimit, scoring.threads),
           matcher(scoring.seqType, maxSeqLen, scoring.subMat, &scoring.evaluer,
                   par.compBiasCorrection, par.compBiasCorrectionScale, scoring.gapOpen, scoring.gapExtend, 0.0, par.zdrop),
           swipeMembers(par, scoring, maxSeqLen),

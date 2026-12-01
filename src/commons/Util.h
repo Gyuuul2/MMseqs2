@@ -441,5 +441,9 @@ public:
     }
 
     static size_t computeMemory(size_t limit);
+
+    // waits until bytes fit under memoryLimit or nothing else is reserved
+    static void reserveMemory(size_t bytes, size_t memoryLimit);
+    static void releaseMemory(size_t bytes);
 };
 #endif
