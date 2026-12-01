@@ -174,6 +174,7 @@ int FileUtil::openFile(const std::string &file, int flags) {
 }
 
 int FileUtil::openListedFile(const std::string &file, int flags) {
+    MMseqsNode::IoCall io("open", file);
     int fd = openFile(file, flags);
     int openError = errno;
     if (fd < 0 && openError == ENOENT && isListed(file)) {
@@ -277,6 +278,7 @@ bool FileUtil::waitBeforeReadRetry(int fd, const char *fileName, int readError, 
 }
 
 void FileUtil::preadAll(int fd, const char *fileName, char *data, size_t size, size_t offset) {
+    MMseqsNode::IoCall io("pread", fileName);
     time_t failedSince = 0;
     unsigned int attempts = 0;
     int readError;
@@ -320,7 +322,7 @@ size_t FileUtil::tryPwriteAll(int fd, const char *data, size_t size, size_t offs
     return size;
 }
 
-void FileUtil::pwriteSynced(int &fd, const std::string &file, int flags, const char *data, size_t size, size_t offset) {
+void FileUtil::pwriteSynced(int &fd, const std::string &file, int flags, const char *data, size_t size, size_t offset, const char *head, size_t headSize) {
     time_t failedSince = 0;
     unsigned int attempts = 0;
     for (;;) {
@@ -328,8 +330,15 @@ void FileUtil::pwriteSynced(int &fd, const std::string &file, int flags, const c
             fd = openSharedFd(file, flags);
         }
         int error;
-        if (tryPwriteAll(fd, data, size, offset, error) == size && fsync(fd) != 0) {
-            error = errno;
+        {
+            MMseqsNode::IoCall io("pwrite", file);
+            if (tryPwriteAll(fd, head, headSize, offset, error) == headSize) {
+                tryPwriteAll(fd, data, size, offset + headSize, error);
+            }
+        }
+        if (error == 0) {
+            MMseqsNode::IoCall io("fsync", file);
+            error = (fsync(fd) != 0) ? errno : 0;
         }
         if (error == 0) {
             return;
@@ -344,6 +353,7 @@ void FileUtil::pwriteSynced(int &fd, const std::string &file, int flags, const c
 }
 
 void FileUtil::pwriteAll(int fd, const char *fileName, const char *data, size_t size, size_t offset) {
+    MMseqsNode::IoCall io("pwrite", fileName);
     time_t failedSince = 0;
     unsigned int attempts = 0;
     int writeError;
@@ -423,14 +433,17 @@ void FileUtil::publishFile(const std::string &file, const std::string &content) 
     for (;;) {
         int fd = openSharedFd(tmpFile, O_WRONLY | O_CREAT | O_TRUNC);
         int error;
-        if (tryPwriteAll(fd, content.data(), content.size(), 0, error) == content.size() && fsync(fd) != 0) {
-            error = errno;
-        }
-        if (close(fd) != 0 && error == 0) {
-            error = errno;
-        }
-        if (error == 0 && rename(tmpFile.c_str(), file.c_str()) != 0) {
-            error = errno;
+        {
+            MMseqsNode::IoCall io("publish", file);
+            if (tryPwriteAll(fd, content.data(), content.size(), 0, error) == content.size() && fsync(fd) != 0) {
+                error = errno;
+            }
+            if (close(fd) != 0 && error == 0) {
+                error = errno;
+            }
+            if (error == 0 && rename(tmpFile.c_str(), file.c_str()) != 0) {
+                error = errno;
+            }
         }
         if (error == 0) {
             return;
@@ -477,7 +490,12 @@ static bool needsSyncBeforeClose(const std::string &file) {
 }
 
 int FileUtil::tryCloseSharedFile(FILE *file, const std::string &fileName) {
-    int error = (fflush(file) != 0 || (needsSyncBeforeClose(fileName) && fsync(fileno(file)) != 0)) ? errno : 0;
+    int error;
+    {
+        MMseqsNode::IoCall io("flush", fileName);
+        error = (fflush(file) != 0 || (needsSyncBeforeClose(fileName) && fsync(fileno(file)) != 0)) ? errno : 0;
+    }
+    MMseqsNode::IoCall io("close", fileName);
     if (fclose(file) != 0 && error == 0) {
         error = errno;
     }
@@ -493,7 +511,12 @@ void FileUtil::closeSharedFile(FILE *file, const std::string &fileName) {
 }
 
 int FileUtil::tryCloseSharedFd(int fd, const std::string &fileName) {
-    int error = (needsSyncBeforeClose(fileName) && fsync(fd) != 0) ? errno : 0;
+    int error;
+    {
+        MMseqsNode::IoCall io("fsync", fileName);
+        error = (needsSyncBeforeClose(fileName) && fsync(fd) != 0) ? errno : 0;
+    }
+    MMseqsNode::IoCall io("close", fileName);
     if (close(fd) != 0 && error == 0) {
         error = errno;
     }

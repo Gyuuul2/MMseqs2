@@ -19,6 +19,9 @@
 #include <cstring>
 #include <algorithm>
 #include <cstdlib>
+#include <atomic>
+#include <cstddef>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <dirent.h>
@@ -135,8 +138,12 @@ void MMseqsNode::WaitWarning::reset() {
     nextSeconds = WAIT_WARNING_SECONDS;
 }
 
+bool MMseqsNode::WaitWarning::isDue() const {
+    return static_cast<size_t>(time(NULL) - start) >= nextSeconds;
+}
+
 void MMseqsNode::WaitWarning::check(const std::string &what) {
-    if (static_cast<size_t>(time(NULL) - start) >= nextSeconds) {
+    if (isDue()) {
         Debug(Debug::WARNING) << "Node " << rank << " has waited " << nextSeconds << " s for " << what << ". Long steps are normal at large scale; "
                               << "if no node makes progress, check that all nodes are running and use the same shared temporary folder\n";
         nextSeconds *= 2;
@@ -222,63 +229,42 @@ std::string MMseqsNode::gatherRunFiles(const std::string &prefix) {
 }
 
 void MMseqsNode::publishLog(FILE *file, const std::string &log, PolledFile &progress, size_t key, size_t size) {
-    if (fflush(file) != 0 || fsync(fileno(file)) != 0) {
+    bool isFlushed;
+    {
+        IoCall io("flush", log);
+        isFlushed = fflush(file) == 0 && fsync(fileno(file)) == 0;
+    }
+    if (isFlushed == false) {
         Debug(Debug::ERROR) << "Cannot flush " << log << "\n";
         EXIT(EXIT_FAILURE);
     }
     progress.publish(SSTR(key) + "\t" + SSTR(size) + "\n");
 }
 
-MMseqsNode::LogChecksum::LogChecksum() : state(XXH64_createState()), publishedSize(0), publishedChecksum(0) {
-    Util::checkAllocation(state, "Can not allocate log checksum memory");
-    XXH64_reset(static_cast<XXH64_state_t *>(state), getExchangeFileMagic());
-}
-
-MMseqsNode::LogChecksum::~LogChecksum() {
-    XXH64_freeState(static_cast<XXH64_state_t *>(state));
-}
-
-void MMseqsNode::publishLog(int &fd, const std::string &log, PolledFile &progress, size_t key, const char *data, size_t size, size_t offset, LogChecksum *checksum) {
+void MMseqsNode::publishLog(int &fd, const std::string &log, PolledFile &progress, size_t key, const char *data, size_t size, size_t offset) {
     FileUtil::pwriteSynced(fd, log, O_WRONLY, data, size, offset);
-    std::string record = SSTR(key) + "\t" + SSTR(offset + size);
-    if (checksum != NULL) {
-        XXH64_update(static_cast<XXH64_state_t *>(checksum->state), data, size);
-        record += "\t" + SSTR(XXH64_digest(static_cast<XXH64_state_t *>(checksum->state)));
-    }
-    progress.publish(record + "\n");
-}
-
-bool MMseqsNode::readLogProgress(PolledFile &progress, size_t &key, size_t &size, LogChecksum *checksum) {
-    std::string content;
-    if (progress.read(content) == false) {
-        return false;
-    }
-    const char *columns[3];
-    size_t columnCount = (checksum != NULL) ? 3 : 2;
-    if (Util::getWordsOfLine((char *) content.c_str(), columns, columnCount) < columnCount) {
-        Debug(Debug::ERROR) << "Cannot read " << progress.file << "\n";
-        EXIT(EXIT_FAILURE);
-    }
-    key = Util::fast_atoi<size_t>(columns[0]);
-    size = Util::fast_atoi<size_t>(columns[1]);
-    if (checksum != NULL && size >= checksum->publishedSize) {
-        checksum->publishedSize = size;
-        checksum->publishedChecksum = Util::fast_atoi<uint64_t>(columns[2]);
-    }
-    return true;
+    progress.publish(SSTR(key) + "\t" + SSTR(offset + size) + "\n");
 }
 
 void MMseqsNode::waitForLog(const std::string &log, size_t &key, size_t &size) {
     PolledFile progress(log + ".progress", true);
     WaitWarning warning;
     Timer waited;
-    while (readLogProgress(progress, key, size) == false) {
+    std::string content;
+    while (progress.read(content) == false) {
         sleepInWait(waited);
         warning.check(progress.file);
     }
+    const char *columns[2];
+    if (Util::getWordsOfLine((char *) content.c_str(), columns, 2) < 2) {
+        Debug(Debug::ERROR) << "Cannot read " << progress.file << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    key = Util::fast_atoi<size_t>(columns[0]);
+    size = Util::fast_atoi<size_t>(columns[1]);
 }
 
-bool MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *data, bool wait, LogChecksum *checksum) {
+bool MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *data, bool wait) {
     size_t size = to - from;
     if (size == 0) {
         return true;
@@ -292,7 +278,11 @@ bool MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *d
         bool isRead = false;
         if (fd >= 0) {
             int readError;
-            isRead = FileUtil::tryPreadAll(fd, data, size, from, readError) == size;
+            {
+                IoCall io("pread", log);
+                isRead = FileUtil::tryPreadAll(fd, data, size, from, readError) == size;
+            }
+            IoCall io("close", log);
             int closeError = (close(fd) != 0) ? errno : 0;
             error = (readError != 0) ? readError : ((closeError != EINTR) ? closeError : 0);
             isRead = isRead && closeError == 0;
@@ -308,15 +298,6 @@ bool MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *d
             }
         }
         if (isRead) {
-            if (checksum != NULL) {
-                XXH64_state_t *state = static_cast<XXH64_state_t *>(checksum->state);
-                XXH64_update(state, data, size);
-                if (to == checksum->publishedSize && XXH64_digest(state) != checksum->publishedChecksum) {
-                    Debug(Debug::ERROR) << "Cannot read " << log << ": the first " << to << " bytes differ from their checksum\n"
-                                        << "Run the same command again to redo this step\n";
-                    EXIT(EXIT_FAILURE);
-                }
-            }
             return true;
         }
         if (wait == false) {
@@ -332,6 +313,208 @@ bool MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *d
 void MMseqsNode::removeLog(const std::string &log) {
     FileUtil::removeSharedFile(log);
     FileUtil::removeSharedFile(log + ".progress");
+}
+
+static std::string toHex(uint64_t value) {
+    char buffer[17];
+    snprintf(buffer, sizeof(buffer), "%016llx", static_cast<unsigned long long>(value));
+    return buffer;
+}
+
+// chunk of an append-only log, written once at its end
+struct LogChunkHeader {
+    uint64_t magic;
+    uint64_t chunkNumber;
+    uint64_t key;
+    uint64_t size;
+    uint64_t dataChecksum;
+    uint64_t headerChecksum;
+};
+
+static uint64_t getChunkHeaderChecksum(const LogChunkHeader &header) {
+    return XXH64(&header, offsetof(LogChunkHeader, headerChecksum), 0);
+}
+
+// checksums without the run magic tell a chunk of another run from a partly visible one
+void MMseqsNode::appendLog(LogWriter &log, size_t key, const char *data, size_t size) {
+    LogChunkHeader header = { getExchangeFileMagic(), ++log.chunks, key, size, XXH64(data, size, 0), 0 };
+    header.headerChecksum = getChunkHeaderChecksum(header);
+    FileUtil::pwriteSynced(log.fd, log.file, O_WRONLY | O_CREAT, data, size, log.offset, (const char *) &header, sizeof(header));
+    log.offset += sizeof(header) + size;
+}
+
+bool MMseqsNode::readLog(LogReader &log, std::vector<uint64_t> &words, size_t maxSize) {
+    log.buffer.resize(std::max(sizeof(LogChunkHeader), Util::getPageSize()));
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    size_t chunks = 0;
+    for (;;) {
+        int fd = FileUtil::openListedFile(log.file, O_RDONLY | O_CLOEXEC);
+        int error = (fd < 0) ? errno : 0;
+        if (error == ENOENT) {
+            return false;
+        }
+        // a short read is a chunk not visible yet
+        size_t bufferOffset = 0;
+        size_t bufferSize = 0;
+        while (error == 0 && (chunks == 0 || words.size() * sizeof(uint64_t) < maxSize)) {
+            LogChunkHeader header;
+            if (log.offset + sizeof(header) > bufferOffset + bufferSize) {
+                IoCall io("pread", log.file);
+                bufferOffset = log.offset;
+                bufferSize = FileUtil::tryPreadAll(fd, log.buffer.data(), log.buffer.size(), bufferOffset, error);
+                if (bufferSize < sizeof(header)) {
+                    break;
+                }
+            }
+            memcpy(&header, log.buffer.data() + log.offset - bufferOffset, sizeof(header));
+            bool isVisible = getChunkHeaderChecksum(header) == header.headerChecksum;
+            size_t wordBegin = words.size();
+            if (isVisible) {
+                words.resize(wordBegin + (header.size + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+                char *data = (char *) (words.data() + wordBegin);
+                size_t dataOffset = log.offset + sizeof(header);
+                size_t buffered = std::min(header.size, bufferOffset + bufferSize - std::min(dataOffset, bufferOffset + bufferSize));
+                memcpy(data, log.buffer.data() + dataOffset - bufferOffset, buffered);
+                if (buffered < header.size) {
+                    IoCall io("pread", log.file);
+                    isVisible = FileUtil::tryPreadAll(fd, data + buffered, header.size - buffered, dataOffset + buffered, error) == header.size - buffered;
+                }
+                isVisible = isVisible && XXH64(data, header.size, 0) == header.dataChecksum;
+            }
+            if (isVisible == false) {
+                words.resize(wordBegin);
+                if (error == 0 && log.failedReads++ == 0) {
+                    log.failedSince = time(NULL);
+                }
+                break;
+            }
+            if (header.magic != getExchangeFileMagic() || header.chunkNumber != log.chunks + 1 || header.size % sizeof(uint64_t) != 0) {
+                Debug(Debug::ERROR) << "Cannot read " << log.file << ": the chunk at offset " << log.offset << " has magic " << toHex(header.magic) << ", chunk " << header.chunkNumber
+                                    << " and " << header.size << " bytes, expected magic " << toHex(getExchangeFileMagic()) << ", chunk " << log.chunks + 1 << " and whole words\n"
+                                    << "Run the same command again to redo this step\n";
+                EXIT(EXIT_FAILURE);
+            }
+            log.offset += sizeof(header) + header.size;
+            log.chunks++;
+            log.key = header.key;
+            log.size += header.size;
+            log.failedReads = 0;
+            chunks++;
+        }
+        if (fd >= 0) {
+            IoCall io("close", log.file);
+            close(fd);
+        }
+        if (error == 0 || chunks > 0) {
+            return chunks > 0;
+        }
+        if (FileUtil::canRetryRead(log.file, error, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot " << ((fd < 0) ? "open " : "read ") << log.file << ": " << strerror(error) << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+    }
+}
+
+std::string MMseqsNode::describeLog(const LogReader &log) {
+    std::string description = SSTR(log.chunks) + " chunks, " + formatBytes(log.size) + ", up to order key " + SSTR(log.key);
+    if (log.failedReads > 0) {
+        description += ", next chunk at offset " + SSTR(log.offset) + " still incomplete after " + SSTR(log.failedReads) + " reads in " + SSTR(time(NULL) - log.failedSince) + " s";
+    }
+    return description;
+}
+
+static const size_t IO_CALL_FILE_CHARS = 64;
+
+struct MMseqsNode::IoCall::Slot {
+    Slot() : start(0), op(""), isUsed(true) {
+        for (size_t i = 0; i < IO_CALL_FILE_CHARS; i++) {
+            file[i].store('\0', std::memory_order_relaxed);
+        }
+    }
+    // 0 while no call is in flight
+    std::atomic<int64_t> start;
+    std::atomic<const char *> op;
+    std::atomic<char> file[IO_CALL_FILE_CHARS];
+    std::atomic<bool> isUsed;
+};
+
+static std::mutex ioSlotsMutex;
+// never freed, threads may still call at exit
+static std::deque<MMseqsNode::IoCall::Slot> *ioSlots = new std::deque<MMseqsNode::IoCall::Slot>();
+
+struct ThreadIoSlot {
+    ThreadIoSlot() : slot(NULL) {}
+    ~ThreadIoSlot() {
+        if (slot != NULL) {
+            slot->isUsed.store(false, std::memory_order_release);
+        }
+    }
+    MMseqsNode::IoCall::Slot *slot;
+};
+static thread_local ThreadIoSlot threadIoSlot;
+
+MMseqsNode::IoCall::IoCall(const char *op, const char *file) : slot(threadIoSlot.slot) {
+    if (slot == NULL) {
+        std::lock_guard<std::mutex> lock(ioSlotsMutex);
+        for (size_t i = 0; i < ioSlots->size() && slot == NULL; i++) {
+            bool isUsed = false;
+            slot = (*ioSlots)[i].isUsed.compare_exchange_strong(isUsed, true) ? &(*ioSlots)[i] : NULL;
+        }
+        if (slot == NULL) {
+            ioSlots->emplace_back();
+            slot = &ioSlots->back();
+        }
+        threadIoSlot.slot = slot;
+    }
+    // a nested call shows the outer one
+    if (slot->start.load(std::memory_order_relaxed) != 0) {
+        slot = NULL;
+        return;
+    }
+    // a reader that sees the new name sees start change, like a seqlock
+    std::atomic_thread_fence(std::memory_order_release);
+    size_t length = strlen(file);
+    const char *tail = file + length - std::min(length, IO_CALL_FILE_CHARS - 1);
+    for (size_t i = 0; i < IO_CALL_FILE_CHARS; i++) {
+        bool isCut = i < 3 && tail > file;
+        slot->file[i].store(isCut ? '.' : ((tail + i < file + length) ? tail[i] : '\0'), std::memory_order_relaxed);
+    }
+    slot->op.store(op, std::memory_order_relaxed);
+    slot->start.store(time(NULL), std::memory_order_release);
+}
+
+MMseqsNode::IoCall::~IoCall() {
+    if (slot != NULL) {
+        slot->start.store(0, std::memory_order_release);
+    }
+}
+
+std::string MMseqsNode::IoCall::describeOldest() {
+    int64_t now = time(NULL);
+    int64_t oldest = now - 1;
+    std::string description;
+    std::lock_guard<std::mutex> lock(ioSlotsMutex);
+    for (size_t i = 0; i < ioSlots->size(); i++) {
+        Slot &slot = (*ioSlots)[i];
+        int64_t start = slot.start.load(std::memory_order_acquire);
+        if (start == 0 || start > oldest) {
+            continue;
+        }
+        char file[IO_CALL_FILE_CHARS];
+        for (size_t c = 0; c < IO_CALL_FILE_CHARS; c++) {
+            file[c] = slot.file[c].load(std::memory_order_relaxed);
+        }
+        const char *op = slot.op.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (slot.start.load(std::memory_order_relaxed) != start) {
+            continue;
+        }
+        file[IO_CALL_FILE_CHARS - 1] = '\0';
+        oldest = start;
+        description = std::string(op) + " " + file + " for " + SSTR(now - start) + " s";
+    }
+    return description;
 }
 
 struct ExchangeFileHeader {
@@ -350,12 +533,6 @@ uint64_t MMseqsNode::getExchangeFileMagic() {
 
 uint64_t MMseqsNode::getRecordChecksum(const char *data, size_t size) {
     return XXH64(data, size, getExchangeFileMagic());
-}
-
-static std::string toHex(uint64_t value) {
-    char buffer[17];
-    snprintf(buffer, sizeof(buffer), "%016llx", static_cast<unsigned long long>(value));
-    return buffer;
 }
 
 void MMseqsNode::checkRegion(const char *data, size_t size, uint64_t checksum, const char *fileName, size_t fileOffset) {
@@ -440,12 +617,16 @@ size_t MMseqsNode::PolledFile::read(char *data, size_t size, size_t offset) {
             }
         }
         ssize_t readSize;
-        do {
-            readSize = pread(fd, data, size, offset);
-        } while (readSize < 0 && errno == EINTR);
+        {
+            IoCall io("pread", file);
+            do {
+                readSize = pread(fd, data, size, offset);
+            } while (readSize < 0 && errno == EINTR);
+        }
         int readError = (readSize < 0) ? errno : 0;
         int closeError = 0;
         if (isOpenedPerRead || readError != 0) {
+            IoCall io("close", file);
             closeError = (close(fd) != 0) ? errno : 0;
             fd = -1;
         }
@@ -470,7 +651,12 @@ void MMseqsNode::checkExchangeFile(const std::string &fileName, size_t size, uin
         int fd = FileUtil::openSharedFd(fileName, O_RDONLY, &fileSize);
         ExchangeFileHeader found = { 0, 0 };
         int readError = 0;
-        if (FileUtil::tryPreadAll(fd, (char *) &found, sizeof(found), 0, readError) == sizeof(found) && (size == SIZE_MAX || fileSize == size) && found.magic == expected.magic
+        size_t readSize;
+        {
+            IoCall io("pread", fileName);
+            readSize = FileUtil::tryPreadAll(fd, (char *) &found, sizeof(found), 0, readError);
+        }
+        if (readSize == sizeof(found) && (size == SIZE_MAX || fileSize == size) && found.magic == expected.magic
             && found.exchangeFileNumber == expected.exchangeFileNumber) {
             close(fd);
             return;
@@ -589,6 +775,7 @@ void MMseqsNode::finishExchangeFile(FILE *file, const std::string &fileName, uin
     size_t headSize = getExchangeHeadSize(size);
     page.insert(page.end(), data, data + headSize);
     if (writeError == 0) {
+        IoCall io("pwrite", fileName);
         FileUtil::tryPwriteAll(fileno(file), page.data(), page.size(), 0, writeError);
     }
     int closeError = FileUtil::tryCloseSharedFile(file, fileName);
@@ -628,7 +815,11 @@ int MMseqsNode::tryOpenExchangeFile(const std::string &file, size_t expectedSize
         observedSize = static_cast<size_t>(fileStat.st_size);
         if (observedSize == expectedSize) {
             ExchangeFileHeader header;
-            bool isRead = FileUtil::tryPreadAll(fd, (char *) &header, sizeof(header), 0, lastError) == sizeof(header);
+            bool isRead;
+            {
+                IoCall io("pread", file);
+                isRead = FileUtil::tryPreadAll(fd, (char *) &header, sizeof(header), 0, lastError) == sizeof(header);
+            }
             if (isRead && header.magic == getExchangeFileMagic()) {
                 observedNumber = header.exchangeFileNumber;
             }
