@@ -358,7 +358,7 @@ static bool canSwipeForwardPass(const Parameters &par, EvalueComputation &evalue
 }
 
 // join the forward and backward extension at the seed cell
-bool doSwipeExtensionsPass(const Parameters &par, SwipeTargets &swipeTargets, size_t i) {
+bool doSwipeExtensionsPass(const Parameters &par, SwipeTargets &swipeTargets, size_t i, Matcher::result_t &result) {
     const s_align &forward = swipeTargets.aligns[i];
     const s_align &backward = swipeTargets.backAligns[i];
     int rawScore = static_cast<int>(forward.score1) + static_cast<int>(backward.score1)
@@ -378,8 +378,8 @@ bool doSwipeExtensionsPass(const Parameters &par, SwipeTargets &swipeTargets, si
         q += (op != 'D');
         t += (op != 'I');
     }
-    Matcher::result_t result = createSwipeResult(par, swipeTargets.evaluer, swipeTargets.targetKeys[i], rawScore, joined, swipeTargets.repLengths[swipeTargets.queryIds[i]], swipeTargets.lengths[i],
-                                                 gappedBacktrace);
+    result = createSwipeResult(par, swipeTargets.evaluer, swipeTargets.targetKeys[i], rawScore, joined, swipeTargets.repLengths[swipeTargets.queryIds[i]], swipeTargets.lengths[i],
+                               gappedBacktrace);
     return Alignment::checkCriteria(result, false, par.evalThr, par.seqIdThr, par.alnLenThr, par.covMode, par.covThr);
 }
 
@@ -981,8 +981,8 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
     };
 
     const bool isSwipeEnabled = (par.align2clustAlignerMode != Parameters::ALIGNER_MODE_FARRAR && par.gapOpen.values.aminoacid() >= par.gapExtend.values.aminoacid());
-    const bool isTargetSwipeEnabled = isSwipeEnabled && alnWriter == NULL;
-    const bool isDeferring = mode == Parameters::SET_COVER && isTargetSwipeEnabled && cluDbr == NULL;
+    // the alignment lines of a rep are written once with its result, so its extensions are not deferred
+    const bool isDeferring = mode == Parameters::SET_COVER && isSwipeEnabled && cluDbr == NULL && alnWriter == NULL;
     size_t align2clustResultCount = (mode == Parameters::SET_COVER) ? dbSize : alnDbr.getSize();
     size_t deferredLimit = 0;
     size_t reorderCapacityChosen = computeReorderCapacity(par, dbSize, mode, align2clustResultCount, (keyBits != NULL) ? keyWords * sizeof(KeyBits) : 0, isDeferring, deferredLimit);
@@ -1100,8 +1100,9 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         SwipeBatch swipeMembers(par, scoring.subMat, scoring.evaluer, db_maxseqlen);
         SwipeTargets swipeTargets(par, scoring.subMat, scoring.evaluer);
         SwipeTargets memberTargets(par, scoring.subMat, scoring.evaluer);
-        MemberChecks memberChecks(isSwipeEnabled ? &swipeMembers : NULL, isTargetSwipeEnabled && cluDbr != NULL, isTargetSwipeEnabled ? &memberTargets : NULL);
+        MemberChecks memberChecks(isSwipeEnabled ? &swipeMembers : NULL, isSwipeEnabled && cluDbr != NULL, isSwipeEnabled ? &memberTargets : NULL);
         std::vector<ClusterPair> swipePairs;
+        std::vector<Matcher::result_t> swipeResults;
         std::vector<size_t> repMemberCheckOffsets;
         std::vector<DBKeyType> repKeys;
         std::vector<size_t> repResults;
@@ -1124,6 +1125,10 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         std::string alnResultBuffer;
         Matcher::result_t targetResult;
         std::string pendingMemberAln;
+        std::vector<std::string> pendingAln;
+        // SWIPE lines of the rep follow its other lines, so that their order does not depend on the queue
+        std::string swipeAln;
+        std::vector<std::string> acceptedTargetAln;
         std::vector<char> alnLineBuffer;
         if (includeAlignFiles) {
             alnLineBuffer.resize(1024 + 32768 * 4);
@@ -1131,7 +1136,9 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
 
         const auto alignPendingResults = [&](bool isFinishing) {
             swipePairs.clear();
-            alignTargetsSwipe(par, swipeTargets, [&](DBKeyType key) { return loadAssignedCluster(assignedCluster, getSeqId(key)) != DB_LOCAL_ID_INVALID; }, swipePairs);
+            swipeResults.clear();
+            alignTargetsSwipe(par, swipeTargets, [&](DBKeyType key) { return loadAssignedCluster(assignedCluster, getSeqId(key)) != DB_LOCAL_ID_INVALID; }, swipePairs,
+                              includeAlignFiles ? &swipeResults : NULL);
             swipeTargets.clearTargets();
             repMemberCheckOffsets.assign(1, 0);
             repKeys.clear();
@@ -1143,12 +1150,19 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                     size_t targetId = acceptedTargets[a].first;
                     alignTargetMembers(par, blockAligner, matcher, matcherInitialized, query, element, cluDbr, cluSeqDbr, seqDbr->getDbKey(targetId), targetId,
                                        acceptedTargets[a].second, swMode, threadIdx, NULL, NULL, memberChecks);
+                    if (includeAlignFiles) {
+                        memberChecks.checks[memberChecks.checkCount - 1].targetRecord.swap(acceptedTargetAln[a]);
+                    }
                 }
                 for (; p < swipePairs.size() && swipePairs[p].repKey == repKey; p++) {
                     size_t targetId = getSeqId(swipePairs[p].memberKey);
                     if (cluDbr == NULL || alignTargetMembers(par, blockAligner, matcher, matcherInitialized, query, element, cluDbr, cluSeqDbr, swipePairs[p].memberKey, targetId,
                                                              0, swMode, threadIdx, NULL, NULL, memberChecks)) {
                         result.memberIds.push_back(targetId);
+                    }
+                    if (includeAlignFiles) {
+                        appendAlignmentResult((cluDbr == NULL) ? pendingAln[r] : memberChecks.checks[memberChecks.checkCount - 1].targetRecord, alnLineBuffer.data(),
+                                              swipeResults[p], par.addBacktrace);
                     }
                 }
                 if (memberChecks.isMemberCheckDeferred && memberChecks.checkCount > repMemberCheckOffsets.back()) {
@@ -1158,7 +1172,8 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 }
             }
             if (repKeys.empty() == false) {
-                alignMemberChecksSwipe(par, blockAligner, matcher, query, element, cluSeqDbr, swMode, threadIdx, memberChecks, repMemberCheckOffsets, repKeys, mapRep);
+                alignMemberChecksSwipe(par, blockAligner, matcher, query, element, cluSeqDbr, swMode, threadIdx, memberChecks, repMemberCheckOffsets, repKeys, mapRep,
+                                       includeAlignFiles, alnLineBuffer.data());
                 for (size_t rep = 0; rep < repKeys.size(); rep++) {
                     std::vector<DBLocalId> &memberIds = pendingResults[repResults[rep]].memberIds;
                     // checks follow the target order in memberIds
@@ -1171,8 +1186,22 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                         memberIds[valid++] = memberId;
                     }
                     memberIds.resize(valid);
+                    for (g = repMemberCheckOffsets[rep]; includeAlignFiles && g < repMemberCheckOffsets[rep + 1]; g++) {
+                        const MemberCheck &check = memberChecks.checks[g];
+                        if (check.isPassing) {
+                            pendingAln[repResults[rep]] += check.targetRecord;
+                            for (const std::string &record : check.records) {
+                                pendingAln[repResults[rep]] += record;
+                            }
+                        }
+                    }
                 }
                 memberChecks.checkCount = 0;
+            }
+            for (size_t r = 0; includeAlignFiles && r < pendingResults.size(); r++) {
+                if (pendingAln[r].empty() == false) {
+                    alnWriter->writeData(pendingAln[r].c_str(), pendingAln[r].length(), seqDbr->getDbKey(pendingResults[r].representativeId), threadIdx);
+                }
             }
             if (isFinishing) {
                 {
@@ -1188,7 +1217,9 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 }
             }
             pendingResults.clear();
+            pendingAln.clear();
             acceptedTargets.clear();
+            acceptedTargetAln.clear();
             acceptedTargetOffsets.assign(1, 0);
         };
 
@@ -1263,6 +1294,9 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
             if (loadAssignedCluster(assignedCluster, representativeId) != DB_LOCAL_ID_INVALID) {
                 pendingResults.push_back(std::move(clusterResult));
                 acceptedTargetOffsets.push_back(acceptedTargets.size());
+                if (includeAlignFiles) {
+                    pendingAln.emplace_back();
+                }
                 continue;
             }
 
@@ -1323,18 +1357,34 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
 
                 char *targetSequence = seqDbr->getData(targetId, threadIdx);
                 size_t targetLength = seqDbr->getSeqLen(targetId);
+                // align the queued targets once they fill the lanes, within a rep unless member checks wait
+                if (memberChecks.isMemberCheckDeferred == false && swipeTargets.targetKeys.size() >= SwipeExtender::LANES * SwipeExtender::LANES) {
+                    alignPendingResults(false);
+                    for (size_t p = 0; p < swipePairs.size(); p++) {
+                        if (swipePairs[p].repKey == queryKey) {
+                            clusterResult.memberIds.push_back(getSeqId(swipePairs[p].memberKey));
+                            if (includeAlignFiles) {
+                                appendAlignmentResult(swipeAln, alnLineBuffer.data(), swipeResults[p], par.addBacktrace);
+                            }
+                        }
+                    }
+                }
                 target.mapSequence(targetId, targetKey, targetSequence, targetLength);
                 unsigned short diagonal = targetsWithDiagonal[targetIdx].second;
                 bool isAccepted = alignTarget(par, blockAligner, blockAlignerInitialized, query, target, scoring.scorePerColThreshold, diagonal, assignedCluster, targetId,
-                                              includeAlignFiles ? &targetResult : NULL, isTargetSwipeEnabled ? &swipeTargets : NULL, swipeSeeds);
+                                              includeAlignFiles ? &targetResult : NULL, isSwipeEnabled ? &swipeTargets : NULL, swipeSeeds);
                 if (isAccepted && memberChecks.isMemberCheckDeferred) {
                     acceptedTargets.push_back(std::make_pair(targetId, diagonal));
+                    if (includeAlignFiles) {
+                        acceptedTargetAln.emplace_back();
+                        appendAlignmentResult(acceptedTargetAln.back(), alnLineBuffer.data(), targetResult, par.addBacktrace);
+                    }
                 } else if (isAccepted && cluDbr != NULL) {
                     isAccepted = alignTargetMembers(par, blockAligner, matcher, matcherInitialized, query, element, cluDbr, cluSeqDbr, targetKey, targetId,
                                                     diagonal, swMode, threadIdx, includeAlignFiles ? &pendingMemberAln : NULL, alnLineBuffer.data(), memberChecks);
                 }
                 if (isAccepted) {
-                    if (includeAlignFiles) {
+                    if (includeAlignFiles && memberChecks.isMemberCheckDeferred == false) {
                         appendAlignmentResult(alnResultBuffer, alnLineBuffer.data(), targetResult, par.addBacktrace);
                         alnResultBuffer += pendingMemberAln;
                     }
@@ -1343,7 +1393,9 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
             }
 
             if (includeAlignFiles) {
-                alnWriter->writeData(alnResultBuffer.c_str(), alnResultBuffer.length(), queryKey, threadIdx);
+                alnResultBuffer += swipeAln;
+                swipeAln.clear();
+                pendingAln.push_back(alnResultBuffer);
             }
             pendingResults.push_back(std::move(clusterResult));
             acceptedTargetOffsets.push_back(acceptedTargets.size());

@@ -85,7 +85,7 @@ static int getStorageMaxInflightRequests(StorageKind storage, int maxIoThreads) 
     }
 }
 
-BatchReader::BatchReader(int maxIoThreads, int fdToDetectStorage) : nextSplitReadRequest(0), readError(0), readErrorFileName(NULL) {
+BatchReader::BatchReader(int maxIoThreads, int fdToDetectStorage) : nextSplitReadRequest(0), readError(0), readErrorFileName(NULL), waitSeconds(0) {
     storage = getStorageKind(fdToDetectStorage);
     maxInflightRequests = std::max(1, std::min(getStorageMaxInflightRequests(storage, maxIoThreads), maxIoThreads));
 #ifdef HAVE_IO_URING
@@ -93,6 +93,8 @@ BatchReader::BatchReader(int maxIoThreads, int fdToDetectStorage) : nextSplitRea
     isRingWorkerCountLimited = false;
     inflightReadRequestCount = 0;
     inflightReadLimit = MIN_RING_DEPTH;
+    failedReadError = 0;
+    failedReadFileName = NULL;
     io_uring_params params;
     memset(&params, 0, sizeof(params));
     int fd = syscall(__NR_io_uring_setup, MAX_RING_DEPTH, &params);
@@ -162,6 +164,7 @@ void BatchReader::readSync(const std::vector<ReadRequest> &requests) {
 }
 
 void BatchReader::waitAsyncRead() {
+    Timer waitTimer;
 #ifdef HAVE_IO_URING
     if (ringThread.joinable()) {
         ringThread.join();
@@ -175,6 +178,7 @@ void BatchReader::waitAsyncRead() {
         preadThreads[i].join();
     }
     preadThreads.clear();
+    waitSeconds += waitTimer.getTimediff();
     if (readError != 0) {
         Debug(Debug::ERROR) << "Cannot read " << readErrorFileName << ": " << (readError > 0 ? strerror(readError) : "unexpected end of file") << "\n";
         EXIT(EXIT_FAILURE);
@@ -274,9 +278,30 @@ bool BatchReader::retryRead(const ReadRequest &request, int &error) {
 #ifdef HAVE_IO_URING
 void BatchReader::readWithRing(bool waitForAll) {
     size_t pageSize = Util::getPageSize();
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    size_t retriedReadRequestEnd = 0;
+    size_t retriedReadRequestCount = 0;
     do {
+        // retry the failed reads together once the ring is empty, ahead of the other reads
+        if (readError == 0 && inflightReadRequestCount == 0 && failedReadRequests.empty() == false) {
+            if (FileUtil::waitBeforeRetry(failedReadFileName, (failedReadError > 0) ? strerror(failedReadError) : "unexpected end of file", failedSince, attempts) == false) {
+                readError = failedReadError;
+                readErrorFileName = failedReadFileName;
+            } else if (attempts > 1 && FileUtil::isTransientError(failedReadError)) {
+                for (size_t i = 0; i < failedReadRequests.size(); i++) {
+                    if (i == 0 || failedReadRequests[i].fileToRead != failedReadRequests[i - 1].fileToRead) {
+                        FileUtil::reopenFile(failedReadRequests[i].fileToRead, failedReadRequests[i].fileName);
+                    }
+                }
+            }
+            splitReadRequests.insert(splitReadRequests.begin() + nextSplitReadRequest, failedReadRequests.begin(), failedReadRequests.end());
+            retriedReadRequestEnd = std::max(retriedReadRequestEnd, nextSplitReadRequest) + failedReadRequests.size();
+            retriedReadRequestCount = retriedReadRequestEnd - nextSplitReadRequest;
+            failedReadRequests.clear();
+        }
         unsigned int tail = *sqTail;
-        for (; readError == 0 && nextSplitReadRequest < splitReadRequests.size() && inflightReadRequestCount < inflightReadLimit; nextSplitReadRequest++, inflightReadRequestCount++, tail++) {
+        for (; readError == 0 && failedReadRequests.empty() && nextSplitReadRequest < splitReadRequests.size() && inflightReadRequestCount < inflightReadLimit; nextSplitReadRequest++, inflightReadRequestCount++, tail++) {
             io_uring_sqe &sqe = sqes[tail & sqMask];
             memset(&sqe, 0, sizeof(sqe));
             sqe.opcode = IORING_OP_READ;
@@ -284,14 +309,16 @@ void BatchReader::readWithRing(bool waitForAll) {
             sqe.off = splitReadRequests[nextSplitReadRequest].fileOffset;
             sqe.addr = (unsigned long) splitReadRequests[nextSplitReadRequest].destination;
             sqe.len = splitReadRequests[nextSplitReadRequest].bytesToRead;
-            sqe.flags = (splitReadRequests[nextSplitReadRequest].bytesToRead == MAX_READ_REQUEST_SIZE) ? IOSQE_ASYNC : 0;
+            // no inline nowait try on parallel file systems (LU-15399), reads run in the capped workers
+            sqe.flags = (storage == STORAGE_PARALLEL_FS || splitReadRequests[nextSplitReadRequest].bytesToRead == MAX_READ_REQUEST_SIZE) ? IOSQE_ASYNC : 0;
             sqe.user_data = nextSplitReadRequest;
         }
         __atomic_store_n(sqTail, tail, __ATOMIC_RELEASE);
         unsigned int toSubmit = tail - __atomic_load_n(sqHead, __ATOMIC_RELAXED);
         unsigned int toWait = (waitForAll && inflightReadRequestCount > 0) ? 1 : 0;
-        if (syscall(__NR_io_uring_enter, ringFd, toSubmit, toWait, IORING_ENTER_GETEVENTS, NULL, 0) < 0 && errno != EAGAIN && errno != EINTR) {
-            Debug(Debug::ERROR) << "Cannot read with io_uring: " << strerror(errno) << "\n";
+        if (syscall(__NR_io_uring_enter, ringFd, toSubmit, toWait, IORING_ENTER_GETEVENTS, NULL, 0) < 0 && errno != EAGAIN && errno != EINTR && errno != EBUSY) {
+            int error = errno;
+            Debug(Debug::ERROR) << "Cannot read with io_uring: " << strerror(error) << "\n";
             EXIT(EXIT_FAILURE);
         }
         unsigned int head = *cqHead;
@@ -304,11 +331,23 @@ void BatchReader::readWithRing(bool waitForAll) {
             }
             if (cqe.res < static_cast<int>(std::min(pageSize, rest.minBytesToRead))) {
                 int error = (cqe.res < 0) ? -cqe.res : -1;
-                if (readError == 0 && retryRead(rest, error) == false) {
-                    readError = error;
-                    readErrorFileName = rest.fileName;
+                if (error > 0 && FileUtil::isTransientError(error) == false) {
+                    if (readError == 0) {
+                        readError = error;
+                        readErrorFileName = rest.fileName;
+                    }
+                    continue;
                 }
+                if (failedReadRequests.empty() || error > 0) {
+                    failedReadError = error;
+                    failedReadFileName = rest.fileName;
+                }
+                failedReadRequests.push_back(rest);
                 continue;
+            }
+            if (cqe.user_data < retriedReadRequestEnd && --retriedReadRequestCount == 0) {
+                failedSince = 0;
+                attempts = 0;
             }
             if (static_cast<size_t>(cqe.res) < rest.minBytesToRead) {
                 size_t done = cqe.res - cqe.res % pageSize;
@@ -320,7 +359,7 @@ void BatchReader::readWithRing(bool waitForAll) {
             }
         }
         __atomic_store_n(cqHead, head, __ATOMIC_RELEASE);
-    } while (waitForAll && (inflightReadRequestCount > 0 || (readError == 0 && nextSplitReadRequest < splitReadRequests.size())));
+    } while (waitForAll && (inflightReadRequestCount > 0 || (readError == 0 && (nextSplitReadRequest < splitReadRequests.size() || failedReadRequests.empty() == false))));
 }
 #endif
 
@@ -330,7 +369,7 @@ const size_t BatchWriter::BUFFER_SIZE;
 
 BatchWriter::BatchWriter(size_t memorySize, int maxIoThreads, int fdToDetectStorage)
     : bufferSize(std::min(BUFFER_SIZE, std::max((size_t) 1, memorySize / 3))), currentBuffer(NULL), busyBufferCount(0), isClosing(false),
-      writtenBytes(0), reportSeconds(0), isReporting(false) {
+      writtenBytes(0), reportSeconds(0), isReporting(false), waitingCount(0), waitSeconds(0) {
     // each thread has a join buffer, threads take at most half
     size_t threads = std::max((size_t) 1, std::min((size_t) std::min(getStorageMaxInflightRequests(getStorageKind(fdToDetectStorage), maxIoThreads), maxIoThreads), memorySize / bufferSize / 2));
     size_t bufferCount = std::max((size_t) 2, memorySize / bufferSize - std::min(memorySize / bufferSize, threads));
@@ -420,11 +459,17 @@ void BatchWriter::setReport(const std::function<void(size_t)> &report, double re
 }
 
 void BatchWriter::wait(std::unique_lock<std::mutex> &lock) {
+    if (waitingCount++ == 0) {
+        waitTimer.reset();
+    }
     if (report) {
         freeCondition.wait_for(lock, std::chrono::duration<double>(reportSeconds));
         reportIfDue(lock, false);
     } else {
         freeCondition.wait(lock);
+    }
+    if (--waitingCount == 0) {
+        waitSeconds += waitTimer.getTimediff();
     }
 }
 

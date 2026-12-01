@@ -13,6 +13,7 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <set>
 #include <stdio.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -115,7 +116,7 @@ bool FileUtil::hasFailedTooLong(time_t &failedSince, unsigned int &attempts) {
     if (attempts++ == 0) {
         failedSince = now;
     }
-    return attempts >= 100 && now - failedSince >= 60;
+    return attempts >= 100 && now - failedSince >= 300;
 }
 
 bool FileUtil::waitBeforeRetry(const char *file, const char *error, time_t &failedSince, unsigned int &attempts) {
@@ -134,6 +135,10 @@ bool FileUtil::waitBeforeRetry(const char *file, const char *error, time_t &fail
 bool FileUtil::canRetryRead(const std::string &file, int error, time_t &failedSince, unsigned int &attempts) {
     bool isCachedMissing = error == ENOENT && FileUtil::needsDirectoryRefresh(file);
     return (FileUtil::isTransientError(error) || isCachedMissing) && FileUtil::waitBeforeRetry(file.c_str(), strerror(error), failedSince, attempts);
+}
+
+bool FileUtil::canRetryWrite(const std::string &file, int error, time_t &failedSince, unsigned int &attempts) {
+    return (error == EAGAIN || FileUtil::isTransientError(error)) && FileUtil::waitBeforeRetry(file.c_str(), strerror(error), failedSince, attempts);
 }
 
 // NFS caches a missing name for up to 60 s
@@ -183,20 +188,19 @@ int FileUtil::openSharedFd(const std::string &file, int flags, size_t *size) {
     unsigned int attempts = 0;
     for (;;) {
         int fd = openListedFile(file, flags | O_CLOEXEC);
-        if (fd >= 0) {
-            struct stat sb;
+        struct stat sb;
+        if (fd >= 0 && (size == NULL || fstat(fd, &sb) == 0)) {
             if (size != NULL) {
-                if (fstat(fd, &sb) != 0) {
-                    Debug(Debug::ERROR) << "Cannot read " << file << "\n";
-                    EXIT(EXIT_FAILURE);
-                }
                 *size = sb.st_size;
             }
             return fd;
         }
         int openError = errno;
+        if (fd >= 0) {
+            close(fd);
+        }
         if (canRetryRead(file, openError, failedSince, attempts) == false) {
-            Debug(Debug::ERROR) << "Cannot open " << file << ": " << strerror(openError) << "\n";
+            Debug(Debug::ERROR) << "Cannot " << ((fd < 0) ? "open " : "read ") << file << ": " << strerror(openError) << "\n";
             EXIT(EXIT_FAILURE);
         }
     }
@@ -307,7 +311,7 @@ size_t FileUtil::tryPwriteAll(int fd, const char *data, size_t size, size_t offs
             continue;
         }
         if (count <= 0) {
-            writeError = (count < 0) ? errno : 0;
+            writeError = (count < 0) ? errno : EIO;
             return done;
         }
         done += count;
@@ -316,18 +320,38 @@ size_t FileUtil::tryPwriteAll(int fd, const char *data, size_t size, size_t offs
     return size;
 }
 
+void FileUtil::pwriteSynced(int &fd, const std::string &file, int flags, const char *data, size_t size, size_t offset) {
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    for (;;) {
+        if (fd < 0) {
+            fd = openSharedFd(file, flags);
+        }
+        int error;
+        if (tryPwriteAll(fd, data, size, offset, error) == size && fsync(fd) != 0) {
+            error = errno;
+        }
+        if (error == 0) {
+            return;
+        }
+        close(fd);
+        fd = -1;
+        if (canRetryWrite(file, error, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot write " << file << ": " << strerror(error) << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+    }
+}
+
 void FileUtil::pwriteAll(int fd, const char *fileName, const char *data, size_t size, size_t offset) {
     time_t failedSince = 0;
     unsigned int attempts = 0;
     int writeError;
     for (size_t done = tryPwriteAll(fd, data, size, offset, writeError); done < size;) {
-        // no retry on EIO, NFS may have lost written back data
-        if ((writeError != EAGAIN && writeError != ESTALE) || waitBeforeRetry(fileName, strerror(writeError), failedSince, attempts) == false) {
-            Debug(Debug::ERROR) << "Cannot write " << fileName << " at offset " << offset + done << ": " << (writeError == 0 ? "no bytes written" : strerror(writeError)) << "\n";
+        // EIO and ESTALE may have lost written data
+        if (writeError != EAGAIN || waitBeforeRetry(fileName, strerror(writeError), failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot write " << fileName << " at offset " << offset + done << ": " << strerror(writeError) << "\n";
             EXIT(EXIT_FAILURE);
-        }
-        if (attempts > 1 && writeError == ESTALE) {
-            reopenFile(fd, fileName);
         }
         size_t count = tryPwriteAll(fd, data + done, size - done, offset + done, writeError);
         attempts = (count > 0) ? 0 : attempts;
@@ -335,27 +359,41 @@ void FileUtil::pwriteAll(int fd, const char *fileName, const char *data, size_t 
     }
 }
 
-void FileUtil::punchHole(int fd, size_t offset, size_t size) {
+void FileUtil::punchHole(int fd, const std::string &fileName, size_t offset, size_t size) {
 #ifdef FALLOC_FL_PUNCH_HOLE
     static std::atomic<bool> warned(false);
+    static std::mutex refusedMutex;
+    static std::set<std::string> refusedDirectories;
+    std::string directory = dirName(fileName);
+    {
+        std::lock_guard<std::mutex> lock(refusedMutex);
+        if (refusedDirectories.find(directory) != refusedDirectories.end()) {
+            return;
+        }
+    }
     if (size == 0 || fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, size) == 0) {
         return;
     }
     int error = errno;
+    // EIO or EINTR may pass next time
+    if (error == EOPNOTSUPP) {
+        std::lock_guard<std::mutex> lock(refusedMutex);
+        refusedDirectories.insert(directory);
+    }
     if (warned.exchange(true) == false) {
         Debug(Debug::WARNING) << "The file system cannot free the parts of temporary files that the nodes have read (" << strerror(error) << "). "
                               << "Each temporary file keeps its full size until its step deletes it, so the run needs more free temporary disk\n";
     }
 #else
-    (void) fd; (void) offset; (void) size;
+    (void) fd; (void) fileName; (void) offset; (void) size;
 #endif
 }
 
-void FileUtil::punchWholeBlocks(int fd, size_t offset, size_t size) {
+void FileUtil::punchWholeBlocks(int fd, const std::string &fileName, size_t offset, size_t size) {
     size_t start = (offset + PUNCH_HOLE_ALIGNMENT - 1) / PUNCH_HOLE_ALIGNMENT * PUNCH_HOLE_ALIGNMENT;
     size_t end = (offset + size) / PUNCH_HOLE_ALIGNMENT * PUNCH_HOLE_ALIGNMENT;
     if (end > start) {
-        punchHole(fd, start, end - start);
+        punchHole(fd, fileName, start, end - start);
     }
 }
 
@@ -380,47 +418,94 @@ void FileUtil::writeFile(const std::string &pathToFile, const unsigned char *dat
 
 void FileUtil::publishFile(const std::string &file, const std::string &content) {
     std::string tmpFile = file + ".tmp";
-    FILE *handle = openAndDelete(tmpFile.c_str(), "w");
-    if (fwrite(content.c_str(), sizeof(char), content.size(), handle) != content.size()) {
-        Debug(Debug::ERROR) << "Cannot write " << tmpFile << "\n";
-        EXIT(EXIT_FAILURE);
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    for (;;) {
+        int fd = openSharedFd(tmpFile, O_WRONLY | O_CREAT | O_TRUNC);
+        int error;
+        if (tryPwriteAll(fd, content.data(), content.size(), 0, error) == content.size() && fsync(fd) != 0) {
+            error = errno;
+        }
+        if (close(fd) != 0 && error == 0) {
+            error = errno;
+        }
+        if (error == 0 && rename(tmpFile.c_str(), file.c_str()) != 0) {
+            error = errno;
+        }
+        if (error == 0) {
+            return;
+        }
+        if (canRetryWrite(file, error, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot write " << file << ": " << strerror(error) << "\n";
+            EXIT(EXIT_FAILURE);
+        }
     }
-    if (fflush(handle) != 0 || fsync(fileno(handle)) != 0) {
-        Debug(Debug::ERROR) << "Cannot flush " << tmpFile << "\n";
-        EXIT(EXIT_FAILURE);
+}
+
+static StorageKind getDirectoryStorageKind(const std::string &file) {
+    static std::mutex directoriesMutex;
+    static std::map<std::string, StorageKind> directories;
+    std::string directory = FileUtil::dirName(file);
+    std::lock_guard<std::mutex> lock(directoriesMutex);
+    std::map<std::string, StorageKind>::const_iterator it = directories.find(directory);
+    if (it != directories.end()) {
+        return it->second;
     }
-    if (fclose(handle) != 0) {
-        Debug(Debug::ERROR) << "Cannot close " << tmpFile << "\n";
-        EXIT(EXIT_FAILURE);
+    StorageKind storage = STORAGE_UNKNOWN;
+#ifdef __linux__
+    int fd = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return STORAGE_UNKNOWN;
     }
-    if (rename(tmpFile.c_str(), file.c_str()) != 0) {
-        Debug(Debug::ERROR) << "Cannot rename " << tmpFile << " to " << file << "\n";
-        EXIT(EXIT_FAILURE);
-    }
+    storage = getStorageKind(fd);
+    close(fd);
+#endif
+    directories[directory] = storage;
+    return storage;
 }
 
 // NFS caches missing names, unknown storage counts as NFS
 bool FileUtil::needsDirectoryRefresh(const std::string &file) {
-    static std::mutex directoriesMutex;
-    static std::map<std::string, bool> directories;
-    std::string directory = dirName(file);
-    std::lock_guard<std::mutex> lock(directoriesMutex);
-    std::map<std::string, bool>::const_iterator it = directories.find(directory);
-    if (it != directories.end()) {
-        return it->second;
+    StorageKind storage = getDirectoryStorageKind(file);
+    return storage == STORAGE_NFS || storage == STORAGE_UNKNOWN;
+}
+
+// Lustre and GPFS drop the unsynced pages of a node they evict, NFS reports write errors at close
+static bool needsSyncBeforeClose(const std::string &file) {
+    StorageKind storage = getDirectoryStorageKind(file);
+    return storage == STORAGE_PARALLEL_FS || storage == STORAGE_UNKNOWN;
+}
+
+int FileUtil::tryCloseSharedFile(FILE *file, const std::string &fileName) {
+    int error = (fflush(file) != 0 || (needsSyncBeforeClose(fileName) && fsync(fileno(file)) != 0)) ? errno : 0;
+    if (fclose(file) != 0 && error == 0) {
+        error = errno;
     }
-    bool needsRefresh = true;
-#ifdef __linux__
-    int fd = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) {
-        return true;
+    return error;
+}
+
+void FileUtil::closeSharedFile(FILE *file, const std::string &fileName) {
+    int error = tryCloseSharedFile(file, fileName);
+    if (error != 0) {
+        Debug(Debug::ERROR) << "Cannot close " << fileName << ": " << strerror(error) << "\n";
+        EXIT(EXIT_FAILURE);
     }
-    StorageKind storage = getStorageKind(fd);
-    close(fd);
-    needsRefresh = storage == STORAGE_NFS || storage == STORAGE_UNKNOWN;
-#endif
-    directories[directory] = needsRefresh;
-    return needsRefresh;
+}
+
+int FileUtil::tryCloseSharedFd(int fd, const std::string &fileName) {
+    int error = (needsSyncBeforeClose(fileName) && fsync(fd) != 0) ? errno : 0;
+    if (close(fd) != 0 && error == 0) {
+        error = errno;
+    }
+    return error;
+}
+
+void FileUtil::closeSharedFd(int fd, const std::string &fileName) {
+    int error = tryCloseSharedFd(fd, fileName);
+    if (error != 0) {
+        Debug(Debug::ERROR) << "Cannot close " << fileName << ": " << strerror(error) << "\n";
+        EXIT(EXIT_FAILURE);
+    }
 }
 
 // opening a directory makes NFS look up missing names again
@@ -680,9 +765,14 @@ void FileUtil::remove(const char * file ) {
 }
 
 void FileUtil::removeSharedFile(const std::string &file) {
-    if (std::remove(file.c_str()) != 0 && errno != ENOENT) {
-        Debug(Debug::ERROR) << "Could not delete " << file << "!\n";
-        EXIT(EXIT_FAILURE);
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    while (std::remove(file.c_str()) != 0 && errno != ENOENT) {
+        int removeError = errno;
+        if (canRetryRead(file, removeError, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Could not delete " << file << "!\n";
+            EXIT(EXIT_FAILURE);
+        }
     }
 }
 
@@ -776,13 +866,15 @@ void FileUtil::fixRlimitNoFile() {
         increasedRlimitNoFile = true;
         struct rlimit limit;
         if (getrlimit(RLIMIT_NOFILE, &limit) != 0) {
-            Debug(Debug::WARNING) << "Could not increase maximum number of open files (getrlimit " << errno << "). Use ulimit manually\n";
+            int error = errno;
+            Debug(Debug::WARNING) << "Could not increase maximum number of open files (getrlimit " << error << "). Use ulimit manually\n";
             return;
         }
         limit.rlim_cur = std::min(std::max((rlim_t)8192, limit.rlim_cur), limit.rlim_max);
         limit.rlim_max = std::min(RLIM_INFINITY, limit.rlim_max);
         if (setrlimit(RLIMIT_NOFILE, &limit) != 0) {
-            Debug(Debug::WARNING) << "Could not increase maximum number of open files (setrlimit " << errno << "). Use ulimit manually\n";
+            int error = errno;
+            Debug(Debug::WARNING) << "Could not increase maximum number of open files (setrlimit " << error << "). Use ulimit manually\n";
         }
     }
 }
@@ -790,7 +882,8 @@ void FileUtil::fixRlimitNoFile() {
 void FileUtil::checkRlimitNoFile(size_t minOpenFiles) {
     struct rlimit limit;
     if (getrlimit(RLIMIT_NOFILE, &limit) != 0) {
-        Debug(Debug::WARNING) << "Could not check maximum number of open files (getrlimit " << errno << "). Use ulimit -n " << minOpenFiles << " manually\n";
+        int error = errno;
+        Debug(Debug::WARNING) << "Could not check maximum number of open files (getrlimit " << error << "). Use ulimit -n " << minOpenFiles << " manually\n";
         return;
     }
     struct rlimit raised = { (rlim_t) minOpenFiles, limit.rlim_max };
@@ -824,7 +917,7 @@ int FileUtil::copyRange(int sourceFd, const char *sourceName, int copyFd, char *
     preadAll(sourceFd, sourceName, buffer, bytes, offset);
     int writeError;
     if (tryPwriteAll(copyFd, buffer, bytes, offset, writeError) < bytes) {
-        return (writeError != 0) ? writeError : EIO;
+        return writeError;
     }
     return 0;
 }
@@ -894,7 +987,7 @@ std::string FileUtil::copyToLocalDir(const std::string &db, const std::string &l
             MMseqsNode::addPhaseValue(copyEnd, "Local tmp", "cannot reserve " + copies[firstCopy + chunks[chunkCount].first] + " at offset " + SSTR(chunks[chunkCount].second) + ": " + strerror(reserveError)
                                       + ", the copy ends there");
             MMseqsNode::printPhaseValues(copyEnd);
-            punchHole(fd, chunks[chunkCount].second, chunkBytes[chunkCount]);
+            punchHole(fd, copies[firstCopy + chunks[chunkCount].first], chunks[chunkCount].second, chunkBytes[chunkCount]);
             break;
         }
 #endif

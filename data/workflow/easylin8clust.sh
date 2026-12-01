@@ -1,4 +1,6 @@
 #!/bin/sh -e
+# read the whole script before running it, it lives in the shared tmp folder
+{
 fail() {
     echo "Error: $1"
     exit 1
@@ -34,7 +36,7 @@ fi
 # a killed step can leave some node files, mark finished steps
 if notExists "${TMP_PATH}/createtsv.done"; then
     echo "Step 3 of 4: write the cluster table (createtsv)"
-    removeFiles "${RESULTS}_cluster.tsv".* "${TMP_PATH}/clu_tsv"*
+    removeFiles "${RESULTS}_cluster.tsv".[0-9] "${RESULTS}_cluster.tsv".[0-9][0-9] "${RESULTS}_cluster.tsv".[0-9][0-9][0-9] "${TMP_PATH}/clu_tsv"*
     # shellcheck disable=SC2086
     $RUNNER "$MMSEQS" createtsv "${TMP_PATH}/input" "${TMP_PATH}/input" "${TMP_PATH}/clu" "${RESULTS}_cluster.tsv" ${CREATETSV_PAR} \
         || fail "createtsv died"
@@ -43,7 +45,7 @@ fi
 
 if notExists "${TMP_PATH}/result2flat.done"; then
     echo "Step 4 of 4: write the representative sequences (result2flat)"
-    removeFiles "${RESULTS}_rep_seq.fasta".* "${TMP_PATH}/clu_fasta"*
+    removeFiles "${RESULTS}_rep_seq.fasta".[0-9] "${RESULTS}_rep_seq.fasta".[0-9][0-9] "${RESULTS}_rep_seq.fasta".[0-9][0-9][0-9] "${TMP_PATH}/clu_fasta"*
     # shellcheck disable=SC2086
     $RUNNER "$MMSEQS" result2flat "${TMP_PATH}/input" "${TMP_PATH}/input" "${TMP_PATH}/clu" "${RESULTS}_rep_seq.fasta" ${RESULT2FLAT_PAR} \
         || fail "result2flat died"
@@ -63,3 +65,4 @@ if [ -n "${REMOVE_TMP}" ]; then
     find "${TMP_PATH}/clu_tmp" ! -type d ! -name '*.nodes.log' -exec rm -f {} +
     rm -f "${TMP_PATH}/easylin8clust.sh"
 fi
+}

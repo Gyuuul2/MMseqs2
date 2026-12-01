@@ -1,3 +1,7 @@
+// include xxhash early to avoid incompatibilites with SIMDe
+#define XXH_INLINE_ALL
+#include "xxhash.h"
+
 #include "MMseqsNode.h"
 #include "Debug.h"
 #include "FileUtil.h"
@@ -77,50 +81,49 @@ void MMseqsNode::init() {
 // poll on an empty file, NFS caches missing names
 static std::string readPolledFile(const std::string &file) {
     int flags = FileUtil::needsDirectoryRefresh(file) ? (O_RDONLY | O_CREAT) : O_RDONLY;
-    int fd = FileUtil::openFile(file, flags);
-    int openError = (fd < 0) ? errno : 0;
-    time_t start = time(NULL);
-    for (unsigned int polls = 0; openError == ENOENT && (flags & O_CREAT) != 0; polls++) {
-        if (time(NULL) - start >= 60) {
-            Debug(Debug::ERROR) << "Cannot open " << file << ": " << strerror(openError) << ". Its directory must be shared by all nodes\n";
-            EXIT(EXIT_FAILURE);
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    for (;;) {
+        int fd = FileUtil::openFile(file, flags);
+        int error = (fd < 0) ? errno : 0;
+        time_t start = time(NULL);
+        for (unsigned int polls = 0; error == ENOENT && (flags & O_CREAT) != 0; polls++) {
+            if (time(NULL) - start >= 60) {
+                Debug(Debug::ERROR) << "Cannot open " << file << ": " << strerror(error) << ". Its directory must be shared by all nodes\n";
+                EXIT(EXIT_FAILURE);
+            }
+            FileUtil::sleepBeforePoll(polls, 7);
+            FileUtil::refreshDirectory(file);
+            fd = FileUtil::openFile(file, flags);
+            error = (fd < 0) ? errno : 0;
         }
-        FileUtil::sleepBeforePoll(polls, 7);
-        FileUtil::refreshDirectory(file);
-        fd = FileUtil::openFile(file, flags);
-        openError = (fd < 0) ? errno : 0;
-    }
-    // ESTALE or EIO right after a rename, poll again
-    if (fd < 0) {
-        if (FileUtil::isTransientError(openError) || openError == ENOENT) {
+        if (error == ENOENT) {
             return std::string();
         }
-        Debug(Debug::ERROR) << "Cannot open " << file << ": " << strerror(openError) << "\n";
-        EXIT(EXIT_FAILURE);
-    }
 
-    struct stat sb;
-    bool isStale = false;
-    if (fstat(fd, &sb) != 0) {
-        int statError = errno;
-        isStale = FileUtil::isTransientError(statError);
-        if (isStale == false) {
-            Debug(Debug::ERROR) << "Cannot read " << file << ": " << strerror(statError) << "\n";
+        std::string content;
+        if (fd >= 0) {
+            struct stat sb;
+            if (fstat(fd, &sb) == 0) {
+                content.resize(sb.st_size);
+                // a short read is a replaced file, poll again
+                if (FileUtil::tryPreadAll(fd, &content[0], content.size(), 0, error) < content.size()) {
+                    content.clear();
+                }
+            } else {
+                error = errno;
+            }
+            close(fd);
+        }
+        if (error == 0) {
+            return content;
+        }
+        // ESTALE or EIO right after a rename, the first retry is at once
+        if (FileUtil::canRetryRead(file, error, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot " << ((fd < 0) ? "open " : "read ") << file << ": " << strerror(error) << "\n";
             EXIT(EXIT_FAILURE);
         }
     }
-
-    std::string content(isStale ? 0 : sb.st_size, '\0');
-    int readError;
-    if (FileUtil::tryPreadAll(fd, &content[0], content.size(), 0, readError) < content.size()) {
-        if (readError != 0 && FileUtil::isTransientError(readError) == false) {
-            Debug(Debug::ERROR) << "Cannot read " << file << ": " << strerror(readError) << "\n";
-            EXIT(EXIT_FAILURE);
-        }
-        isStale = true;
-    }
-    close(fd);
-    return isStale ? std::string() : content;
 }
 
 static const size_t WAIT_WARNING_SECONDS = 600;
@@ -226,23 +229,47 @@ void MMseqsNode::publishLog(FILE *file, const std::string &log, PolledFile &prog
     progress.publish(SSTR(key) + "\t" + SSTR(size) + "\n");
 }
 
-bool MMseqsNode::readLogProgress(PolledFile &progress, size_t &key, size_t &size) {
+MMseqsNode::LogChecksum::LogChecksum() : state(XXH64_createState()), publishedSize(0), publishedChecksum(0) {
+    Util::checkAllocation(state, "Can not allocate log checksum memory");
+    XXH64_reset(static_cast<XXH64_state_t *>(state), getExchangeFileMagic());
+}
+
+MMseqsNode::LogChecksum::~LogChecksum() {
+    XXH64_freeState(static_cast<XXH64_state_t *>(state));
+}
+
+void MMseqsNode::publishLog(int &fd, const std::string &log, PolledFile &progress, size_t key, const char *data, size_t size, size_t offset, LogChecksum *checksum) {
+    FileUtil::pwriteSynced(fd, log, O_WRONLY, data, size, offset);
+    std::string record = SSTR(key) + "\t" + SSTR(offset + size);
+    if (checksum != NULL) {
+        XXH64_update(static_cast<XXH64_state_t *>(checksum->state), data, size);
+        record += "\t" + SSTR(XXH64_digest(static_cast<XXH64_state_t *>(checksum->state)));
+    }
+    progress.publish(record + "\n");
+}
+
+bool MMseqsNode::readLogProgress(PolledFile &progress, size_t &key, size_t &size, LogChecksum *checksum) {
     std::string content;
     if (progress.read(content) == false) {
         return false;
     }
-    const char *columns[2];
-    if (Util::getWordsOfLine((char *) content.c_str(), columns, 2) < 2) {
+    const char *columns[3];
+    size_t columnCount = (checksum != NULL) ? 3 : 2;
+    if (Util::getWordsOfLine((char *) content.c_str(), columns, columnCount) < columnCount) {
         Debug(Debug::ERROR) << "Cannot read " << progress.file << "\n";
         EXIT(EXIT_FAILURE);
     }
     key = Util::fast_atoi<size_t>(columns[0]);
     size = Util::fast_atoi<size_t>(columns[1]);
+    if (checksum != NULL && size >= checksum->publishedSize) {
+        checksum->publishedSize = size;
+        checksum->publishedChecksum = Util::fast_atoi<uint64_t>(columns[2]);
+    }
     return true;
 }
 
 void MMseqsNode::waitForLog(const std::string &log, size_t &key, size_t &size) {
-    PolledFile progress(log + ".progress");
+    PolledFile progress(log + ".progress", true);
     WaitWarning warning;
     Timer waited;
     while (readLogProgress(progress, key, size) == false) {
@@ -251,7 +278,7 @@ void MMseqsNode::waitForLog(const std::string &log, size_t &key, size_t &size) {
     }
 }
 
-bool MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *data, bool wait) {
+bool MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *data, bool wait, LogChecksum *checksum) {
     size_t size = to - from;
     if (size == 0) {
         return true;
@@ -281,6 +308,15 @@ bool MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *d
             }
         }
         if (isRead) {
+            if (checksum != NULL) {
+                XXH64_state_t *state = static_cast<XXH64_state_t *>(checksum->state);
+                XXH64_update(state, data, size);
+                if (to == checksum->publishedSize && XXH64_digest(state) != checksum->publishedChecksum) {
+                    Debug(Debug::ERROR) << "Cannot read " << log << ": the first " << to << " bytes differ from their checksum\n"
+                                        << "Run the same command again to redo this step\n";
+                    EXIT(EXIT_FAILURE);
+                }
+            }
             return true;
         }
         if (wait == false) {
@@ -304,7 +340,7 @@ struct ExchangeFileHeader {
 };
 static_assert(sizeof(ExchangeFileHeader) == MMseqsNode::EXCHANGE_FILE_HEADER_BYTES, "Unexpected exchange file header layout");
 
-static uint64_t getExchangeFileMagic() {
+uint64_t MMseqsNode::getExchangeFileMagic() {
     uint64_t magic = 0x4d4d533258434831ULL;
     for (size_t i = 0; i < runId.size(); i++) {
         magic = (magic ^ static_cast<unsigned char>(runId[i])) * 1099511628211ULL;
@@ -312,12 +348,29 @@ static uint64_t getExchangeFileMagic() {
     return magic;
 }
 
-static uint64_t getRecordChecksum(const char *data, size_t size) {
-    uint64_t checksum = getExchangeFileMagic();
-    for (size_t i = 0; i < size; i++) {
-        checksum = (checksum ^ static_cast<unsigned char>(data[i])) * 1099511628211ULL;
+uint64_t MMseqsNode::getRecordChecksum(const char *data, size_t size) {
+    return XXH64(data, size, getExchangeFileMagic());
+}
+
+static std::string toHex(uint64_t value) {
+    char buffer[17];
+    snprintf(buffer, sizeof(buffer), "%016llx", static_cast<unsigned long long>(value));
+    return buffer;
+}
+
+void MMseqsNode::checkRegion(const char *data, size_t size, uint64_t checksum, const char *fileName, size_t fileOffset) {
+    uint64_t found = getRecordChecksum(data, size);
+    if (found != checksum) {
+        Debug(Debug::ERROR) << "Cannot read " << fileName << ": checksum " << toHex(found) << " of the " << size << " bytes at offset " << fileOffset << " expected " << toHex(checksum) << "\n"
+                            << "Run the same command again to redo this step\n";
+        EXIT(EXIT_FAILURE);
     }
-    return checksum;
+}
+
+std::string MMseqsNode::describeExchangeFile(size_t size, size_t observedSize, uint64_t fileNumber, uint64_t observedFileNumber, int error) {
+    return " (expected " + SSTR(size) + " bytes, observed " + (observedSize == SIZE_MAX ? std::string("unavailable") : SSTR(observedSize))
+           + " bytes; expected file number " + SSTR(fileNumber) + ", observed " + (observedFileNumber == UINT64_MAX ? std::string("unavailable") : SSTR(observedFileNumber))
+           + "; error " + SSTR(error) + ")\n";
 }
 
 MMseqsNode::PolledFile::~PolledFile() {
@@ -328,7 +381,7 @@ MMseqsNode::PolledFile::~PolledFile() {
 
 void MMseqsNode::PolledFile::decideMode() {
     if (isModeKnown == false) {
-        isOpenedPerRead = FileUtil::needsDirectoryRefresh(file);
+        isOpenedPerRead = isRenamedOnPublish || FileUtil::needsDirectoryRefresh(file);
         isModeKnown = true;
     }
 }
@@ -343,14 +396,7 @@ void MMseqsNode::PolledFile::publish(const std::string &content) {
         FileUtil::publishFile(file, record);
         return;
     }
-    if (fd < 0) {
-        fd = FileUtil::openSharedFd(file, O_WRONLY | O_CREAT);
-    }
-    FileUtil::pwriteAll(fd, file.c_str(), record.data(), record.size(), 0);
-    if (fsync(fd) != 0) {
-        Debug(Debug::ERROR) << "Cannot flush " << file << "\n";
-        EXIT(EXIT_FAILURE);
-    }
+    FileUtil::pwriteSynced(fd, file, O_WRONLY | O_CREAT, record.data(), record.size(), 0);
 }
 
 bool MMseqsNode::PolledFile::read(std::string &content) {
@@ -375,57 +421,115 @@ bool MMseqsNode::PolledFile::read(std::string &content) {
 }
 
 size_t MMseqsNode::PolledFile::read(char *data, size_t size, size_t offset) {
-    if (fd < 0) {
-        decideMode();
-        fd = FileUtil::openListedFile(file, O_RDONLY | O_CLOEXEC);
-        int openError = (fd < 0) ? errno : 0;
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    for (;;) {
         if (fd < 0) {
-            if (openError == ENOENT || FileUtil::isTransientError(openError)) {
+            decideMode();
+            fd = FileUtil::openListedFile(file, O_RDONLY | O_CLOEXEC);
+            int openError = (fd < 0) ? errno : 0;
+            if (openError == ENOENT) {
                 return 0;
             }
-            Debug(Debug::ERROR) << "Cannot open " << file << ": " << strerror(openError) << "\n";
+            if (fd < 0) {
+                if (FileUtil::canRetryRead(file, openError, failedSince, attempts)) {
+                    continue;
+                }
+                Debug(Debug::ERROR) << "Cannot open " << file << ": " << strerror(openError) << "\n";
+                EXIT(EXIT_FAILURE);
+            }
+        }
+        ssize_t readSize;
+        do {
+            readSize = pread(fd, data, size, offset);
+        } while (readSize < 0 && errno == EINTR);
+        int readError = (readSize < 0) ? errno : 0;
+        int closeError = 0;
+        if (isOpenedPerRead || readError != 0) {
+            closeError = (close(fd) != 0) ? errno : 0;
+            fd = -1;
+        }
+        if (closeError == EINTR) {
+            return 0;
+        }
+        int error = (readError != 0) ? readError : closeError;
+        if (error == 0) {
+            return static_cast<size_t>(readSize);
+        }
+        if (FileUtil::canRetryRead(file, error, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot read " << file << ": " << strerror(error) << "\n";
             EXIT(EXIT_FAILURE);
         }
     }
-    ssize_t readSize;
-    do {
-        readSize = pread(fd, data, size, offset);
-    } while (readSize < 0 && errno == EINTR);
-    int readError = (readSize < 0) ? errno : 0;
-    int closeError = 0;
-    if (isOpenedPerRead || readError != 0) {
-        closeError = (close(fd) != 0) ? errno : 0;
-        fd = -1;
-    }
-    if (FileUtil::isTransientError(readError) || FileUtil::isTransientError(closeError) || closeError == EINTR) {
-        return 0;
-    }
-    if (readError != 0 || closeError != 0) {
-        Debug(Debug::ERROR) << "Cannot read " << file << ": " << strerror(readError != 0 ? readError : closeError) << "\n";
-        EXIT(EXIT_FAILURE);
-    }
-    return static_cast<size_t>(readSize);
 }
 
-void MMseqsNode::publishExchangeFile(FILE *file, const std::string &fileName, size_t size, const std::string &indexFile, const std::vector<uint64_t> &line) {
-    if (fclose(file) != 0) {
-        Debug(Debug::ERROR) << "Cannot close " << fileName << "\n";
-        EXIT(EXIT_FAILURE);
+void MMseqsNode::checkExchangeFile(const std::string &fileName, size_t size, uint64_t exchangeFileNumber, const char *stage, bool mayRewrite) {
+    ExchangeFileHeader expected = { getExchangeFileMagic(), exchangeFileNumber };
+    for (int attempt = 0;; attempt++) {
+        size_t fileSize;
+        int fd = FileUtil::openSharedFd(fileName, O_RDONLY, &fileSize);
+        ExchangeFileHeader found = { 0, 0 };
+        int readError = 0;
+        if (FileUtil::tryPreadAll(fd, (char *) &found, sizeof(found), 0, readError) == sizeof(found) && (size == SIZE_MAX || fileSize == size) && found.magic == expected.magic
+            && found.exchangeFileNumber == expected.exchangeFileNumber) {
+            close(fd);
+            return;
+        }
+        std::string state = "found " + SSTR(fileSize) + " bytes, magic " + toHex(found.magic) + ", number " + SSTR(found.exchangeFileNumber) + " expected "
+                            + ((size == SIZE_MAX) ? std::string() : SSTR(size) + " bytes, ") + "magic " + toHex(expected.magic) + ", number " + SSTR(expected.exchangeFileNumber);
+        if (attempt > 0 || mayRewrite == false) {
+            Debug(Debug::ERROR) << "Cannot write the header of " << fileName << " " << stage << ": " << state << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+        Debug(Debug::WARNING) << "Cannot verify " << fileName << " " << stage << ": " << state << ". Writing its header again\n";
+        // a partial page write can zero the rest of the page
+        std::vector<char> page(std::max(sizeof(expected), std::min(Util::getPageSize(), fileSize)), 0);
+        FileUtil::preadAll(fd, fileName.c_str(), page.data(), std::min(page.size(), fileSize), 0);
+        close(fd);
+        memcpy(page.data(), &expected, sizeof(expected));
+        fd = FileUtil::openSharedFd(fileName, O_WRONLY);
+        FileUtil::pwriteAll(fd, fileName.c_str(), page.data(), page.size(), 0);
+        if (fsync(fd) != 0 || close(fd) != 0) {
+            int error = errno;
+            Debug(Debug::ERROR) << "Cannot flush " << fileName << ": " << strerror(error) << "\n";
+            EXIT(EXIT_FAILURE);
+        }
     }
-    addSentExchangeBytes(size, size);
-    // readers learn of the file from a run file
+}
+
+static void announceExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber, size_t size, const std::string &indexFile, const std::vector<uint64_t> &line,
+                                 bool mayRewrite) {
+    MMseqsNode::checkExchangeFile(fileName, size, exchangeFileNumber, "after closing it", mayRewrite);
+    MMseqsNode::addSentExchangeBytes(size, size);
+    // without an index file a barrier announces it
     if (indexFile.empty()) {
         return;
     }
     std::vector<uint64_t> words(line.begin(), line.end() - 1);
-    words.push_back(getExchangeFileMagic());
+    words.push_back(MMseqsNode::getExchangeFileMagic());
     size_t lineSize = words.size() * sizeof(uint64_t);
-    // no retry, readers find a line by its offset
-    int fd = FileUtil::openSharedFd(indexFile, O_WRONLY | O_APPEND);
-    if (write(fd, words.data(), lineSize) != static_cast<ssize_t>(lineSize) || close(fd) != 0) {
-        Debug(Debug::ERROR) << "Cannot write " << indexFile << "\n";
-        EXIT(EXIT_FAILURE);
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    for (;;) {
+        int fd = FileUtil::openSharedFd(indexFile, O_WRONLY);
+        int error;
+        FileUtil::tryPwriteAll(fd, (const char *) words.data(), lineSize, words[0] * lineSize, error);
+        int closeError = FileUtil::tryCloseSharedFd(fd, indexFile);
+        error = (error != 0) ? error : closeError;
+        if (error == 0) {
+            return;
+        }
+        if (FileUtil::canRetryWrite(indexFile, error, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot write " << indexFile << ": " << strerror(error) << "\n";
+            EXIT(EXIT_FAILURE);
+        }
     }
+}
+
+void MMseqsNode::publishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, size_t size, const std::string &indexFile, const std::vector<uint64_t> &line,
+                                     bool mayRewrite) {
+    FileUtil::closeSharedFile(file, fileName);
+    announceExchangeFile(fileName, exchangeFileNumber, size, indexFile, line, mayRewrite);
 }
 
 size_t MMseqsNode::readExchangeIndexLines(PolledFile &index, size_t firstLine, size_t lineWords, std::vector<uint64_t> &lines) {
@@ -435,6 +539,14 @@ size_t MMseqsNode::readExchangeIndexLines(PolledFile &index, size_t firstLine, s
     while ((lineCount + 1) * lineSize <= readSize && lines[lineCount * lineWords] == firstLine + lineCount
            && lines[(lineCount + 1) * lineWords - 1] == getExchangeFileMagic()) {
         lineCount++;
+    }
+    if (lineCount > 0 || (lineCount + 1) * lineSize > readSize) {
+        index.invalidLineAttempts = 0;
+    } else if (FileUtil::hasFailedTooLong(index.invalidLineSince, index.invalidLineAttempts)) {
+        Debug(Debug::ERROR) << "Cannot read " << index.file << ": line " << firstLine << " has number " << lines[0] << " and magic " << toHex(lines[lineWords - 1]) << " expected " << firstLine
+                            << " and " << toHex(getExchangeFileMagic()) << "\n"
+                            << "Run the same command again to redo this step\n";
+        EXIT(EXIT_FAILURE);
     }
     return lineCount;
 }
@@ -452,19 +564,49 @@ FILE *MMseqsNode::createExchangeFile(const std::string &fileName, uint64_t excha
 void MMseqsNode::writeExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber, const char *data, size_t size, const std::string &indexFile,
                                    const std::vector<uint64_t> &line, int threads) {
     FILE *file = FileUtil::openAndDelete(fileName.c_str(), "w");
+    int writeError = 0;
 #pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
-    for (size_t offset = 0; offset < size; offset += BatchReader::MAX_READ_REQUEST_SIZE) {
-        FileUtil::pwriteAll(fileno(file), fileName.c_str(), data + offset, std::min(BatchReader::MAX_READ_REQUEST_SIZE, size - offset), EXCHANGE_FILE_HEADER_BYTES + offset);
+    for (size_t offset = getExchangeHeadSize(size); offset < size; offset += BatchReader::MAX_READ_REQUEST_SIZE) {
+        size_t bytes = std::min(BatchReader::MAX_READ_REQUEST_SIZE, size - offset);
+        int chunkError;
+        if (FileUtil::tryPwriteAll(fileno(file), data + offset, bytes, EXCHANGE_FILE_HEADER_BYTES + offset, chunkError) < bytes) {
+#pragma omp atomic write
+            writeError = chunkError;
+        }
     }
-    finishExchangeFile(file, fileName, exchangeFileNumber, size, indexFile, line);
+    finishExchangeFile(file, fileName, exchangeFileNumber, data, size, indexFile, line, writeError);
 }
 
-void MMseqsNode::finishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, size_t size, const std::string &indexFile,
-                                    const std::vector<uint64_t> &line) {
-    // header last, a reader that sees it finds no hole
+size_t MMseqsNode::getExchangeHeadSize(size_t size) {
+    return std::min(size, Util::getPageSize() - EXCHANGE_FILE_HEADER_BYTES);
+}
+
+void MMseqsNode::finishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, const char *data, size_t size, const std::string &indexFile,
+                                    const std::vector<uint64_t> &line, int writeError) {
+    // header last with the rest of the first page, a reader that sees it finds no hole
     ExchangeFileHeader header = { getExchangeFileMagic(), exchangeFileNumber };
-    FileUtil::pwriteAll(fileno(file), fileName.c_str(), (const char *) &header, sizeof(header), 0);
-    publishExchangeFile(file, fileName, EXCHANGE_FILE_HEADER_BYTES + size, indexFile, line);
+    std::vector<char> page((const char *) &header, (const char *) &header + sizeof(header));
+    size_t headSize = getExchangeHeadSize(size);
+    page.insert(page.end(), data, data + headSize);
+    if (writeError == 0) {
+        FileUtil::tryPwriteAll(fileno(file), page.data(), page.size(), 0, writeError);
+    }
+    int closeError = FileUtil::tryCloseSharedFile(file, fileName);
+    writeError = (writeError != 0) ? writeError : closeError;
+    // the kernel may have dropped written pages, write all again from data
+    if (writeError != 0) {
+        time_t failedSince = 0;
+        unsigned int attempts = 0;
+        if (FileUtil::canRetryWrite(fileName, writeError, failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot write " << fileName << ": " << strerror(writeError) << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+        int fd = -1;
+        FileUtil::pwriteSynced(fd, fileName, O_WRONLY | O_CREAT | O_TRUNC, data + headSize, size - headSize, EXCHANGE_FILE_HEADER_BYTES + headSize);
+        FileUtil::pwriteSynced(fd, fileName, O_WRONLY, page.data(), page.size(), 0);
+        close(fd);
+    }
+    announceExchangeFile(fileName, exchangeFileNumber, EXCHANGE_FILE_HEADER_BYTES + size, indexFile, line, false);
 }
 
 int MMseqsNode::tryOpenExchangeFile(const std::string &file, size_t expectedSize, uint64_t expectedNumber,
@@ -487,7 +629,7 @@ int MMseqsNode::tryOpenExchangeFile(const std::string &file, size_t expectedSize
         if (observedSize == expectedSize) {
             ExchangeFileHeader header;
             bool isRead = FileUtil::tryPreadAll(fd, (char *) &header, sizeof(header), 0, lastError) == sizeof(header);
-            if (isRead) {
+            if (isRead && header.magic == getExchangeFileMagic()) {
                 observedNumber = header.exchangeFileNumber;
             }
             if (isRead && header.magic == getExchangeFileMagic() && header.exchangeFileNumber == expectedNumber) {
@@ -502,8 +644,9 @@ int MMseqsNode::tryOpenExchangeFile(const std::string &file, size_t expectedSize
 }
 
 int MMseqsNode::waitForExchangeFile(const std::string &file, size_t size, uint64_t exchangeFileNumber) {
-    WaitWarning warning;
     Timer waited;
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
     for (;;) {
         size_t observedSize;
         uint64_t observedNumber;
@@ -512,12 +655,20 @@ int MMseqsNode::waitForExchangeFile(const std::string &file, size_t size, uint64
         if (fd >= 0) {
             return fd;
         }
-        if (lastError != 0 && lastError != ENOENT && FileUtil::isTransientError(lastError) == false) {
+        if (lastError != 0 && lastError != ENOENT) {
+            if (FileUtil::canRetryRead(file, lastError, failedSince, attempts)) {
+                continue;
+            }
             Debug(Debug::ERROR) << "Cannot open " << file << ": " << strerror(lastError) << "\n";
             EXIT(EXIT_FAILURE);
         }
+        // its node announced it after closing it
+        if (FileUtil::hasFailedTooLong(failedSince, attempts)) {
+            Debug(Debug::ERROR) << "Cannot open " << file << " after " << static_cast<size_t>(waited.getTimediff()) << " s"
+                                << describeExchangeFile(size, observedSize, exchangeFileNumber, observedNumber, lastError) << "Run the same command again to redo this step\n";
+            EXIT(EXIT_FAILURE);
+        }
         sleepInWait(waited);
-        warning.check(file);
     }
 }
 
@@ -736,10 +887,7 @@ size_t MMseqsNode::closeExchangeTableFile(FILE *file, const std::string &fileNam
     tail[0] = tableOffset;
     tail[1] = flushOffsets.size() / columns;
     size_t fileSize = writeExchangeTable(fileno(file), fileName, flushOffsets, columns, tail, tableOffset);
-    if (fclose(file) != 0) {
-        Debug(Debug::ERROR) << "Cannot close " << fileName << "\n";
-        EXIT(EXIT_FAILURE);
-    }
+    FileUtil::closeSharedFile(file, fileName);
     return fileSize;
 }
 
@@ -785,10 +933,7 @@ std::string MMseqsNode::closeExchange(FILE *file, const std::string &fileName, c
     size_t flushCount = indexData.size() / (count + 1);
     size_t writtenSize = (flushCount > 0) ? indexData.back() : 0;
     writeExchangeTable(fileno(file), fileName, indexData, count + 1, std::vector<size_t>(), writtenSize);
-    if (fclose(file) != 0) {
-        Debug(Debug::ERROR) << "Cannot close " << fileName << "\n";
-        EXIT(EXIT_FAILURE);
-    }
+    FileUtil::closeSharedFile(file, fileName);
     return barrier(indexFile, SSTR(writtenSize) + "\t" + SSTR(flushCount) + "\n");
 }
 
@@ -866,7 +1011,7 @@ static void fillExchangeReader(MMseqsNode::ExchangeReader &reader, size_t size, 
     size_t unusedSize = isEncoded ? reader.encodedEnd - reader.encodedPos : reader.bufferEnd - reader.bufferPos;
     size_t punchEnd = (reader.pos - unusedSize) / FileUtil::PUNCH_HOLE_ALIGNMENT * FileUtil::PUNCH_HOLE_ALIGNMENT;
     if (punchEnd >= reader.punchEnd + 1024 * 1024 * 1024) {
-        FileUtil::punchWholeBlocks(fileno(reader.file), reader.punchEnd, punchEnd - reader.punchEnd);
+        FileUtil::punchWholeBlocks(fileno(reader.file), reader.fileName, reader.punchEnd, punchEnd - reader.punchEnd);
         reader.punchEnd = punchEnd;
     }
 
@@ -979,7 +1124,7 @@ static void releaseExchangeReader(MMseqsNode::ExchangeReader &reader) {
             free(reader.ownRecords);
             reader.ownRecords = NULL;
         } else {
-            FileUtil::punchWholeBlocks(fileno(reader.file), reader.punchEnd, reader.end - reader.punchEnd);
+            FileUtil::punchWholeBlocks(fileno(reader.file), reader.fileName, reader.punchEnd, reader.end - reader.punchEnd);
             std::vector<char>().swap(reader.buffer);
             std::vector<char>().swap(reader.encoded);
         }
@@ -1452,11 +1597,11 @@ static void writeKeyBits(const std::string &bitsFile, const uint64_t *bits, size
     FILE *file = FileUtil::openAndDelete(bitsFile.c_str(), "w");
     uint64_t header[2] = { firstKey, keyCount };
     size_t words = (keyCount + 63) / 64;
-    if (fwrite(header, sizeof(uint64_t), 2, file) != 2 || fwrite(bits, sizeof(uint64_t), words, file) != words
-        || fclose(file) != 0) {
+    if (fwrite(header, sizeof(uint64_t), 2, file) != 2 || fwrite(bits, sizeof(uint64_t), words, file) != words) {
         Debug(Debug::ERROR) << "Cannot write " << bitsFile << "\n";
         EXIT(EXIT_FAILURE);
     }
+    FileUtil::closeSharedFile(file, bitsFile);
 }
 
 static bool readEntryKeys(DBReader<DBKeyType> &cluDb, DBReader<DBKeyType>::Index &entry, size_t memoryLimit, std::vector<char> &buffer, std::vector<DBKeyType> &keys) {
@@ -1868,14 +2013,8 @@ void MMseqsNode::writeClusterThreadEntries(FILE *dataFile, const std::string &da
 void MMseqsNode::closeClusterFiles(FILE *dataFile, const std::string &dataFileName, FILE *indexFile, const std::string &indexFileName, size_t dataSize, size_t indexSize) {
     uint64_t endEntry[2] = { static_cast<uint64_t>(DB_KEY_INVALID), static_cast<uint64_t>(dataSize) };
     FileUtil::pwriteAll(fileno(indexFile), indexFileName.c_str(), (const char *) endEntry, sizeof(endEntry), indexSize);
-    if (fclose(dataFile) != 0) {
-        Debug(Debug::ERROR) << "Cannot close " << dataFileName << "\n";
-        EXIT(EXIT_FAILURE);
-    }
-    if (fclose(indexFile) != 0) {
-        Debug(Debug::ERROR) << "Cannot close " << indexFileName << "\n";
-        EXIT(EXIT_FAILURE);
-    }
+    FileUtil::closeSharedFile(dataFile, dataFileName);
+    FileUtil::closeSharedFile(indexFile, indexFileName);
 }
 
 static size_t findMergedPairCount(const ClusterPair *pairs, size_t pairCount, const ClusterPair *singletons, size_t singletonCount, size_t pos) {

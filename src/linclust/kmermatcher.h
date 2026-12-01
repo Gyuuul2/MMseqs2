@@ -467,11 +467,11 @@ static inline unsigned int getBitWidth(uint64_t value) {
 static const unsigned int KMER_FILE_STEP_BITS = 64 - CHAR_BIT;
 
 struct KmerCodeWriter {
-    KmerCodeWriter() {}
+    KmerCodeWriter() : updateChecksum(NULL), checksum(NULL) {}
     KmerCodeWriter(int fd, const char *fileName, char *buffer, size_t bufferSize, size_t writePos, BatchWriter *batchWriter)
-        : fd(fd), fileName(fileName), buffer(buffer), bufferSize(bufferSize), bufferPos(0), writePos(writePos), bitBuffer(0), bitCount(0), batchWriter(batchWriter) {}
+        : fd(fd), fileName(fileName), buffer(buffer), bufferSize(bufferSize), bufferPos(0), writePos(writePos), bitBuffer(0), bitCount(0), batchWriter(batchWriter), updateChecksum(NULL), checksum(NULL) {}
     KmerCodeWriter(char *data, size_t end, size_t writePos)
-        : fd(-1), fileName(NULL), buffer(data + writePos), bufferSize(end - writePos), bufferPos(0), writePos(writePos), bitBuffer(0), bitCount(0), batchWriter(NULL) {}
+        : fd(-1), fileName(NULL), buffer(data + writePos), bufferSize(end - writePos), bufferPos(0), writePos(writePos), bitBuffer(0), bitCount(0), batchWriter(NULL), updateChecksum(NULL), checksum(NULL) {}
 
     int fd;
     const char *fileName;
@@ -482,6 +482,9 @@ struct KmerCodeWriter {
     uint64_t bitBuffer;
     unsigned int bitCount;
     BatchWriter *batchWriter;
+    // sees every flushed buffer
+    void (*updateChecksum)(void *checksum, const char *data, size_t size);
+    void *checksum;
 };
 
 struct KmerCodeReader {
@@ -497,6 +500,9 @@ struct KmerCodeReader {
 };
 
 static void writeKmerCodeBuffer(KmerCodeWriter &writer) {
+    if (writer.checksum != NULL) {
+        writer.updateChecksum(writer.checksum, writer.buffer, writer.bufferPos);
+    }
     writer.batchWriter->write(writer.fd, writer.fileName, writer.buffer, writer.bufferPos, writer.writePos);
     writer.writePos += writer.bufferPos;
     writer.bufferPos = 0;

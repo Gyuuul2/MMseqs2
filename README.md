@@ -25,7 +25,7 @@ Keep posted about MMseqs2 updates by following [Martin](https://bsky.app/profile
 ## Installation
 MMseqs2 can be used by [compiling from source](https://github.com/soedinglab/MMseqs2/wiki#installation), downloading a statically compiled binary at [mmseqs.com/latest](https://mmseqs.com/latest), using [Homebrew](https://github.com/Homebrew/brew), [conda](https://github.com/conda-forge/miniforge) or [Docker](https://github.com/moby/moby).
 
-When compiling from source, pass `-DMMSEQS_INT64_IDS=1` to CMake to build MMseqs2 with 64-bit internal sequence/database IDs instead of the default 32-bit IDs.
+When compiling from source, pass `-DMMSEQS_INT64_IDS=1` to CMake to build MMseqs2 with 64-bit internal sequence/database IDs instead of the default 32-bit IDs. The linfinity steps read with `pread`; pass `-DDISABLE_IO_URING=0` to read with io_uring instead on Linux kernels that support it.
 
     # install by brew
     brew install mmseqs2
@@ -174,6 +174,10 @@ A file on ext4 and a Lustre object are limited to 16 TiB. At about 1 trillion se
     lfs setstripe -c -1 /shared/tmp
 
 Pass `--remove-tmp-files 1` for large runs, the temporary files are kept by default. The nodes free the exchange files while they read them by punching holes. `lin8clust` warns at the start if the temporary folder does not support this, then the exchange files stay whole until each step ends and need more space.
+
+The linfinity steps retry opening, reading and removing shared files for up to 300 s after transient file system errors (EIO, ESTALE, ESHUTDOWN, ENOTCONN, ETIMEDOUT). Writes are not retried after EIO or ESTALE, since the file system may have lost written data. If a step still fails, run the same command again: it skips the finished steps and starts the failed one over.
+
+Some advice for large runs: compress large inputs with `pzstd`, `zstd -T0` writes a single frame. Inputs in S3 can be read through Mountpoint for Amazon S3 (`mount-s3`) on every node. Point `--local-tmp` to node-local flash such as instance-store NVMe, not to a network volume. Copy the `mmseqs` binary to node-local disk and run it from there, the retries above cover the data files but not the binary.
 
 The memory limits default to 90 % of the physical memory of the machine and do not see the SLURM `--mem` limit. If several tasks share a machine, set `--split-memory-limit` per task. `clusthashfast`, `kmermatcher`, `align2clust`, `mergeclusters`, `createtsv`, `result2flat` and the linfinity `createdb` follow it.
 

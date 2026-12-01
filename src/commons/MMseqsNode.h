@@ -72,14 +72,15 @@ public:
     static void listDirectory(const std::string &directory, std::vector<std::string> &names);
 
     struct PolledFile {
-        PolledFile() : fd(-1), isModeKnown(false), isOpenedPerRead(false) {}
-        explicit PolledFile(const std::string &file) : file(file), fd(-1), isModeKnown(false), isOpenedPerRead(false) {}
+        PolledFile() : fd(-1), isModeKnown(false), isOpenedPerRead(false), isRenamedOnPublish(false), invalidLineSince(0), invalidLineAttempts(0) {}
+        explicit PolledFile(const std::string &file, bool isRenamedOnPublish = false)
+            : file(file), fd(-1), isModeKnown(false), isOpenedPerRead(false), isRenamedOnPublish(isRenamedOnPublish), invalidLineSince(0), invalidLineAttempts(0) {}
         PolledFile(const PolledFile &) = delete;
         PolledFile &operator=(const PolledFile &) = delete;
         ~PolledFile();
         void publish(const std::string &content);
         bool read(std::string &content);
-        // 0 while missing or on a transient error
+        // 0 while missing, a transient error is retried
         size_t read(char *data, size_t size, size_t offset);
         void decideMode();
 
@@ -87,26 +88,55 @@ public:
         int fd;
         bool isModeKnown;
         bool isOpenedPerRead;
+        // writer and readers of the file set it, a kept fd would read the replaced file
+        bool isRenamedOnPublish;
         std::vector<char> buffer;
+        time_t invalidLineSince;
+        unsigned int invalidLineAttempts;
     };
 
+    // XXH64 of the log bytes in log order, a reader compares it at the largest published size it read
+    struct LogChecksum {
+        LogChecksum();
+        ~LogChecksum();
+        LogChecksum(const LogChecksum &) = delete;
+        LogChecksum &operator=(const LogChecksum &) = delete;
+
+        void *state;
+        size_t publishedSize;
+        uint64_t publishedChecksum;
+    };
+
+    // a stream cannot write its lost pages again
     static void publishLog(FILE *file, const std::string &log, PolledFile &progress, size_t key, size_t size);
-    static bool readLogProgress(PolledFile &progress, size_t &key, size_t &size);
+    static void publishLog(int &fd, const std::string &log, PolledFile &progress, size_t key, const char *data, size_t size, size_t offset, LogChecksum *checksum = NULL);
+    static bool readLogProgress(PolledFile &progress, size_t &key, size_t &size, LogChecksum *checksum = NULL);
     static void waitForLog(const std::string &log, size_t &key, size_t &size);
-    static bool readLog(const std::string &log, size_t from, size_t to, char *data, bool wait = true);
+    // a checksum needs the log read in order from 0, bytes that differ from the written ones end the run
+    static bool readLog(const std::string &log, size_t from, size_t to, char *data, bool wait = true, LogChecksum *checksum = NULL);
     static void removeLog(const std::string &log);
 
-    static void publishExchangeFile(FILE *file, const std::string &fileName, size_t size, const std::string &indexFile, const std::vector<uint64_t> &line);
+    // a wrong header ends the run unless mayRewrite, which needs region checksums for the data
+    static void checkExchangeFile(const std::string &fileName, size_t size, uint64_t exchangeFileNumber, const char *stage, bool mayRewrite);
+    static void publishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, size_t size, const std::string &indexFile, const std::vector<uint64_t> &line,
+                                    bool mayRewrite);
+    // a written line that stays invalid ends the run
     static size_t readExchangeIndexLines(PolledFile &index, size_t firstLine, size_t lineWords, std::vector<uint64_t> &lines);
     static const size_t EXCHANGE_FILE_HEADER_BYTES = 2 * sizeof(uint64_t);
     static FILE *createExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber);
     static void writeExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber, const char *data, size_t size, const std::string &indexFile,
                                   const std::vector<uint64_t> &line, int threads);
-    static void finishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, size_t size, const std::string &indexFile,
-                                   const std::vector<uint64_t> &line);
+    // data bytes written with the header, the caller writes the rest
+    static size_t getExchangeHeadSize(size_t size);
+    static void finishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, const char *data, size_t size, const std::string &indexFile,
+                                   const std::vector<uint64_t> &line, int writeError);
     static int tryOpenExchangeFile(const std::string &file, size_t expectedSize, uint64_t expectedNumber,
                                    size_t &observedSize, uint64_t &observedNumber, int &lastError, int openFlags = 0);
     static int waitForExchangeFile(const std::string &file, size_t size, uint64_t exchangeFileNumber);
+    static uint64_t getExchangeFileMagic();
+    static uint64_t getRecordChecksum(const char *data, size_t size);
+    static std::string describeExchangeFile(size_t size, size_t observedSize, uint64_t fileNumber, uint64_t observedFileNumber, int error);
+    static void checkRegion(const char *data, size_t size, uint64_t checksum, const char *fileName, size_t fileOffset);
 
     static std::string barrier(const std::string &file, const std::string &content = "");
     static void removeOnceRead(const std::string &file);

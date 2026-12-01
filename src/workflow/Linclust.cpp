@@ -31,7 +31,7 @@ int linclust(int argc, const char **argv, const Command& command) {
     par.overrideParameterDescription(par.PARAM_S, "Sensitivity will be automatically determined but can be adjusted", NULL, par.PARAM_S.category | MMseqsParameter::COMMAND_EXPERT);
     par.PARAM_INCLUDE_ONLY_EXTENDABLE.addCategory(MMseqsParameter::COMMAND_EXPERT);
 
-    par.parseParameters(argc, argv, command, true, 0, 0);
+    par.parseParameters(argc, argv, command, false, 0, 0);
     std::string tmpDir = par.db3;
     std::string hash = SSTR(par.hashParameter(command.databases, par.filenames, par.linclustworkflow));
     if (par.reuseLatest) {
@@ -50,15 +50,6 @@ int linclust(int argc, const char **argv, const Command& command) {
     }
     if (par.PARAM_CLUST_HASH.wasSet == false) {
         par.clustHash = (par.linclustVersion == Parameters::LINCLUST_VERSION2);
-    }
-
-    CommandCaller cmd;
-    cmd.addVariable("REMOVE_TMP", par.removeTmpFiles ? "TRUE" : NULL);
-    cmd.addVariable("RUNNER", par.runner.c_str());
-    if (par.linclustVersion == 1) {
-        cmd.addVariable("LINCLUST_MODULE", "linclust1");
-    } else if (par.linclustVersion == 2) {
-        cmd.addVariable("LINCLUST_MODULE", "linclust2");
     }
 
     // Optionally switch to profile-consensus representatives after clustering.
@@ -149,6 +140,16 @@ int linclust(int argc, const char **argv, const Command& command) {
     }
     if (alphabetSizeWasSet == false) {
         par.alphabetSize = MultiParam<NuclAA<int>>(NuclAA<int>(Parameters::CLUST_LINEAR_DEFAULT_ALPH_SIZE, 5));
+    }
+    par.printParameters(command.cmd, argc, argv, *command.params);
+
+    CommandCaller cmd;
+    cmd.addVariable("REMOVE_TMP", par.removeTmpFiles ? "TRUE" : NULL);
+    cmd.addVariable("RUNNER", par.runner.c_str());
+    if (par.linclustVersion == 1) {
+        cmd.addVariable("LINCLUST_MODULE", "linclust1");
+    } else if (par.linclustVersion == 2) {
+        cmd.addVariable("LINCLUST_MODULE", "linclust2");
     }
 
     const bool isUngappedMode = par.alignmentMode == Parameters::ALIGNMENT_MODE_UNGAPPED;

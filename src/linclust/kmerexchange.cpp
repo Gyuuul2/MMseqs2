@@ -1,3 +1,7 @@
+// include xxhash early to avoid incompatibilites with SIMDe
+#define XXH_INLINE_ALL
+#include "xxhash.h"
+
 #include "kmermatcher.h"
 #include "Debug.h"
 #include "FileUtil.h"
@@ -57,7 +61,8 @@ typedef std::priority_queue<RowValue> RowValueQueue;
 // best effort
 static void removeExchangeFile(const std::string &file) {
     if (unlink(file.c_str()) != 0 && errno != ENOENT) {
-        Debug(Debug::WARNING) << "Cannot delete " << file << ": " << strerror(errno) << "\n";
+        int error = errno;
+        Debug(Debug::WARNING) << "Cannot delete " << file << ": " << strerror(error) << "\n";
     }
 }
 
@@ -392,7 +397,8 @@ struct LocalExchangeFile {
     void close() const {
         for (size_t part = 0; part < fds.size(); part++) {
             if (fds[part] >= 0 && ::close(fds[part]) != 0) {
-                Debug(Debug::WARNING) << "Cannot close " << names[part] << ": " << strerror(errno) << "\n";
+                int error = errno;
+                Debug(Debug::WARNING) << "Cannot close " << names[part] << ": " << strerror(error) << "\n";
             }
         }
     }
@@ -400,6 +406,7 @@ struct LocalExchangeFile {
 
 struct PrefExchangeWriter {
     PrefExchangeWriter(const std::string &name) : name(name), file(NULL), size(MMseqsNode::EXCHANGE_FILE_HEADER_BYTES) {
+        XXH64_reset(&regionChecksum, MMseqsNode::getExchangeFileMagic());
         startFlush(0, NULL);
     }
 
@@ -417,23 +424,30 @@ struct PrefExchangeWriter {
             }
             // kept own rows may leave a hole
             if (ftruncate(fileno(file), getPartOffset(size)) != 0) {
-                Debug(Debug::ERROR) << "Cannot truncate " << partName << ": " << strerror(errno) << "\n";
+                int error = errno;
+                Debug(Debug::ERROR) << "Cannot truncate " << partName << ": " << strerror(error) << "\n";
                 EXIT(EXIT_FAILURE);
             }
-            MMseqsNode::publishExchangeFile(file, partName, getPartOffset(size), "", std::vector<uint64_t>(1, 0));
+            MMseqsNode::checkExchangeFile(partName, getPartOffset(size), partStarts.size() - 1, "after its data writes", true);
+            MMseqsNode::publishExchangeFile(file, partName, partStarts.size() - 1, getPartOffset(size), "", std::vector<uint64_t>(1, 0), true);
         }
         partStarts.push_back(size);
         partName = name + "." + SSTR(partStarts.size() - 1);
         file = MMseqsNode::createExchangeFile(partName, partStarts.size() - 1);
     }
 
+    // a checksum covers its column up to the next one
     std::string publish(size_t columns) {
         size_t flushCount = flushOffsets.size() / columns;
-        startFlush(flushOffsets.size() * sizeof(size_t), NULL);
+        size_t tableSize = flushOffsets.size() * sizeof(size_t);
+        startFlush(2 * tableSize, NULL);
         size_t tableOffset = size;
-        size_t partSize = MMseqsNode::writeExchangeTable(fileno(file), partName, flushOffsets, columns, std::vector<size_t>(), getPartOffset(tableOffset));
-        size = tableOffset + flushOffsets.size() * sizeof(size_t);
-        MMseqsNode::publishExchangeFile(file, partName, partSize, "", std::vector<uint64_t>(1, 0));
+        MMseqsNode::checkExchangeFile(partName, SIZE_MAX, partStarts.size() - 1, "after its data writes", true);
+        MMseqsNode::writeExchangeTable(fileno(file), partName, flushOffsets, columns, std::vector<size_t>(), getPartOffset(tableOffset));
+        MMseqsNode::writeExchangeTable(fileno(file), partName, flushChecksums, columns, std::vector<size_t>(), getPartOffset(tableOffset + tableSize));
+        size = tableOffset + 2 * tableSize;
+        MMseqsNode::checkExchangeFile(partName, getPartOffset(size), partStarts.size() - 1, "after its table write", true);
+        MMseqsNode::publishExchangeFile(file, partName, partStarts.size() - 1, getPartOffset(size), "", std::vector<uint64_t>(1, 0), true);
         file = NULL;
         std::string line = SSTR(size) + "\t" + SSTR(tableOffset) + "\t" + SSTR(flushCount) + "\t" + SSTR(partStarts.size());
         for (size_t part = 0; part < partStarts.size(); part++) {
@@ -442,12 +456,24 @@ struct PrefExchangeWriter {
         return line + "\n";
     }
 
+    // the bytes before offset went through regionChecksum
+    void addColumn(size_t offset, bool isRowStart) {
+        if (isRowStart == false) {
+            flushChecksums.back() = XXH64_digest(&regionChecksum);
+        }
+        XXH64_reset(&regionChecksum, MMseqsNode::getExchangeFileMagic());
+        flushOffsets.push_back(offset);
+        flushChecksums.push_back(0);
+    }
+
     std::string name;
     std::string partName;
     FILE *file;
     size_t size;
     std::vector<size_t> partStarts;
     std::vector<size_t> flushOffsets;
+    std::vector<size_t> flushChecksums;
+    XXH64_state_t regionChecksum;
 };
 
 struct PrefExchangeParts {
@@ -514,9 +540,14 @@ struct BackgroundRemoval {
         if (readRequests.empty()) {
             return;
         }
-        run([readRequests]() {
+        // closing the parts frees the names before the worker punches
+        std::vector<std::string> names;
+        for (size_t i = 0; i < readRequests.size(); i++) {
+            names.push_back(readRequests[i].fileName);
+        }
+        run([readRequests, names]() {
             for (size_t i = 0; i < readRequests.size(); i++) {
-                FileUtil::punchWholeBlocks(readRequests[i].fileToRead, readRequests[i].fileOffset, readRequests[i].bytesToRead);
+                FileUtil::punchWholeBlocks(readRequests[i].fileToRead, names[i], readRequests[i].fileOffset, readRequests[i].bytesToRead);
             }
         });
     }
@@ -658,7 +689,8 @@ struct MarkedFingerprints {
     void close() {
         freeBlocks();
         if (fd >= 0 && ::close(fd) != 0) {
-            Debug(Debug::WARNING) << "Cannot close " << name << ": " << strerror(errno) << "\n";
+            int error = errno;
+            Debug(Debug::WARNING) << "Cannot close " << name << ": " << strerror(error) << "\n";
         }
         fd = -1;
         std::vector<size_t>().swap(rowOffsets);
@@ -947,7 +979,8 @@ static void closePrefExchangeFiles(PrefExchangeParts &parts) {
     for (size_t node = 0; node < parts.fds.size(); node++) {
         for (size_t part = 0; part < parts.fds[node].size(); part++) {
             if (close(parts.fds[node][part]) != 0) {
-                Debug(Debug::WARNING) << "Cannot close " << parts.names[node][part] << ": " << strerror(errno) << "\n";
+                int error = errno;
+                Debug(Debug::WARNING) << "Cannot close " << parts.names[node][part] << ": " << strerror(error) << "\n";
             }
         }
     }
@@ -1051,43 +1084,93 @@ static size_t getKeySplitColumn(const KeySplitPref &pref, size_t group, size_t k
     return column;
 }
 
+// own columns of the offset table and of the checksum table behind it
 static void readTables(const PrefExchangeParts &parts, const std::vector<PrefExchangeFile> &files, size_t firstColumn, size_t columnCount,
-                       std::vector<std::vector<size_t> > &tables) {
+                       std::vector<std::vector<size_t> > &tables, std::vector<std::vector<size_t> > &checksums) {
     for (size_t node = 0; node < files.size(); node++) {
-        tables[node].resize(columnCount * files[node].flushCount);
-        BatchReader::ReadRequest read = parts.getRead(files[node], node, (char *) tables[node].data(), files[node].tableOffset + firstColumn * files[node].flushCount * sizeof(size_t),
-                                                      tables[node].size() * sizeof(size_t));
+        const PrefExchangeFile &file = files[node];
+        size_t columnSize = file.flushCount * sizeof(size_t);
+        tables[node].resize(columnCount * file.flushCount);
+        checksums[node].resize(columnCount * file.flushCount);
+        BatchReader::ReadRequest read = parts.getRead(file, node, (char *) checksums[node].data(), file.tableOffset + (file.size - file.tableOffset) / 2 + firstColumn * columnSize,
+                                                      columnCount * columnSize);
         FileUtil::preadAll(read.fileToRead, read.fileName, read.destination, read.bytesToRead, read.fileOffset);
+        read = parts.getRead(file, node, (char *) tables[node].data(), file.tableOffset + firstColumn * columnSize, columnCount * columnSize);
+        FileUtil::preadAll(read.fileToRead, read.fileName, read.destination, read.bytesToRead, read.fileOffset);
+        for (size_t flush = 0; flush < file.flushCount; flush++) {
+            for (size_t column = 0; column < columnCount; column++) {
+                size_t offset = tables[node][column * file.flushCount + flush];
+                size_t previous = (column > 0) ? tables[node][(column - 1) * file.flushCount + flush] : file.partStarts[0];
+                if (offset < previous || offset > file.tableOffset) {
+                    Debug(Debug::ERROR) << "Cannot read " << read.fileName << ": table offset " << offset << " expected " << previous << " to " << file.tableOffset << "\n"
+                                        << "Run the same command again to redo this step\n";
+                    EXIT(EXIT_FAILURE);
+                }
+            }
+        }
     }
 }
 
-static std::vector<BatchReader::ReadRequest> readTableColumns(const PrefExchangeParts &parts, const std::vector<PrefExchangeFile> &files,
-                                                              const std::vector<std::vector<size_t> > &tables, size_t first, size_t end, char *data, bool isAsync, BatchReader &batchReader) {
-    std::vector<BatchReader::ReadRequest> readRequests;
+struct ExchangeRegion {
+    const char *data;
+    size_t size;
+    uint64_t checksum;
+    const char *fileName;
+    size_t fileOffset;
+};
+
+struct ExchangeReads {
+    std::vector<BatchReader::ReadRequest> requests;
+    std::vector<ExchangeRegion> regions;
+};
+
+static void addExchangeRegion(ExchangeReads &reads, const PrefExchangeParts &parts, const PrefExchangeFile &file, size_t node, const char *data, size_t offset, size_t size,
+                              uint64_t checksum) {
+    BatchReader::ReadRequest read = parts.getRead(file, node, NULL, offset, size);
+    ExchangeRegion region = { data, size, checksum, read.fileName, read.fileOffset };
+    reads.regions.push_back(region);
+}
+
+static void checkExchangeRegions(const ExchangeReads &reads, int threads) {
+#pragma omp parallel for schedule(dynamic, 64) num_threads(threads)
+    for (size_t i = 0; i < reads.regions.size(); i++) {
+        const ExchangeRegion &region = reads.regions[i];
+        MMseqsNode::checkRegion(region.data, region.size, region.checksum, region.fileName, region.fileOffset);
+    }
+}
+
+static ExchangeReads readTableColumns(const PrefExchangeParts &parts, const std::vector<PrefExchangeFile> &files, const std::vector<std::vector<size_t> > &tables,
+                                      const std::vector<std::vector<size_t> > &checksums, size_t first, size_t end, char *data, bool isAsync, BatchReader &batchReader) {
+    ExchangeReads reads;
     for (size_t node = 0; node < files.size(); node++) {
         size_t flushCount = files[node].flushCount;
         for (size_t flush = 0; flush < flushCount; flush++) {
             size_t start = tables[node][first * flushCount + flush];
             size_t size = tables[node][end * flushCount + flush] - start;
             if (size > 0) {
-                readRequests.push_back(parts.getRead(files[node], node, data, start, size));
+                reads.requests.push_back(parts.getRead(files[node], node, data, start, size));
+            }
+            for (size_t column = first; column < end; column++) {
+                size_t regionStart = tables[node][column * flushCount + flush];
+                addExchangeRegion(reads, parts, files[node], node, data + (regionStart - start), regionStart, tables[node][(column + 1) * flushCount + flush] - regionStart,
+                                  checksums[node][column * flushCount + flush]);
             }
             data += size;
         }
     }
-    if (readRequests.empty()) {
-        return readRequests;
+    if (reads.requests.empty()) {
+        return reads;
     }
     if (isAsync) {
-        batchReader.readAsync(readRequests);
+        batchReader.readAsync(reads.requests);
     } else {
-        batchReader.readSync(readRequests);
+        batchReader.readSync(reads.requests);
     }
-    return readRequests;
+    return reads;
 }
 
 static size_t readKeySplitAnswerOffsets(const KeySplitPref &pref, AnswerGroupParts &groupParts, BackgroundRemoval &punches, size_t ownKeySplit,
-                                        std::vector<std::vector<size_t> > &offsets) {
+                                        std::vector<std::vector<size_t> > &offsets, std::vector<std::vector<size_t> > &checksums) {
     size_t keySplit = getKeySplitIndex(pref, ownKeySplit);
     size_t group = getKeySplitGroup(pref, keySplit);
     const std::vector<PrefExchangeFile> &files = groupParts.groups[group];
@@ -1097,7 +1180,8 @@ static size_t readKeySplitAnswerOffsets(const KeySplitPref &pref, AnswerGroupPar
         parts = openPrefExchangeFiles(pref, groupParts.prefix, group, files);
     }
     offsets.resize(files.size());
-    readTables(parts, files, getKeySplitColumn(pref, group, keySplit), 2, offsets);
+    checksums.resize(files.size());
+    readTables(parts, files, getKeySplitColumn(pref, group, keySplit), 2, offsets, checksums);
     size_t size = 0;
     for (size_t node = 0; node < files.size(); node++) {
         for (size_t flush = 0; flush < files[node].flushCount; flush++) {
@@ -1107,16 +1191,17 @@ static size_t readKeySplitAnswerOffsets(const KeySplitPref &pref, AnswerGroupPar
     return size + sizeof(uint64_t);
 }
 
-static std::vector<BatchReader::ReadRequest> readKeySplitAnswers(const KeySplitPref &pref, AnswerGroupParts &groupParts, BackgroundRemoval &punches, size_t ownKeySplit,
-                                                             char *&answers, size_t &answerSize, bool isAsync, BatchReader &batchReader) {
+static ExchangeReads readKeySplitAnswers(const KeySplitPref &pref, AnswerGroupParts &groupParts, BackgroundRemoval &punches, size_t ownKeySplit, char *&answers,
+                                         size_t &answerSize, bool isAsync, BatchReader &batchReader) {
     std::vector<std::vector<size_t> > offsets;
-    size_t size = readKeySplitAnswerOffsets(pref, groupParts, punches, ownKeySplit, offsets);
+    std::vector<std::vector<size_t> > checksums;
+    size_t size = readKeySplitAnswerOffsets(pref, groupParts, punches, ownKeySplit, offsets, checksums);
     size_t group = getKeySplitGroup(pref, getKeySplitIndex(pref, ownKeySplit));
     delete[] answers;
     answerSize = size;
     answers = new(std::nothrow) char[answerSize];
     Util::checkAllocation(answers, "Can not allocate answers memory in readKeySplitAnswers");
-    return readTableColumns(groupParts.parts[group], groupParts.groups[group], offsets, 0, 1, answers, isAsync, batchReader);
+    return readTableColumns(groupParts.parts[group], groupParts.groups[group], offsets, checksums, 0, 1, answers, isAsync, batchReader);
 }
 
 static void countKeySplitAnswers(const Parameters &par, KeySplitPref &pref, AnswerGroupParts &groupParts) {
@@ -1272,16 +1357,16 @@ static const KeySplitKmers &getKeySplitKmers(Parameters &par, DBReader<DBKeyType
     if (isWritingCopy) {
         sequenceCopyFds = copy.fds;
     } else if (copyState == COPIED) {
-        seqDbr.setLocalCopyFds(copy.fds);
+        seqDbr.setLocalCopyFiles(copy.fds, &copy.names);
     }
     extractKeySplitKmers<T, includeAdjacency, L>(par, seqDbr, subMat, exchange, pref, keySplit, keySplitKmers, (keptCapacity > 0) ? keptCapacity : pref.keySplitKmerCapacity);
-    seqDbr.setLocalCopyFds(std::vector<int>());
+    seqDbr.setLocalCopyFiles(std::vector<int>(), NULL);
     sequenceCopyFds.clear();
     if (isWritingCopy && sequenceCopyError != 0) {
         stopSequenceCopy(par, copy, std::string("cannot write to it: ") + strerror(sequenceCopyError));
         copyState = NOT_COPIED;
         for (size_t i = 0; i < copyReads.size(); i++) {
-            FileUtil::punchWholeBlocks(copyReads[i].fileToRead, copyReads[i].fileOffset, copyReads[i].bytesToRead);
+            FileUtil::punchWholeBlocks(copyReads[i].fileToRead, copyReads[i].fileName, copyReads[i].fileOffset, copyReads[i].bytesToRead);
         }
         copyReads.clear();
     } else if (isWritingCopy) {
@@ -1323,9 +1408,13 @@ static const KeySplitKmers &extractNewKeySplitKmers(Parameters &par, DBReader<DB
     return getKeySplitKmers<T, false, L>(par, seqDbr, subMat, exchange, pref, keySplit, ownKeySplit);
 }
 
+static void updateRowChecksum(void *checksum, const char *data, size_t size) {
+    XXH64_update(static_cast<XXH64_state_t *>(checksum), data, size);
+}
+
 template <typename WriteRow>
 static void writeKeySplitRows(const Parameters &par, const KeySplitPref &pref, FILE *file, const std::string &fileName, size_t &fileSize, std::vector<size_t> &flushOffsets,
-                          size_t fileStart, const std::vector<size_t> &rowBits, int ownRowFd, const char *ownRowFileName, BatchWriter &batchWriter, WriteRow writeRow) {
+                          size_t fileStart, const std::vector<size_t> &rowBits, int ownRowFd, const char *ownRowFileName, BatchWriter &batchWriter, size_t *rowChecksums, WriteRow writeRow) {
     std::vector<size_t> rowOffsets(pref.hashRangeCount + 1);
     for (size_t hashRange = 0; hashRange <= pref.hashRangeCount; hashRange++) {
         rowOffsets[hashRange] = fileSize;
@@ -1336,19 +1425,25 @@ static void writeKeySplitRows(const Parameters &par, const KeySplitPref &pref, F
     }
 #pragma omp parallel for schedule(dynamic, 1) num_threads(par.threads)
     for (size_t hashRange = 0; hashRange < pref.hashRangeCount; hashRange++) {
-        if (rowBits[hashRange] == 0) {
-            continue;
-        }
-        unsigned int thread_idx = 0;
+        XXH64_state_t checksum;
+        XXH64_reset(&checksum, MMseqsNode::getExchangeFileMagic());
+        if (rowBits[hashRange] > 0) {
+            unsigned int thread_idx = 0;
 #ifdef OPENMP
-        thread_idx = static_cast<unsigned int>(omp_get_thread_num());
+            thread_idx = static_cast<unsigned int>(omp_get_thread_num());
 #endif
-        bool isOwn = hashRange >= pref.hashRangeNodeOffsets[MMseqsNode::rank] && hashRange < pref.hashRangeNodeOffsets[MMseqsNode::rank + 1];
-        KmerCodeWriter writer(isOwn ? ownRowFd : fileno(file), isOwn ? ownRowFileName : fileName.c_str(), pref.writeBuffers + thread_idx * KMER_FILE_BUFFER_SIZE, KMER_FILE_BUFFER_SIZE,
-                              rowOffsets[hashRange] - fileStart, &batchWriter);
-        writeRow(hashRange, writer);
-        endCodeBits(writer);
-        writeKmerCodeBuffer(writer);
+            bool isOwn = hashRange >= pref.hashRangeNodeOffsets[MMseqsNode::rank] && hashRange < pref.hashRangeNodeOffsets[MMseqsNode::rank + 1];
+            KmerCodeWriter writer(isOwn ? ownRowFd : fileno(file), isOwn ? ownRowFileName : fileName.c_str(), pref.writeBuffers + thread_idx * KMER_FILE_BUFFER_SIZE, KMER_FILE_BUFFER_SIZE,
+                                  rowOffsets[hashRange] - fileStart, &batchWriter);
+            writer.updateChecksum = updateRowChecksum;
+            writer.checksum = (rowChecksums != NULL) ? &checksum : NULL;
+            writeRow(hashRange, writer);
+            endCodeBits(writer);
+            writeKmerCodeBuffer(writer);
+        }
+        if (rowChecksums != NULL) {
+            rowChecksums[hashRange] = XXH64_digest(&checksum);
+        }
     }
 }
 
@@ -1357,6 +1452,7 @@ static void writeKeySplitFlush(const Parameters &par, KeySplitPref &pref, std::v
                                BatchWriter &batchWriter, WriteRow writeRow) {
     std::vector<size_t> groupRowBits(pref.hashRangeCount);
     std::vector<size_t> flushOffsets;
+    std::vector<size_t> rowChecksums(pref.hashRangeCount + 1, 0);
     size_t ownHashRanges = pref.hashRangeCount / MMseqsNode::count;
     for (size_t group = 0; group < writers.size(); group++) {
         PrefExchangeWriter &writer = writers[group];
@@ -1378,10 +1474,13 @@ static void writeKeySplitFlush(const Parameters &par, KeySplitPref &pref, std::v
         int ownRowFd = mayKeepOwnRows ? getOwnRowFd(pref, writer, writer.size + ownStart, ownSize, reservedSize, ownRowFileName) : fileno(writer.file);
         flushOffsets.clear();
         writeKeySplitRows(par, pref, writer.file, writer.partName, writer.size, flushOffsets, writer.partStarts.back() - MMseqsNode::EXCHANGE_FILE_HEADER_BYTES, groupRowBits, ownRowFd, ownRowFileName,
-                          batchWriter, writeRow);
+                          batchWriter, rowChecksums.data(), writeRow);
         for (size_t node = 0; node < MMseqsNode::count; node++) {
-            std::vector<size_t>::const_iterator first = flushOffsets.begin() + node * ownHashRanges;
-            writer.flushOffsets.insert(writer.flushOffsets.end(), first + getGroupStart(group, writers.size(), ownHashRanges), first + getGroupStart(group + 1, writers.size(), ownHashRanges) + 1);
+            size_t first = node * ownHashRanges + getGroupStart(group, writers.size(), ownHashRanges);
+            size_t end = node * ownHashRanges + getGroupStart(group + 1, writers.size(), ownHashRanges) + 1;
+            writer.flushOffsets.insert(writer.flushOffsets.end(), flushOffsets.begin() + first, flushOffsets.begin() + end);
+            writer.flushChecksums.insert(writer.flushChecksums.end(), rowChecksums.begin() + first, rowChecksums.begin() + end - 1);
+            writer.flushChecksums.push_back(MMseqsNode::getRecordChecksum(NULL, 0));
         }
     }
 }
@@ -1416,9 +1515,16 @@ static size_t putFingerprintRow(const KeySplitPref &pref, const PackedKmerPositi
     return bits;
 }
 
+static void printPhaseSeconds(const std::string &phase, double seconds) {
+    std::string values;
+    MMseqsNode::addPhaseSeconds(values, phase, seconds);
+    MMseqsNode::printPhaseValues(values);
+}
+
 template <typename T, bool includeAdjacency, typename L>
 static std::string sendFingerprints(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatrix *subMat, const KmerExchange &exchange, KeySplitPref &pref, MMseqsNode::WorkQueue &sendQueue,
                                     size_t &sentSize) {
+    double sequenceWaitAtStart = seqDbr.getReadWaitSeconds();
     std::vector<PrefExchangeWriter> writers = createPrefExchangeWriters(par.db2 + ".fingerprints", pref.hashRangeGroups);
     BatchWriter batchWriter(exchange.writeBehindSize, par.threads, fileno(writers[0].file));
     std::string keySplitLines;
@@ -1487,6 +1593,8 @@ static std::string sendFingerprints(Parameters &par, DBReader<DBKeyType> &seqDbr
     MMseqsNode::printProgress(progress, pref.sendSplits.size(), ownSendSplits, ownSendSplits);
     seqDbr.releaseDataPages();
     batchWriter.waitWrites();
+    printPhaseSeconds("waiting for reads while sending k-mer hashes", seqDbr.getReadWaitSeconds() - sequenceWaitAtStart);
+    printPhaseSeconds("waiting for writes while sending k-mer hashes", batchWriter.getWaitSeconds());
     return publishPrefExchangeWriters(pref, writers, sentSize) + keySplitLines;
 }
 
@@ -1764,8 +1872,8 @@ struct NeededGroupLists {
     std::vector<size_t> groupCounts;
 };
 
-static std::vector<BatchReader::ReadRequest> readFingerprintMarks(const KeySplitPref &pref, AnswerGroupParts &markParts, BackgroundRemoval &punches, size_t ownKeySplit,
-                                                           FingerprintMarks &marks, bool isAsync, BatchReader &batchReader) {
+static ExchangeReads readFingerprintMarks(const KeySplitPref &pref, AnswerGroupParts &markParts, BackgroundRemoval &punches, size_t ownKeySplit, FingerprintMarks &marks,
+                                          bool isAsync, BatchReader &batchReader) {
     marks.init(pref, ownKeySplit);
     return readKeySplitAnswers(pref, markParts, punches, ownKeySplit, marks.data, marks.dataSize, isAsync, batchReader);
 }
@@ -1956,7 +2064,7 @@ static void storeNeededGroups(const Parameters &par, const KmerExchange &exchang
         }
         needed.spillOffset = neededSpill.size;
         writeKeySplitRows(par, pref, neededSpill.file, neededSpill.name, neededSpill.size, needed.rowOffsets, 0, neededBits, fileno(neededSpill.file), neededSpill.name.c_str(), batchWriter,
-                          [&](size_t hashRange, KmerCodeWriter &writer) {
+                          NULL, [&](size_t hashRange, KmerCodeWriter &writer) {
             putNeededRow(exchange, keySplit, kmers, groups.get(hashRange), &writer);
         });
         return;
@@ -1984,6 +2092,7 @@ template <typename T, bool includeAdjacency, typename L>
 static std::string sendCandidates(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatrix *subMat, const KmerExchange &exchange, KeySplitPref &pref,
                                   const std::vector<std::vector<PrefExchangeFile> > &markGroups, size_t &sentSize) {
     Debug::Progress progress(100);
+    double sequenceWaitAtStart = seqDbr.getReadWaitSeconds();
     std::vector<PrefExchangeWriter> writers = createPrefExchangeWriters(par.db2 + ".candidates", pref.hashRangeGroups);
     BatchWriter batchWriter(exchange.writeBehindSize, par.threads, fileno(writers[0].file));
     AnswerGroupParts markParts(par.db2 + ".marks", MARK_FILES, markGroups);
@@ -1994,7 +2103,7 @@ static std::string sendCandidates(Parameters &par, DBReader<DBKeyType> &seqDbr, 
     std::vector<size_t> neededBits(pref.hashRangeCount);
     FingerprintMarks marks[2];
     pref.neededGroups.resize(pref.sendSplitKeySplitOffsets.back());
-    std::vector<BatchReader::ReadRequest> nextMarkReads;
+    ExchangeReads nextMarkReads;
     if (pref.neededGroups.empty() == false) {
         nextMarkReads = readFingerprintMarks(pref, markParts, punches, 0, marks[0], true, batchReader);
     }
@@ -2003,8 +2112,9 @@ static std::string sendCandidates(Parameters &par, DBReader<DBKeyType> &seqDbr, 
         for (size_t ownKeySplit = pref.sendSplitKeySplitOffsets[i]; ownKeySplit < pref.sendSplitKeySplitOffsets[i + 1]; ownKeySplit++) {
             const KeySplit &keySplit = pref.keySplits[getKeySplitIndex(pref, ownKeySplit)];
             batchReader.waitAsyncRead();
-            std::vector<BatchReader::ReadRequest> markReads;
-            markReads.swap(nextMarkReads);
+            ExchangeReads markReads;
+            std::swap(markReads, nextMarkReads);
+            checkExchangeRegions(markReads, par.threads);
             // read the next marks while sending this one
             if (ownKeySplit + 1 < pref.neededGroups.size()) {
                 nextMarkReads = readFingerprintMarks(pref, markParts, punches, ownKeySplit + 1, marks[(ownKeySplit + 1) % 2], true, batchReader);
@@ -2030,7 +2140,7 @@ static std::string sendCandidates(Parameters &par, DBReader<DBKeyType> &seqDbr, 
             storeNeededGroups(par, exchange, pref, pref.neededGroups[ownKeySplit], keySplit, kmers, groups, neededBits, false, batchWriter);
             bool isExtractedAgain = pref.neededGroups[ownKeySplit].data == NULL && pref.neededGroups[ownKeySplit].spillOffset == SIZE_MAX;
             if (isExtractedAgain == false) {
-                punches.punch(markReads);
+                punches.punch(markReads.requests);
                 punches.punch(takeSequenceCopyReads(pref, ownKeySplit));
             }
             closeKeySplitAnswers(par, pref, markParts, punches, ownKeySplit, (ownKeySplit + 1 < pref.neededGroups.size()) ? ownKeySplit + 1 : SIZE_MAX, isExtractedAgain);
@@ -2044,6 +2154,8 @@ static std::string sendCandidates(Parameters &par, DBReader<DBKeyType> &seqDbr, 
     pref.keptSize = 0;
     seqDbr.releaseDataPages();
     batchWriter.waitWrites();
+    printPhaseSeconds("waiting for reads while sending shared k-mers", batchReader.getWaitSeconds() + seqDbr.getReadWaitSeconds() - sequenceWaitAtStart);
+    printPhaseSeconds("waiting for writes while sending shared k-mers", batchWriter.getWaitSeconds());
     punches.wait();
     publishFinishedGroups(par, punches, pref.progress);
     return publishPrefExchangeWriters(pref, writers, sentSize);
@@ -2221,16 +2333,22 @@ static void pickReps(const KmerExchange &exchange, const KeySplitPref &pref, siz
     }
 }
 
-static std::vector<BatchReader::ReadRequest> readSentRows(const KeySplitPref &pref, const PrefExchangeParts &parts, const std::vector<PrefExchangeFile> &sentFiles, const std::vector<size_t> &rowOffsets,
-                                                          const size_t *groupShifts, size_t groupCount, size_t ownHashRanges, size_t passFirst, size_t passEnd, bool isPickingReps, char *rowData, bool isAsync,
-                                                          BatchReader &batchReader) {
-    std::vector<BatchReader::ReadRequest> readRequests;
+static ExchangeReads readSentRows(const KeySplitPref &pref, const PrefExchangeParts &parts, const std::vector<PrefExchangeFile> &sentFiles, const std::vector<size_t> &rowOffsets,
+                                   const std::vector<size_t> &rowChecksums, const size_t *groupShifts, size_t groupCount, size_t ownHashRanges, size_t passFirst, size_t passEnd,
+                                   bool isPickingReps, char *rowData, bool isAsync, BatchReader &batchReader) {
+    ExchangeReads reads;
+    std::vector<BatchReader::ReadRequest> &readRequests = reads.requests;
     for (size_t node = 0; node < sentFiles.size(); node++) {
         for (size_t keySplit = pref.nodeKeySplitOffsets[node]; keySplit < pref.nodeKeySplitOffsets[node + 1]; keySplit++) {
             const size_t *offsets = rowOffsets.data() + keySplit * (ownHashRanges + 1);
+            size_t shift = groupShifts[keySplit * groupCount];
             size_t readSize = offsets[passEnd] - offsets[passFirst];
             if (readSize > 0) {
-                readRequests.push_back(parts.getRead(sentFiles[node], node, rowData, offsets[passFirst] + groupShifts[keySplit * groupCount], readSize));
+                readRequests.push_back(parts.getRead(sentFiles[node], node, rowData, offsets[passFirst] + shift, readSize));
+            }
+            for (size_t hashRange = passFirst; hashRange < passEnd; hashRange++) {
+                addExchangeRegion(reads, parts, sentFiles[node], node, rowData + (offsets[hashRange] - offsets[passFirst]), offsets[hashRange] + shift,
+                                  offsets[hashRange + 1] - offsets[hashRange], rowChecksums[keySplit * (ownHashRanges + 1) + hashRange]);
             }
             rowData += readSize;
         }
@@ -2246,14 +2364,14 @@ static std::vector<BatchReader::ReadRequest> readSentRows(const KeySplitPref &pr
         }
     }
     if (readRequests.empty()) {
-        return readRequests;
+        return reads;
     }
     if (isAsync) {
         batchReader.readAsync(readRequests);
     } else {
         batchReader.readSync(readRequests);
     }
-    return readRequests;
+    return reads;
 }
 
 static bool reserveMarkedFingerprints(KeySplitPref &pref, size_t bound, size_t memoryLimit, size_t reservedSize, BatchWriter &batchWriter) {
@@ -2261,6 +2379,7 @@ static bool reserveMarkedFingerprints(KeySplitPref &pref, size_t bound, size_t m
     if (marked.fd < 0 && marked.memorySize + bound <= memoryLimit) {
         return true;
     }
+    bool isOpened = false;
     if (marked.fd < 0 && pref.localExchange.nodes == 1) {
         marked.fd = open(marked.name.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (marked.fd >= 0 && unlink(marked.name.c_str()) != 0) {
@@ -2268,6 +2387,7 @@ static bool reserveMarkedFingerprints(KeySplitPref &pref, size_t bound, size_t m
             marked.fd = -1;
             removeExchangeFile(marked.name);
         }
+        isOpened = marked.fd >= 0;
     }
     size_t reserveStart = marked.blocks.empty() ? marked.rowOffsets.back() : 0;
     size_t reserveSize = marked.rowOffsets.back() + bound - reserveStart;
@@ -2280,6 +2400,11 @@ static bool reserveMarkedFingerprints(KeySplitPref &pref, size_t bound, size_t m
     }
 #endif
     if (failed != 0) {
+        // nothing is in the new file yet
+        if (isOpened) {
+            ::close(marked.fd);
+            marked.fd = -1;
+        }
         return false;
     }
     for (size_t i = 0; i < marked.blocks.size(); i++) {
@@ -2293,6 +2418,8 @@ static bool reserveMarkedFingerprints(KeySplitPref &pref, size_t bound, size_t m
 static std::string answerHashRanges(const Parameters &par, const KmerExchange &exchange, KeySplitPref &pref, size_t sentKind, const std::string &sentPrefix,
                                     const std::vector<std::vector<PrefExchangeFile> > &sentGroups, const std::string &answerPrefix, bool isPickingReps, size_t &receivedSize,
                                     size_t &passCount) {
+    Timer firstReadTimer;
+    const std::string phase = isPickingReps ? "picking representatives" : "marking shared k-mer hashes";
     Debug::Progress progress(100);
     size_t memoryLimit = exchange.keySplitMemoryLimit - std::min(exchange.keySplitMemoryLimit, getHeldMemory(pref));
     size_t firstHashRange = pref.hashRangeNodeOffsets[MMseqsNode::rank];
@@ -2305,6 +2432,7 @@ static std::string answerHashRanges(const Parameters &par, const KmerExchange &e
     }
     // read own table columns
     std::vector<size_t> rowOffsets(keySplitCount * (ownHashRanges + 1), 0);
+    std::vector<size_t> rowChecksums(keySplitCount * (ownHashRanges + 1), 0);
     std::vector<size_t> groupShifts(keySplitCount * groupCount, 0);
     for (size_t group = 0; group < groupCount; group++) {
         size_t groupFirst = groupStarts[group];
@@ -2314,12 +2442,12 @@ static std::string answerHashRanges(const Parameters &par, const KmerExchange &e
         }
         const std::vector<PrefExchangeFile> &sentFiles = sentGroups[group];
         PrefExchangeParts parts = openPrefExchangeFiles(pref, sentPrefix, group, sentFiles);
+        std::vector<std::vector<size_t> > tables(sentFiles.size());
+        std::vector<std::vector<size_t> > checksums(sentFiles.size());
+        readTables(parts, sentFiles, MMseqsNode::rank * (groupEnd - groupFirst + 1), groupEnd - groupFirst + 1, tables, checksums);
         for (size_t node = 0; node < sentFiles.size(); node++) {
             size_t flushCount = sentFiles[node].flushCount;
-            std::vector<size_t> table((groupEnd - groupFirst + 1) * flushCount);
-            BatchReader::ReadRequest tableRead = parts.getRead(sentFiles[node], node, (char *) table.data(), sentFiles[node].tableOffset + MMseqsNode::rank * (groupEnd - groupFirst + 1) * flushCount * sizeof(size_t),
-                                                               table.size() * sizeof(size_t));
-            FileUtil::preadAll(tableRead.fileToRead, tableRead.fileName, tableRead.destination, tableRead.bytesToRead, tableRead.fileOffset);
+            const std::vector<size_t> &table = tables[node];
             for (size_t flush = 0; flush < flushCount; flush++) {
                 size_t keySplit = pref.nodeKeySplitOffsets[node] + flush;
                 size_t *offsets = rowOffsets.data() + keySplit * (ownHashRanges + 1);
@@ -2330,6 +2458,7 @@ static std::string answerHashRanges(const Parameters &par, const KmerExchange &e
                 groupShifts[keySplit * groupCount + group] = shift;
                 for (size_t i = 0; i <= groupEnd - groupFirst; i++) {
                     offsets[groupFirst + i] = table[i * flushCount + flush] - shift;
+                    rowChecksums[keySplit * (ownHashRanges + 1) + groupFirst + i] = checksums[node][i * flushCount + flush];
                 }
             }
         }
@@ -2400,7 +2529,7 @@ static std::string answerHashRanges(const Parameters &par, const KmerExchange &e
     }
     char *rowBuffers = new(std::nothrow) char[2 * rowBufferSize];
     Util::checkAllocation(rowBuffers, "Can not allocate rowBuffers memory in answerHashRanges");
-    std::vector<BatchReader::ReadRequest> readRequests;
+    ExchangeReads rowReads;
     std::vector<PrefExchangeWriter> writers = createPrefExchangeWriters(answerPrefix, pref.hashRangeGroups);
     BatchReader *batchReader = NULL;
     std::vector<PrefExchangeParts> groupParts(groupCount);
@@ -2432,12 +2561,14 @@ static std::string answerHashRanges(const Parameters &par, const KmerExchange &e
             size_t group = std::upper_bound(groupStarts.begin(), groupStarts.end(), passFirst) - groupStarts.begin() - 1;
             groupParts[group] = openPrefExchangeFiles(pref, sentPrefix, group, sentGroups[group]);
             batchReader = new BatchReader(par.threads, groupParts[group].fds[0][0]);
-            readRequests = readSentRows(pref, groupParts[group], sentGroups[group], rowOffsets, groupShifts.data() + group, groupCount, ownHashRanges, passFirst, passEnd, isPickingReps, rowData, false,
-                                        *batchReader);
+            rowReads = readSentRows(pref, groupParts[group], sentGroups[group], rowOffsets, rowChecksums, groupShifts.data() + group, groupCount, ownHashRanges, passFirst, passEnd,
+                                    isPickingReps, rowData, false, *batchReader);
+            printPhaseSeconds(phase + " up to the first read", firstReadTimer.getTimediff());
         } else {
             batchReader->waitAsyncRead();
         }
-        punches.punch(readRequests);
+        checkExchangeRegions(rowReads, par.threads);
+        punches.punch(rowReads.requests);
         for (; nextGroup < groupCount && groupStarts[nextGroup + 1] <= passEnd; nextGroup++) {
             finishPrefExchangeGroup(punches, pref, sentPrefix, groupParts[nextGroup], sentKind, nextGroup);
         }
@@ -2450,8 +2581,8 @@ static std::string answerHashRanges(const Parameters &par, const KmerExchange &e
                 publishFinishedGroups(par, punches, pref.progress);
                 groupParts[group] = openPrefExchangeFiles(pref, sentPrefix, group, sentGroups[group]);
             }
-            readRequests = readSentRows(pref, groupParts[group], sentGroups[group], rowOffsets, groupShifts.data() + group, groupCount, ownHashRanges, passEnd, passOffsets[pass + 2],
-                                        isPickingReps, rowBuffers + ((pass + 1) % 2) * rowBufferSize, true, *batchReader);
+            rowReads = readSentRows(pref, groupParts[group], sentGroups[group], rowOffsets, rowChecksums, groupShifts.data() + group, groupCount, ownHashRanges, passEnd,
+                                    passOffsets[pass + 2], isPickingReps, rowBuffers + ((pass + 1) % 2) * rowBufferSize, true, *batchReader);
         }
         auto readRow = [&](size_t keySplit, size_t i) {
             const size_t *offsets = rowOffsets.data() + keySplit * (ownHashRanges + 1);
@@ -2614,6 +2745,7 @@ static std::string answerHashRanges(const Parameters &par, const KmerExchange &e
                 size_t group = getKeySplitGroup(pref, keySplit);
                 answerStarts[keySplit] = flushEnds[group];
                 writers[group].flushOffsets.push_back(flushEnds[group]);
+                writers[group].flushChecksums.push_back(0);
                 for (size_t i = 0; i < subPassHashRanges; i++) {
                     size_t row = keySplit * passHashRanges + subPassFirst + i;
                     flushEnds[group] += sizeFieldSizes[row] + rows[row].answer.bufferPos;
@@ -2626,6 +2758,7 @@ static std::string answerHashRanges(const Parameters &par, const KmerExchange &e
             for (size_t group = 0; group < writers.size(); group++) {
                 PrefExchangeWriter &writer = writers[group];
                 writer.flushOffsets.push_back(flushEnds[group]);
+                writer.flushChecksums.push_back(0);
                 writer.startFlush(flushEnds[group] - writer.size, &batchWriter);
                 writer.size = flushEnds[group];
                 size_t ownStart = writer.flushOffsets[flushStarts[group] + getKeySplitColumn(pref, group, ownFirst)];
@@ -2644,7 +2777,8 @@ static std::string answerHashRanges(const Parameters &par, const KmerExchange &e
                     answerSize += size;
                 }
                 size_t group = getKeySplitGroup(pref, keySplit);
-                const PrefExchangeWriter &writer = writers[group];
+                PrefExchangeWriter &writer = writers[group];
+                writer.flushChecksums[flushStarts[group] + getKeySplitColumn(pref, group, keySplit)] = MMseqsNode::getRecordChecksum(keySplitAnswers, answerSize);
                 bool isOwn = keySplit >= ownFirst && keySplit < ownEnd;
                 batchWriter.write(isOwn ? ownFds[group] : fileno(writer.file), isOwn ? ownNames[group] : writer.partName.c_str(), keySplitAnswers, answerSize,
                                   writer.getPartOffset(answerStarts[keySplit]));
@@ -2653,8 +2787,10 @@ static std::string answerHashRanges(const Parameters &par, const KmerExchange &e
         }
     }
     delete[] rowBuffers;
+    printPhaseSeconds("waiting for reads while " + phase, batchReader->getWaitSeconds());
     delete batchReader;
     batchWriter.waitWrites();
+    printPhaseSeconds("waiting for writes while " + phase, batchWriter.getWaitSeconds());
     for (; nextGroup < groupCount; nextGroup++) {
         finishPrefExchangeGroup(punches, pref, sentPrefix, groupParts[nextGroup], sentKind, nextGroup);
     }
@@ -2809,6 +2945,11 @@ template <typename T, bool includeAdjacency, typename L>
 static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatrix *subMat, const KmerExchange &exchange, KeySplitPref &pref,
                                   const std::vector<std::vector<PrefExchangeFile> > &markGroups, const std::vector<std::vector<PrefExchangeFile> > &repGroups,
                                   size_t &prefSize, size_t &pairCount, size_t &sortedPairCount, size_t &repSplitCount) {
+    Timer firstReadTimer;
+    double sequenceWaitAtStart = seqDbr.getReadWaitSeconds();
+    double collectSeconds = 0;
+    double sortSeconds = 0;
+    double encodeSeconds = 0;
     Debug::Progress progress(100);
     PrefExchangeWriter countWriter(getPrefExchangeName(par.db2 + ".piece_counts", MMseqsNode::rank, 0));
     AnswerGroupParts repParts(par.db2 + ".reps", REP_FILES, repGroups);
@@ -2854,9 +2995,9 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
     }
     std::vector<size_t> neededBits(pref.hashRangeCount);
     std::vector<BatchReader::ReadRequest> spillReads;
-    std::vector<BatchReader::ReadRequest> markReads;
-    std::vector<BatchReader::ReadRequest> repReads;
-    std::vector<BatchReader::ReadRequest> nextRepReads;
+    ExchangeReads markReads;
+    ExchangeReads repReads;
+    ExchangeReads nextRepReads;
     auto startKeySplitReads = [&](size_t order, bool isRepRead) {
         NeededGroups &needed = pref.neededGroups[keySplitOrder[order].second];
         if (keySplitOrder[order].first == 2) {
@@ -2931,7 +3072,8 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
             }
         } else if (keySplitOrder[order].first == 2) {
             batchReader.waitAsyncRead();
-            punches.punch(markReads);
+            checkExchangeRegions(markReads, par.threads);
+            punches.punch(markReads.requests);
             closeKeySplitAnswers(par, pref, markParts, punches, ownKeySplit, nextOwnKeySplit, false);
             repReads = readKeySplitAnswers(pref, repParts, punches, ownKeySplit, repAnswers, repAnswerSize, true, batchReader);
             const KeySplitKmers &keySplitKmers = getKeySplitKmers<T, includeAdjacency, L>(par, seqDbr, subMat, exchange, pref, keySplit, ownKeySplit);
@@ -2946,7 +3088,11 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
 
         // read the reps
         batchReader.waitAsyncRead();
-        punches.punch(repReads);
+        if (order == 0) {
+            printPhaseSeconds("writing candidate pairs up to the first read", firstReadTimer.getTimediff());
+        }
+        checkExchangeRegions(repReads, par.threads);
+        punches.punch(repReads.requests);
         closeKeySplitAnswers(par, pref, repParts, punches, ownKeySplit, nextOwnKeySplit, false);
         // rows of sent groups start with their size
         for (size_t hashRange = 0, pos = 0; hashRange < pref.hashRangeCount; hashRange++) {
@@ -2991,7 +3137,8 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
         bool isNextRepRead = order + 1 < keySplitOrder.size() && keySplitOrder[order + 1].first != 2;
         if (isNextRepRead) {
             std::vector<std::vector<size_t> > nextOffsets;
-            size_t nextSize = readKeySplitAnswerOffsets(pref, repParts, punches, nextOwnKeySplit, nextOffsets);
+            std::vector<std::vector<size_t> > nextChecksums;
+            size_t nextSize = readKeySplitAnswerOffsets(pref, repParts, punches, nextOwnKeySplit, nextOffsets, nextChecksums);
             size_t repSplitLimit = getSplitPairLimit(usedMemory);
             size_t readAheadLimit = getSplitPairLimit(usedMemory + nextSize);
             isNextRepRead = usedMemory + nextSize + 2 * readAheadLimit * pairBytes <= exchange.keySplitMemoryLimit
@@ -3022,6 +3169,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
         keySplitWriter.prevRep = 0;
         size_t countColumns = 0;
         for (DBKeyType repBegin = keySplitRepBegin; repBegin < keySplitRepEnd; repSplitCount++) {
+            Timer repSplitTimer;
             // collect the pairs of a rep split
 #pragma omp parallel for schedule(static) num_threads(par.threads)
             for (size_t thread = 0; thread < threadRecentPairs.size(); thread++) {
@@ -3181,9 +3329,13 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
                     std::fill(pairs + blockPos, pairs + blockEnd, sentinel);
                 }
             }
+            collectSeconds += repSplitTimer.getTimediff();
+            repSplitTimer.reset();
             SORT_PARALLEL(pairs, pairs + pairEnd, compareClusterPairs());
             pairEnd = std::lower_bound(pairs, pairs + pairEnd, sentinel, compareClusterPairs()) - pairs;
             sortedPairCount += pairEnd;
+            sortSeconds += repSplitTimer.getTimediff();
+            repSplitTimer.reset();
 
             // write the partitions in tasks of about equal pairs
             size_t firstInnerPartition = getRepPartition(pref, repBegin) + 1;
@@ -3210,12 +3362,16 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
             taskCount = taskReps.size() - 1;
             taskWriters.resize(taskCount);
             size_t repSplitPairCount = 0;
+            // std::unique moves pairs, so find all bounds first
+            std::vector<ClusterPair *> taskPairStarts(taskCount + 1);
+            for (size_t task = 0; task <= taskCount; task++) {
+                ClusterPair first = { taskReps[task], 0 };
+                taskPairStarts[task] = std::lower_bound(pairs, pairs + pairEnd, first, compareClusterPairs());
+            }
 #pragma omp parallel for schedule(dynamic, 1) num_threads(par.threads) reduction(+:repSplitPairCount)
             for (size_t task = 0; task < taskCount; task++) {
-                ClusterPair first = { taskReps[task], 0 };
-                ClusterPair end = { taskReps[task + 1], 0 };
-                ClusterPair *taskPairs = std::lower_bound(pairs, pairs + pairEnd, first, compareClusterPairs());
-                size_t taskPairCount = std::unique(taskPairs, std::lower_bound(taskPairs, pairs + pairEnd, end, compareClusterPairs()), isSameClusterPair()) - taskPairs;
+                ClusterPair *taskPairs = taskPairStarts[task];
+                size_t taskPairCount = std::unique(taskPairs, taskPairStarts[task + 1], isSameClusterPair()) - taskPairs;
                 PartitionWriter &writer = taskWriters[task];
                 if (task == 0) {
                     writer.nextPartition = keySplitWriter.nextPartition;
@@ -3236,6 +3392,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
                 }
             }
             pairCount += repSplitPairCount;
+            encodeSeconds += repSplitTimer.getTimediff();
             std::vector<size_t> taskDataOffsets(taskCount);
             std::vector<size_t> taskPieceOffsets(taskCount);
             size_t repSplitPieceSize = 0;
@@ -3245,7 +3402,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
             closePendingPrefFile();
             if (countColumns > 0 && countWriter.getPartOffset(countWriter.size) + repSplitPieceSize > EXCHANGE_PART_SIZE) {
                 for (; countColumns <= partitionCount; countColumns++) {
-                    countWriter.flushOffsets.push_back(countWriter.size);
+                    countWriter.addColumn(countWriter.size, countColumns == 0);
                 }
                 countColumns = 0;
             }
@@ -3258,11 +3415,15 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
                     indexData.push_back(writer.indexData[i]);
                     indexData.push_back(dataSize + writer.indexData[i + 1]);
                 }
+                size_t pieceStart = 0;
                 for (size_t i = 0; i < writer.piecePartitions.size(); i++) {
                     for (; countColumns <= writer.piecePartitions[i].first; countColumns++) {
-                        countWriter.flushOffsets.push_back(countWriter.size + writer.piecePartitions[i].second);
+                        XXH64_update(&countWriter.regionChecksum, writer.pieces.data() + pieceStart, writer.piecePartitions[i].second - pieceStart);
+                        pieceStart = writer.piecePartitions[i].second;
+                        countWriter.addColumn(countWriter.size + pieceStart, countColumns == 0);
                     }
                 }
+                XXH64_update(&countWriter.regionChecksum, writer.pieces.data() + pieceStart, writer.pieces.size() - pieceStart);
                 taskDataOffsets[task] = dataSize;
                 taskPieceOffsets[task] = countWriter.getPartOffset(countWriter.size);
                 dataSize += writer.data.size();
@@ -3283,7 +3444,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
         }
         delete[] pairs;
         for (; countColumns <= partitionCount; countColumns++) {
-            countWriter.flushOffsets.push_back(countWriter.size);
+            countWriter.addColumn(countWriter.size, countColumns == 0);
         }
         keySplitWriter.data.clear();
         keySplitWriter.indexData.clear();
@@ -3296,7 +3457,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
         if (isNextRepRead) {
             std::swap(repAnswers, nextRepAnswers);
             std::swap(repAnswerSize, nextRepAnswerSize);
-            repReads.swap(nextRepReads);
+            std::swap(repReads, nextRepReads);
             delete[] nextRepAnswers;
             nextRepAnswers = NULL;
             nextRepAnswerSize = 0;
@@ -3313,9 +3474,16 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
         MMseqsNode::printProgress(progress, order, order + 1, keySplitOrder.size());
     }
     closePendingPrefFile();
+    printPhaseSeconds("collecting candidate pairs", collectSeconds);
+    printPhaseSeconds("sorting candidate pairs", sortSeconds);
+    printPhaseSeconds("encoding candidate pairs", encodeSeconds);
+    printPhaseSeconds("waiting for reads while writing candidate pairs", batchReader.getWaitSeconds() + spillReader.getWaitSeconds() + seqDbr.getReadWaitSeconds() - sequenceWaitAtStart);
+    printPhaseSeconds("waiting for writes while writing candidate pairs", batchWriter.getWaitSeconds());
     delete[] repAnswers;
     if (countWriter.flushOffsets.empty()) {
-        countWriter.flushOffsets.assign(partitionCount + 1, countWriter.size);
+        for (size_t column = 0; column <= partitionCount; column++) {
+            countWriter.addColumn(countWriter.size, column == 0);
+        }
     }
     punches.wait();
     publishFinishedGroups(par, punches, pref.progress);
@@ -3323,6 +3491,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
 }
 
 static std::string writeSizeClasses(const Parameters &par, const KmerExchange &exchange, KeySplitPref &pref, const std::vector<PrefExchangeFile> &countFiles, size_t &classSize) {
+    Timer firstReadTimer;
     Debug::Progress progress(100);
     std::string prefix = par.db2 + ".piece_counts";
     size_t firstPartition = pref.partitionNodeOffsets[MMseqsNode::rank];
@@ -3331,7 +3500,8 @@ static std::string writeSizeClasses(const Parameters &par, const KmerExchange &e
     PrefExchangeParts parts = openPrefExchangeFiles(pref, prefix, 0, countFiles);
     size_t nodeCount = countFiles.size();
     std::vector<std::vector<size_t> > tables(nodeCount);
-    readTables(parts, countFiles, firstPartition, ownPartitions + 1, tables);
+    std::vector<std::vector<size_t> > checksums(nodeCount);
+    readTables(parts, countFiles, firstPartition, ownPartitions + 1, tables, checksums);
     std::vector<size_t> partitionSizes(ownPartitions, 0);
     for (size_t node = 0; node < nodeCount; node++) {
         size_t flushCount = countFiles[node].flushCount;
@@ -3376,7 +3546,12 @@ static std::string writeSizeClasses(const Parameters &par, const KmerExchange &e
             }
         }
         counts.resize(readSize);
-        punches.punch(readTableColumns(parts, countFiles, tables, passFirst, passEnd, counts.data(), false, batchReader));
+        ExchangeReads countReads = readTableColumns(parts, countFiles, tables, checksums, passFirst, passEnd, counts.data(), false, batchReader);
+        if (pass == 0) {
+            printPhaseSeconds("counting the candidate pairs of each representative up to the first read", firstReadTimer.getTimediff());
+        }
+        checkExchangeRegions(countReads, par.threads);
+        punches.punch(countReads.requests);
 
         // decode, sort and encode the partitions
         std::vector<size_t> partitionPrefSizes(passPartitions, 0);
@@ -3787,7 +3962,7 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
     FileUtil::checkRlimitNoFile(fixedOpenFiles + getPartCount(countGroups) + pref.targetSplitKeyOffsets.size());
     std::string rows = writeSizeClasses(par, exchange, pref, countFiles, classSize);
     MMseqsNode::addPhaseTime(values, "counting the candidate pairs of each representative", phaseTimer);
-    MMseqsNode::addPhaseValue(values, "Candidate pair data written", MMseqsNode::formatBytes(prefSize + classSize));
+    MMseqsNode::addPhaseValue(values, "Candidate pair data written", MMseqsNode::formatBytes(prefSize + classSize) + ", " + MMseqsNode::formatBytes(classSize) + " of it in size class files");
     if (par.localTmp.empty() == false) {
         size_t exchangeSize = countFiles[MMseqsNode::rank].size;
         for (size_t group = 0; group < pref.hashRangeGroups; group++) {

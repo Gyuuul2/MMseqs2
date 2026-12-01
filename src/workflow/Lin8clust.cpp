@@ -11,10 +11,42 @@
 
 extern void setLinclustWorkflowDefaults(Parameters *p);
 
+void setLin8clustWorkflowDefaults(Parameters *p) {
+    setLinclustWorkflowDefaults(p);
+    p->clustHash = true;
+}
+
+void setLin8clustAutomagicParameters(Parameters& par) {
+    const bool nonSymetric = (par.covMode == Parameters::COV_MODE_TARGET || par.covMode == Parameters::COV_MODE_QUERY);
+    if (par.PARAM_CLUSTER_MODE.wasSet == false) {
+        if (nonSymetric) {
+            par.clusteringMode = Parameters::GREEDY_MEM;
+        } else {
+            par.clusteringMode = Parameters::SET_COVER;
+        }
+    }
+    if (par.PARAM_ALPH_SIZE.wasSet == false) {
+        par.alphabetSize = MultiParam<NuclAA<int>>(NuclAA<int>(Parameters::CLUST_LINEAR_DEFAULT_ALPH_SIZE, 5));
+    }
+    par.includeCountTable = false;
+    par.countTableIteration = 0;
+    if (par.PARAM_INCLUDE_ADJACENCY.wasSet == false && par.PARAM_NUM_ADJACENCY.wasSet == false) {
+        if (nonSymetric) {
+            par.adjIteration = (par.seqIdThr < 0.5f) ? 7 : Parameters::CLUST_LINEAR2_NUM_ADJACENCY;
+        } else {
+            // more adjacency to make up for no count table
+            par.adjIteration = (par.seqIdThr < 0.5f) ? 6 : 4;
+        }
+    }
+    // like linclust2
+    if (par.seqIdThr >= 0.7f && par.PARAM_LINCLUST_ITERATIONS.wasSet == false) {
+        par.linclustIterations = 1;
+    }
+}
+
 int lin8clust(int argc, const char **argv, const Command& command) {
     Parameters& par = Parameters::getInstance();
-    setLinclustWorkflowDefaults(&par);
-    par.clustHash = true;
+    setLin8clustWorkflowDefaults(&par);
     par.PARAM_ADD_BACKTRACE.addCategory(MMseqsParameter::COMMAND_EXPERT);
     par.PARAM_ALT_ALIGNMENT.addCategory(MMseqsParameter::COMMAND_EXPERT);
     par.PARAM_ZDROP.addCategory(MMseqsParameter::COMMAND_EXPERT);
@@ -25,7 +57,7 @@ int lin8clust(int argc, const char **argv, const Command& command) {
     par.PARAM_INCLUDE_ONLY_EXTENDABLE.addCategory(MMseqsParameter::COMMAND_EXPERT);
     par.PARAM_NODE_RUNNER.removeCategory(MMseqsParameter::COMMAND_EXPERT);
 
-    par.parseParameters(argc, argv, command, true, 0, 0);
+    par.parseParameters(argc, argv, command, false, 0, 0);
     std::string tmpDir = par.db3;
     std::string hash = SSTR(par.hashParameter(command.databases, par.filenames, par.lin8clustworkflow));
     if (par.reuseLatest) {
@@ -47,39 +79,13 @@ int lin8clust(int argc, const char **argv, const Command& command) {
         EXIT(EXIT_FAILURE);
     }
 
-    const bool nonSymetric = (par.covMode == Parameters::COV_MODE_TARGET || par.covMode == Parameters::COV_MODE_QUERY);
-    if (par.PARAM_CLUSTER_MODE.wasSet == false) {
-        if (nonSymetric) {
-            par.clusteringMode = Parameters::GREEDY_MEM;
-        } else {
-            par.clusteringMode = Parameters::SET_COVER;
-        }
-        std::string cluMode = (par.clusteringMode == Parameters::GREEDY_MEM) ? "GREEDY MEM" : "SET COVER";
-        Debug(Debug::INFO) << "Set cluster mode " << cluMode << ".\n";
-    }
+    setLin8clustAutomagicParameters(par);
     if (par.clusteringMode != Parameters::SET_COVER && par.clusteringMode != Parameters::GREEDY && par.clusteringMode != Parameters::GREEDY_MEM) {
         Debug(Debug::ERROR) << "align2clust supports only --cluster-mode " << Parameters::SET_COVER << ", " << Parameters::GREEDY << " and " << Parameters::GREEDY_MEM
                             << " for linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";
         EXIT(EXIT_FAILURE);
     }
-    if (par.PARAM_ALPH_SIZE.wasSet == false) {
-        par.alphabetSize = MultiParam<NuclAA<int>>(NuclAA<int>(Parameters::CLUST_LINEAR_DEFAULT_ALPH_SIZE, 5));
-    }
-    par.includeCountTable = false;
-    par.countTableIteration = 0;
-    if (par.PARAM_INCLUDE_ADJACENCY.wasSet == false && par.PARAM_NUM_ADJACENCY.wasSet == false) {
-        if (nonSymetric) {
-            par.adjIteration = (par.seqIdThr < 0.5f) ? 7 : Parameters::CLUST_LINEAR2_NUM_ADJACENCY;
-        } else {
-            // more adjacency to make up for no count table
-            par.adjIteration = (par.seqIdThr < 0.5f) ? 6 : 4;
-        }
-    }
-    // like linclust2
-    if (par.seqIdThr >= 0.7f && par.PARAM_LINCLUST_ITERATIONS.wasSet == false) {
-        par.linclustIterations = 1;
-        Debug(Debug::INFO) << "Set linclust iterations to " << par.linclustIterations << "\n";
-    }
+    par.printParameters(command.cmd, argc, argv, *command.params);
 
     CommandCaller cmd;
     cmd.addVariable("MERGECLU_PAR", par.createParameterString(par.mergeclusters).c_str());

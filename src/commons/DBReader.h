@@ -302,11 +302,13 @@ public:
     void setLocalBlockCacheSize(size_t cacheSize) { localBlockCacheSize = cacheSize; }
     bool isLocalBlock(size_t block) const { return localBlocks.empty() == false && localBlocks[block]; }
     size_t getLoadBufferSize(size_t keyBegin, size_t keyEnd);
-    void setLocalCopyFds(const std::vector<int> &fds) { localCopyFds = fds; }
+    // the names outlive the reads
+    void setLocalCopyFiles(const std::vector<int> &fds, const std::vector<std::string> *names) { localCopyFds = fds; localCopyNames = names; }
     // 0 or the errno of the failed write
     int writeLoadedData(const std::vector<int> &fds);
     bool copyCachedBlockData(size_t block, size_t offset, size_t size, char *data) const;
     bool isCachedBlock(size_t block) const { return cachedBlocks.find(block) != cachedBlocks.end(); }
+    double getReadWaitSeconds() const { return (batchReader != NULL) ? batchReader->getWaitSeconds() : 0; }
 
     // linfinity headers
     size_t getNamesSize(size_t keyBegin, size_t keyEnd);
@@ -707,6 +709,7 @@ private:
     size_t localBlockCacheSize;
     size_t cachedLocalBlockSize;
     std::vector<int> localCopyFds;
+    const std::vector<std::string> *localCopyNames;
     bool prepareBufferToLoad(EntryReadBuffer &bufferToLoadInto, size_t keyBegin, size_t keyEnd, const std::vector<DBKeyType> *keys, size_t freeKeyEnd = SIZE_MAX);
 
     bool dataMapped;
