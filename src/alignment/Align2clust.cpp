@@ -246,23 +246,14 @@ static void assignSetCoverCandidates(std::vector<SetCoverCandidate> &candidates,
     }
 }
 
-static size_t computeReorderCapacity(const Parameters &par, size_t dbSize, int mode, size_t resultCount, size_t keyBitsSize, bool isDeferring, size_t &deferredLimit) {
-    size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
-
-    size_t resultSize = sizeof(ClusterResult) + (par.maxResListLen + 1) * (sizeof(DBLocalId) + (isDeferring ? sizeof(SwipeSeed) : 0));
-    // pending reps of every thread
-    size_t fixedMemory = dbSize * sizeof(ClusterAssignment) + keyBitsSize + static_cast<size_t>(par.threads) * SwipeExtender::LANES * SwipeExtender::LANES * resultSize;
-    if (mode == Parameters::SET_COVER) {
-        fixedMemory += dbSize * sizeof(PrefInfo);
-    }
-
+static size_t computeReorderCapacity(size_t memoryLimit, size_t fixedMemory, size_t resultSize, size_t resultCount, size_t minCapacity, bool isDeferring, size_t &deferredLimit) {
     size_t budget = 0;
     if (memoryLimit > fixedMemory) {
         budget = static_cast<size_t>(static_cast<double>(memoryLimit - fixedMemory) * 0.9);
     }
 
     // deferred sets share the budget with the reorder slots
-    size_t capacity = std::min(resultCount, std::max((size_t) 1, (isDeferring ? budget / 2 : budget) / resultSize));
+    size_t capacity = std::min(resultCount, std::max(minCapacity, (isDeferring ? budget / 2 : budget) / resultSize));
     capacity = std::max((size_t) 1, capacity);
     deferredLimit = budget - std::min(budget, capacity * resultSize);
 
@@ -1123,7 +1114,41 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
     const bool isDeferring = mode == Parameters::SET_COVER && isSwipeEnabled && cluDbr == NULL && alnWriter == NULL;
     size_t align2clustResultCount = (mode == Parameters::SET_COVER) ? dbSize : alnDbr.getSize();
     size_t deferredLimit = 0;
-    size_t reorderCapacityChosen = computeReorderCapacity(par, dbSize, mode, align2clustResultCount, (keyBits != NULL) ? keyWords * sizeof(KeyBits) : 0, isDeferring, deferredLimit);
+    size_t db_maxseqlen = seqDbr->getMaxSeqLen();
+    if (cluSeqDbr != NULL) {
+        db_maxseqlen = std::max(db_maxseqlen, cluSeqDbr->getMaxSeqLen());
+    }
+    size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
+    size_t resultSize = sizeof(ClusterResult) + (par.maxResListLen + 1) * (sizeof(DBLocalId) + (isDeferring ? sizeof(SwipeSeed) : 0));
+    // the SWIPE queues of all threads
+    size_t swipeQueueReps = static_cast<size_t>(par.threads) * SwipeExtender::LANES * SwipeExtender::LANES;
+    size_t fixedMemory = dbSize * sizeof(ClusterAssignment) + ((keyBits != NULL) ? keyWords * sizeof(KeyBits) : 0) + swipeQueueReps * resultSize;
+    if (mode == Parameters::SET_COVER) {
+        fixedMemory += dbSize * sizeof(PrefInfo);
+    }
+    // lengthOrder, assignment and the sequence copies of the SWIPE queues
+    size_t alignMemory = fixedMemory + dbSize * (sizeof(DBLocalId) + sizeof(std::pair<DBKeyType, DBKeyType>)) + swipeQueueReps * 5 * db_maxseqlen;
+    size_t freeMemory = memoryLimit - std::min(memoryLimit, alignMemory);
+    size_t sequenceBytes = seqDbr->getTotalDataSize();
+    if (cluDbr != NULL) {
+        // round 2 also maps the member sequences, input_rep links the source data file
+        struct stat seqStat, cluSeqStat;
+        bool isSameFile = FileUtil::statSharedFile(seqDbr->getDataFileNames()[0], &seqStat) && FileUtil::statSharedFile(cluSeqDbr->getDataFileNames()[0], &cluSeqStat)
+                          && seqStat.st_dev == cluSeqStat.st_dev && seqStat.st_ino == cluSeqStat.st_ino;
+        sequenceBytes += cluDbr->getTotalDataSize() + (isSameFile ? 0 : cluSeqDbr->getTotalDataSize());
+    }
+    const bool isPrefBatched = alnDbr.isCompressed() == DBReader<DBKeyType>::UNCOMPRESSED && (par.preloadMode == Parameters::PRELOAD_MODE_FREAD
+                               || (par.preloadMode == Parameters::PRELOAD_MODE_AUTO && sequenceBytes + alnDbr.getTotalDataSize() > freeMemory));
+    // the rest goes half to the ring and half to the two prefilter buffers
+    size_t prefBufferSize = isPrefBatched ? (freeMemory - std::min(freeMemory, sequenceBytes)) / 4 : 0;
+    Debug(Debug::INFO) << "Prefilter " << MMseqsNode::formatBytes(alnDbr.getTotalDataSize()) << (isPrefBatched ? " read in windows of " + MMseqsNode::formatBytes(prefBufferSize) : " mapped")
+                       << " (sequences " << MMseqsNode::formatBytes(sequenceBytes) << ", free memory " << MMseqsNode::formatBytes(freeMemory) << ")\n";
+    if (par.preloadMode == Parameters::PRELOAD_MODE_MMAP_TOUCH) {
+        seqDbr->readMmapedDataInMemory();
+    }
+    // a window fills the SWIPE queue of every thread, and the ring holds all queued reps
+    size_t reorderCapacityChosen = computeReorderCapacity(memoryLimit, isPrefBatched ? alignMemory + sequenceBytes + 2 * prefBufferSize : fixedMemory, resultSize, align2clustResultCount,
+                                                          isPrefBatched ? swipeQueueReps : 1, isDeferring, deferredLimit);
     {
         std::lock_guard<std::mutex> lock(clusterMutex);
         reorderCapacity = reorderCapacityChosen;
@@ -1219,9 +1244,13 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
     size_t endRange = (mode == Parameters::SET_COVER) ? dbSize : alnDbr.getSize();
     unsigned int swMode = Alignment::initSWMode(par.alignmentMode, par.covThr, par.seqIdThr);
     Debug::Progress progress(endRange);
-    size_t db_maxseqlen = seqDbr->getMaxSeqLen();
-    if (cluSeqDbr != NULL) {
-        db_maxseqlen = std::max(db_maxseqlen, cluSeqDbr->getMaxSeqLen());
+    // a window of positions whose prefilter entries were read, the next one is read meanwhile
+    size_t windowEnd = isPrefBatched ? 0 : endRange;
+    size_t nextWindowEnd = 0;
+    std::vector<DBKeyType> nextWindowIds;
+    const size_t pageSize = Util::getPageSize();
+    if (isPrefBatched) {
+        alnDbr.openBatchReader();
     }
 #pragma omp parallel
     {
@@ -1427,173 +1456,211 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
             alignPendingResults(true);
         };
 
+        size_t windowBegin = 0;
+        while (windowBegin < endRange) {
+            // the first pass only starts reading the first window
+            if (isPrefBatched) {
+                if (threadIdx == 0) {
+                    windowEnd = nextWindowEnd;
+                    alnDbr.loadData(nextWindowIds);
+                }
+#pragma omp barrier
+                // a rep assigned now stays assigned and is skipped before its entry is read
+                if (threadIdx == 0 && windowEnd < endRange) {
+                    nextWindowIds.clear();
+                    size_t windowBytes = 0;
+                    for (nextWindowEnd = windowEnd; nextWindowEnd < endRange; nextWindowEnd++) {
+                        size_t rep = (mode == Parameters::SET_COVER) ? prefRepSizePair[nextWindowEnd].id : ((lengthOrder != NULL) ? lengthOrder[nextWindowEnd] : nextWindowEnd);
+                        if (loadAssignedCluster(assignedCluster, rep) != DB_LOCAL_ID_INVALID) {
+                            continue;
+                        }
+                        size_t alnId = alnDbr.getId(seqDbr->getDbKey(rep));
+                        // a read rounds an entry out to pages
+                        size_t entryBytes = alnDbr.getEntryLen(alnId) + 2 * pageSize;
+                        if (nextWindowIds.size() >= swipeQueueReps && windowBytes + entryBytes > prefBufferSize) {
+                            break;
+                        }
+                        windowBytes += entryBytes;
+                        nextWindowIds.push_back(alnId);
+                    }
+                    SORT_SERIAL(nextWindowIds.begin(), nextWindowIds.end());
+                    alnDbr.prefetchData(nextWindowIds);
+                }
+            }
 #pragma omp for schedule(dynamic, 1) nowait
-        for (size_t i = 0; i < endRange; i++) {
-            progress.updateProgress();
-            if (swipeTargets.targetKeys.empty() || swipeTargets.targetKeys.size() + acceptedTargets.size() + pendingResults.size() >= SwipeExtender::LANES * SwipeExtender::LANES) {
-                alignPendingResults(false);
-            }
-            ClusterResult clusterResult;
-            clusterResult.sequenceIdx = i;
-            targetsWithDiagonal.clear();
-            if (includeAlignFiles) {
-                alnResultBuffer.clear();
-            }
-
-            size_t representativeId;
-            DBKeyType queryKey;
-
-            if (mode == Parameters::SET_COVER) {
-                representativeId = prefRepSizePair[i].id;
-                queryKey = seqDbr->getDbKey(representativeId);
-                clusterResult.prefSize = prefRepSizePair[i].size;
-            } else {
-                representativeId = (lengthOrder != NULL) ? lengthOrder[i] : static_cast<DBLocalId>(i);
-                queryKey = seqDbr->getDbKey(representativeId);
-                clusterResult.prefSize = 0;
-            }
-            clusterResult.representativeId = representativeId;
-
-            if (loadAssignedCluster(assignedCluster, representativeId) != DB_LOCAL_ID_INVALID) {
-                pendingResults.push_back(std::move(clusterResult));
-                acceptedTargetOffsets.push_back(acceptedTargets.size());
+            for (size_t i = windowBegin; i < windowEnd; i++) {
+                progress.updateProgress();
+                if (swipeTargets.targetKeys.empty() || swipeTargets.targetKeys.size() + acceptedTargets.size() + pendingResults.size() >= SwipeExtender::LANES * SwipeExtender::LANES) {
+                    alignPendingResults(false);
+                }
+                ClusterResult clusterResult;
+                clusterResult.sequenceIdx = i;
+                targetsWithDiagonal.clear();
                 if (includeAlignFiles) {
-                    pendingAln.emplace_back();
+                    alnResultBuffer.clear();
                 }
-                continue;
-            }
 
-            size_t alignmentId = alnDbr.getId(queryKey);
-            char *alignmentData = alnDbr.getData(alignmentId, threadIdx);
-            size_t prefSize = 0;
-            DBKeyType prevKey = DB_KEY_INVALID;
-            while (*alignmentData != '\0') {
-                hit_t hit = QueryMatcher::parsePrefilterHit(alignmentData);
-                size_t targetId = getSeqId(hit.seqId);
-                if (mode == Parameters::SET_COVER || loadAssignedCluster(assignedCluster, targetId) == DB_LOCAL_ID_INVALID) {
-                    targetsWithDiagonal.push_back(std::make_pair(targetId, hit));
-                }
-                alignmentData = Util::skipLine(alignmentData);
-                prefSize += (hit.seqId != prevKey);
-                prevKey = hit.seqId;
-            }
-            clusterResult.prefSize = prefSize;
+                size_t representativeId;
+                DBKeyType queryKey;
 
-            size_t queryId = representativeId;
-            size_t queryLength = seqDbr->getSeqLen(queryId);
-            // no copy when the only target is the rep itself
-            if (targetsWithDiagonal.size() > 1 || (targetsWithDiagonal.empty() == false && targetsWithDiagonal[0].first != queryId)) {
-                if (nucleotideAligners != NULL) {
-                    copyNucleotides(scoring.subMat, seqDbr->getData(queryId, threadIdx), queryLength, false, querySeqBuffer);
+                if (mode == Parameters::SET_COVER) {
+                    representativeId = prefRepSizePair[i].id;
+                    queryKey = seqDbr->getDbKey(representativeId);
+                    clusterResult.prefSize = prefRepSizePair[i].size;
                 } else {
-                    querySeqBuffer.assign(seqDbr->getData(queryId, threadIdx), queryLength);
+                    representativeId = (lengthOrder != NULL) ? lengthOrder[i] : static_cast<DBLocalId>(i);
+                    queryKey = seqDbr->getDbKey(representativeId);
+                    clusterResult.prefSize = 0;
                 }
-                query.mapSequence(queryId, queryKey, querySeqBuffer.c_str(), queryLength);
-                blockAligner.setQuery(&query);
-            }
-            bool blockAlignerInitialized = false;
-            if (nucleotideAligners != NULL) {
-                nucleotideAligners->startRep();
-            }
-            matcherInitialized = false;
-            swipeMembers.startRep();
-            swipeTargets.startRep(queryKey);
-            // defer extensions while the deferred sets fit their memory
-            std::vector<SwipeSeed> *swipeSeeds = (isDeferring && deferredSetBytes <= deferredSetLimit) ? &clusterResult.swipeSeeds : NULL;
-            size_t forwardAcceptedTarget = SIZE_MAX;
+                clusterResult.representativeId = representativeId;
 
-            for (size_t targetIdx = 0; targetIdx < targetsWithDiagonal.size(); targetIdx++) {
                 if (loadAssignedCluster(assignedCluster, representativeId) != DB_LOCAL_ID_INVALID) {
-                    break;
-                }
-
-                size_t targetId = targetsWithDiagonal[targetIdx].first;
-                DBKeyType targetKey = seqDbr->getDbKey(targetId);
-
-                bool isIdentity = (queryKey == targetKey);
-                if (isIdentity) {
-                    clusterResult.memberIds.push_back(queryId);
+                    pendingResults.push_back(std::move(clusterResult));
+                    acceptedTargetOffsets.push_back(acceptedTargets.size());
                     if (includeAlignFiles) {
-                        std::string backtrace = par.addBacktrace ? std::string(queryLength, 'M') : std::string();
-                        const char *selfSeq = seqDbr->getData(queryId, threadIdx);
-                        unsigned int selfScore = DistanceCalculator::computeSubstitutionDistance(selfSeq, selfSeq, queryLength, scoring.fastMatrix.matrix, true);
-                        Matcher::result_t selfResult(queryKey, static_cast<int>(scoring.evaluer.computeBitScore(selfScore) + 0.5), 1.0f, 1.0f, 1.0f, 0.0,
-                            queryLength, 0, queryLength - 1, queryLength, 0, queryLength - 1, queryLength, backtrace);
-                        appendAlignmentResult(alnResultBuffer, alnLineBuffer.data(), selfResult, par.addBacktrace);
+                        pendingAln.emplace_back();
                     }
                     continue;
                 }
 
-                if (loadAssignedCluster(assignedCluster, targetId) != DB_LOCAL_ID_INVALID) {
-                    continue;
+                size_t alignmentId = alnDbr.getId(queryKey);
+                char *alignmentData = alnDbr.getData(alignmentId, threadIdx);
+                size_t prefSize = 0;
+                DBKeyType prevKey = DB_KEY_INVALID;
+                while (*alignmentData != '\0') {
+                    hit_t hit = QueryMatcher::parsePrefilterHit(alignmentData);
+                    size_t targetId = getSeqId(hit.seqId);
+                    if (mode == Parameters::SET_COVER || loadAssignedCluster(assignedCluster, targetId) == DB_LOCAL_ID_INVALID) {
+                        targetsWithDiagonal.push_back(std::make_pair(targetId, hit));
+                    }
+                    alignmentData = Util::skipLine(alignmentData);
+                    prefSize += (hit.seqId != prevKey);
+                    prevKey = hit.seqId;
                 }
-                const bool isReverse = reversePrefilterResult && targetsWithDiagonal[targetIdx].second.prefScore < 0;
-                // the reverse line of a target on both strands aligns only if its forward line did not pass
-                if (isReverse && targetId == forwardAcceptedTarget) {
-                    continue;
-                }
+                clusterResult.prefSize = prefSize;
 
-                const char *targetSequence = seqDbr->getData(targetId, threadIdx);
-                size_t targetLength = seqDbr->getSeqLen(targetId);
-                unsigned short diagonal = targetsWithDiagonal[targetIdx].second.diagonal;
-                // align the queued targets once they fill the lanes, within a rep unless member checks wait
-                if (memberChecks.isMemberCheckDeferred == false && swipeTargets.targetKeys.size() >= SwipeExtender::LANES * SwipeExtender::LANES) {
-                    alignPendingResults(false);
-                    for (size_t p = 0; p < swipePairs.size(); p++) {
-                        if (swipePairs[p].repKey == queryKey) {
-                            clusterResult.memberIds.push_back(getSeqId(swipePairs[p].memberKey));
-                            if (includeAlignFiles) {
-                                appendAlignmentResult(swipeAln, alnLineBuffer.data(), swipeResults[p], par.addBacktrace);
+                size_t queryId = representativeId;
+                size_t queryLength = seqDbr->getSeqLen(queryId);
+                // no copy when the only target is the rep itself
+                if (targetsWithDiagonal.size() > 1 || (targetsWithDiagonal.empty() == false && targetsWithDiagonal[0].first != queryId)) {
+                    if (nucleotideAligners != NULL) {
+                        copyNucleotides(scoring.subMat, seqDbr->getData(queryId, threadIdx), queryLength, false, querySeqBuffer);
+                    } else {
+                        querySeqBuffer.assign(seqDbr->getData(queryId, threadIdx), queryLength);
+                    }
+                    query.mapSequence(queryId, queryKey, querySeqBuffer.c_str(), queryLength);
+                    blockAligner.setQuery(&query);
+                }
+                bool blockAlignerInitialized = false;
+                if (nucleotideAligners != NULL) {
+                    nucleotideAligners->startRep();
+                }
+                matcherInitialized = false;
+                swipeMembers.startRep();
+                swipeTargets.startRep(queryKey);
+                // defer extensions while the deferred sets fit their memory
+                std::vector<SwipeSeed> *swipeSeeds = (isDeferring && deferredSetBytes <= deferredSetLimit) ? &clusterResult.swipeSeeds : NULL;
+                size_t forwardAcceptedTarget = SIZE_MAX;
+
+                for (size_t targetIdx = 0; targetIdx < targetsWithDiagonal.size(); targetIdx++) {
+                    if (loadAssignedCluster(assignedCluster, representativeId) != DB_LOCAL_ID_INVALID) {
+                        break;
+                    }
+
+                    size_t targetId = targetsWithDiagonal[targetIdx].first;
+                    DBKeyType targetKey = seqDbr->getDbKey(targetId);
+
+                    bool isIdentity = (queryKey == targetKey);
+                    if (isIdentity) {
+                        clusterResult.memberIds.push_back(queryId);
+                        if (includeAlignFiles) {
+                            std::string backtrace = par.addBacktrace ? std::string(queryLength, 'M') : std::string();
+                            const char *selfSeq = seqDbr->getData(queryId, threadIdx);
+                            unsigned int selfScore = DistanceCalculator::computeSubstitutionDistance(selfSeq, selfSeq, queryLength, scoring.fastMatrix.matrix, true);
+                            Matcher::result_t selfResult(queryKey, static_cast<int>(scoring.evaluer.computeBitScore(selfScore) + 0.5), 1.0f, 1.0f, 1.0f, 0.0,
+                                queryLength, 0, queryLength - 1, queryLength, 0, queryLength - 1, queryLength, backtrace);
+                            appendAlignmentResult(alnResultBuffer, alnLineBuffer.data(), selfResult, par.addBacktrace);
+                        }
+                        continue;
+                    }
+
+                    if (loadAssignedCluster(assignedCluster, targetId) != DB_LOCAL_ID_INVALID) {
+                        continue;
+                    }
+                    const bool isReverse = reversePrefilterResult && targetsWithDiagonal[targetIdx].second.prefScore < 0;
+                    // the reverse line of a target on both strands aligns only if its forward line did not pass
+                    if (isReverse && targetId == forwardAcceptedTarget) {
+                        continue;
+                    }
+
+                    const char *targetSequence = seqDbr->getData(targetId, threadIdx);
+                    size_t targetLength = seqDbr->getSeqLen(targetId);
+                    unsigned short diagonal = targetsWithDiagonal[targetIdx].second.diagonal;
+                    // align the queued targets once they fill the lanes, within a rep unless member checks wait
+                    if (memberChecks.isMemberCheckDeferred == false && swipeTargets.targetKeys.size() >= SwipeExtender::LANES * SwipeExtender::LANES) {
+                        alignPendingResults(false);
+                        for (size_t p = 0; p < swipePairs.size(); p++) {
+                            if (swipePairs[p].repKey == queryKey) {
+                                clusterResult.memberIds.push_back(getSeqId(swipePairs[p].memberKey));
+                                if (includeAlignFiles) {
+                                    appendAlignmentResult(swipeAln, alnLineBuffer.data(), swipeResults[p], par.addBacktrace);
+                                }
                             }
                         }
                     }
-                }
-                if (nucleotideAligners != NULL) {
-                    copyNucleotides(scoring.subMat, targetSequence, targetLength, false, targetSeqBuffer);
-                    targetSequence = targetSeqBuffer.c_str();
-                }
-                target.mapSequence(targetId, targetKey, targetSequence, targetLength);
-                bool isAccepted = false;
-                if (isReverse == false) {
-                    isAccepted = alignTarget(par, blockAligner, blockAlignerInitialized, query, target, scoring, diagonal, assignedCluster, targetId,
-                                             includeAlignFiles ? &targetResult : NULL, isSwipeEnabled ? &swipeTargets : NULL, swipeSeeds);
-                    forwardAcceptedTarget = isAccepted ? targetId : SIZE_MAX;
-                }
-                // without a prefilter strand, a nucleotide target not accepted here, queued or not, also goes to the reverse complemented rep
-                if (isReverse || (isAccepted == false && nucleotideAligners != NULL && reversePrefilterResult == false)) {
-                    isAccepted = alignReverseTarget(par, *nucleotideAligners, query, target, scoring, diagonal, assignedCluster, targetId,
-                                                    includeAlignFiles ? &targetResult : NULL, isSwipeEnabled ? &swipeTargets : NULL, swipeSeeds);
-                }
-                if (isAccepted && memberChecks.isMemberCheckDeferred) {
-                    acceptedTargets.push_back(std::make_pair(targetId, diagonal));
-                    if (includeAlignFiles) {
-                        acceptedTargetAln.emplace_back();
-                        appendAlignmentResult(acceptedTargetAln.back(), alnLineBuffer.data(), targetResult, par.addBacktrace);
+                    if (nucleotideAligners != NULL) {
+                        copyNucleotides(scoring.subMat, targetSequence, targetLength, false, targetSeqBuffer);
+                        targetSequence = targetSeqBuffer.c_str();
                     }
-                } else if (isAccepted && cluDbr != NULL) {
-                    isAccepted = alignTargetMembers(par, blockAligner, matcher, matcherInitialized, query, element, cluDbr, cluSeqDbr, targetKey, targetId,
-                                                    diagonal, swMode, threadIdx, includeAlignFiles ? &pendingMemberAln : NULL, alnLineBuffer.data(), memberChecks);
-                }
-                if (isAccepted) {
-                    if (includeAlignFiles && memberChecks.isMemberCheckDeferred == false) {
-                        appendAlignmentResult(alnResultBuffer, alnLineBuffer.data(), targetResult, par.addBacktrace);
-                        alnResultBuffer += pendingMemberAln;
+                    target.mapSequence(targetId, targetKey, targetSequence, targetLength);
+                    bool isAccepted = false;
+                    if (isReverse == false) {
+                        isAccepted = alignTarget(par, blockAligner, blockAlignerInitialized, query, target, scoring, diagonal, assignedCluster, targetId,
+                                                 includeAlignFiles ? &targetResult : NULL, isSwipeEnabled ? &swipeTargets : NULL, swipeSeeds);
+                        forwardAcceptedTarget = isAccepted ? targetId : SIZE_MAX;
                     }
-                    clusterResult.memberIds.push_back(targetId);
+                    // without a prefilter strand, a nucleotide target not accepted here, queued or not, also goes to the reverse complemented rep
+                    if (isReverse || (isAccepted == false && nucleotideAligners != NULL && reversePrefilterResult == false)) {
+                        isAccepted = alignReverseTarget(par, *nucleotideAligners, query, target, scoring, diagonal, assignedCluster, targetId,
+                                                        includeAlignFiles ? &targetResult : NULL, isSwipeEnabled ? &swipeTargets : NULL, swipeSeeds);
+                    }
+                    if (isAccepted && memberChecks.isMemberCheckDeferred) {
+                        acceptedTargets.push_back(std::make_pair(targetId, diagonal));
+                        if (includeAlignFiles) {
+                            acceptedTargetAln.emplace_back();
+                            appendAlignmentResult(acceptedTargetAln.back(), alnLineBuffer.data(), targetResult, par.addBacktrace);
+                        }
+                    } else if (isAccepted && cluDbr != NULL) {
+                        isAccepted = alignTargetMembers(par, blockAligner, matcher, matcherInitialized, query, element, cluDbr, cluSeqDbr, targetKey, targetId,
+                                                        diagonal, swMode, threadIdx, includeAlignFiles ? &pendingMemberAln : NULL, alnLineBuffer.data(), memberChecks);
+                    }
+                    if (isAccepted) {
+                        if (includeAlignFiles && memberChecks.isMemberCheckDeferred == false) {
+                            appendAlignmentResult(alnResultBuffer, alnLineBuffer.data(), targetResult, par.addBacktrace);
+                            alnResultBuffer += pendingMemberAln;
+                        }
+                        clusterResult.memberIds.push_back(targetId);
+                    }
                 }
-            }
 
-            if (includeAlignFiles) {
-                alnResultBuffer += swipeAln;
-                swipeAln.clear();
-                pendingAln.push_back(alnResultBuffer);
+                if (includeAlignFiles) {
+                    alnResultBuffer += swipeAln;
+                    swipeAln.clear();
+                    pendingAln.push_back(alnResultBuffer);
+                }
+                pendingResults.push_back(std::move(clusterResult));
+                acceptedTargetOffsets.push_back(acceptedTargets.size());
+                // after the rep, so its result does not wait
+                if (isDeferring && hasSetsToFinish) {
+                    alignPendingResults(false);
+                    finishSets();
+                }
             }
-            pendingResults.push_back(std::move(clusterResult));
-            acceptedTargetOffsets.push_back(acceptedTargets.size());
-            // after the rep, so its result does not wait
-            if (isDeferring && hasSetsToFinish) {
+            windowBegin = windowEnd;
+            if (isPrefBatched) {
+                // a thread waiting for ring space may need these results
                 alignPendingResults(false);
-                finishSets();
+#pragma omp barrier
             }
         }
         alignPendingResults(false);
@@ -1629,6 +1696,9 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         }
     }
 
+    if (isPrefBatched) {
+        alnDbr.releaseDataPages();
+    }
     std::pair<DBKeyType, DBKeyType> *assignment = new std::pair<DBKeyType, DBKeyType>[dbSize];
 #pragma omp parallel for schedule(static)
     for (size_t i = 0; i < dbSize; i++) {
