@@ -45,7 +45,8 @@ int main (int, const char**) {
         Sequence target(101, Parameters::DBTYPE_AMINO_ACIDS, &subMat, 0, false, false);
         query.mapSequence(0, 0, queryText.data(), queryText.size());
         target.mapSequence(1, 1, targetText.data(), targetText.size());
-        SwipeAligner swipe(&subMat, 66101, false, 1.0f, 11, 1);
+        SwipeAligner::BiasTable biasTable = SwipeAligner::createBiasTable(&subMat, 1.0f);
+        SwipeAligner swipe(&subMat, &biasTable, 66101, false, 11, 1);
         swipe.initQuery(&query);
         const unsigned char *targets[] = {target.numSequence};
         const int lengths[] = {target.L};
@@ -102,7 +103,7 @@ int main (int, const char**) {
         target.mapSequence(1, 1, letters.c_str(), letters.size());
         SubstitutionMatrix::FastMatrix fastMatrix = SubstitutionMatrix::createAsciiSubMat(subMat);
         EvalueComputation evaluer(100000, &subMat, 11, 1);
-        BlockAligner aligner(Parameters::DBTYPE_AMINO_ACIDS, &subMat, &fastMatrix, &evaluer, false, 0.0f, -11, -1, Util::computeMemory(0), 1);
+        BlockAligner aligner(Parameters::DBTYPE_AMINO_ACIDS, &subMat, &fastMatrix, NULL, &evaluer, false, -11, -1, Util::computeMemory(0), 1);
         aligner.setQuery(&query);
         if (static_cast<int16_t>(aligner.computeBestDiagonal(&target, -1000, 1000)) != 0) {
             std::cerr << "Saturated ungapped diagonal selected incorrectly\n";
@@ -118,7 +119,7 @@ int main (int, const char**) {
         target.mapSequence(1, 1, targetText.c_str(), targetText.size());
         SubstitutionMatrix::FastMatrix fastMatrix = SubstitutionMatrix::createAsciiSubMat(subMat);
         EvalueComputation evaluer(100000, &subMat, 11, 1);
-        BlockAligner aligner(Parameters::DBTYPE_AMINO_ACIDS, &subMat, &fastMatrix, &evaluer, false, 0.0f, -11, -1, Util::computeMemory(0), 1);
+        BlockAligner aligner(Parameters::DBTYPE_AMINO_ACIDS, &subMat, &fastMatrix, NULL, &evaluer, false, -11, -1, Util::computeMemory(0), 1);
         aligner.setQuery(&query);
         if (aligner.computeBestDiagonal(&target, 0, 49) != 48) {
             std::cerr << "Ungapped diagonal depends on SIMD width\n";

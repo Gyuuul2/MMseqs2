@@ -2014,8 +2014,8 @@ struct TargetAligners {
     TargetAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen)
         : query(maxSeqLen, scoring.seqType, scoring.subMat, 0, false, par.compBiasCorrection),
           target(maxSeqLen, scoring.seqType, scoring.subMat, 0, false, par.compBiasCorrection),
-          blockAligner(scoring.seqType, scoring.subMat, &scoring.fastMatrix,
-                       &scoring.evaluer, par.compBiasCorrection, par.compBiasCorrectionScale,
+          blockAligner(scoring.seqType, scoring.subMat, &scoring.fastMatrix, &scoring.biasTable,
+                       &scoring.evaluer, par.compBiasCorrection,
                        -scoring.alignerGapOpen, -scoring.gapExtend, scoring.memoryLimit, scoring.threads),
           swipeTargets(scoring),
           nucleotideAligners(scoring.isNucleotide ? new NucleotideAligners(par, scoring, maxSeqLen, 2) : NULL) {}
@@ -2038,8 +2038,8 @@ struct MemberAligners {
     MemberAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen, bool isSwipeEnabled)
         : query(maxSeqLen, scoring.seqType, scoring.subMat, 0, false, par.compBiasCorrection),
           element(maxSeqLen, scoring.seqType, scoring.subMat, 0, false, par.compBiasCorrection),
-          blockAligner(scoring.seqType, scoring.subMat, &scoring.fastMatrix,
-                       &scoring.evaluer, par.compBiasCorrection, par.compBiasCorrectionScale,
+          blockAligner(scoring.seqType, scoring.subMat, &scoring.fastMatrix, &scoring.biasTable,
+                       &scoring.evaluer, par.compBiasCorrection,
                        -scoring.alignerGapOpen, -scoring.gapExtend, scoring.memoryLimit, scoring.threads),
           matcher(scoring.seqType, maxSeqLen, scoring.subMat, &scoring.evaluer,
                   par.compBiasCorrection, par.compBiasCorrectionScale, scoring.gapOpen, scoring.gapExtend, 0.0, par.zdrop),
@@ -4743,16 +4743,9 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                         }
                         aligners->target.mapSequence(targetKey, targetKey, targetData, targetLength);
                         unsigned short diagonal = 0;
-                        bool isAccepted = false;
-                        if (strandMask & FORWARD_STRAND) {
-                            isAccepted = alignTarget(par, aligners->blockAligner, blockAlignerInitialized, aligners->query, aligners->target, scoring, diagonal, NULL, 0, NULL,
-                                                     isSwipeEnabled ? &aligners->swipeTargets : NULL);
-                        }
-                        // with the reverse strand in its mask, a target not accepted forward, queued or not, goes to the reverse complemented rep
-                        if (isAccepted == false && (strandMask & REVERSE_STRAND)) {
-                            isAccepted = alignReverseTarget(par, *aligners->nucleotideAligners, aligners->query, aligners->target, scoring, diagonal, NULL, 0, NULL,
-                                                            isSwipeEnabled ? &aligners->swipeTargets : NULL, NULL);
-                        }
+                        bool isAccepted = alignTargetStrands(par, aligners->blockAligner, blockAlignerInitialized, aligners->nucleotideAligners, aligners->query, aligners->target,
+                                                             scoring, diagonal, (strandMask & FORWARD_STRAND) != 0, (strandMask & REVERSE_STRAND) != 0, NULL, 0, NULL,
+                                                             isSwipeEnabled ? &aligners->swipeTargets : NULL, NULL);
                         if (isAccepted) {
                             const ClusterPair pair = { record.repOrderKeyFirstTarget.repKey, targetKey };
                             pairs.push_back(pair);

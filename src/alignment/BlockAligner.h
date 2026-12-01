@@ -3,6 +3,7 @@
 
 #include "block_aligner.h"
 #include "StripedSmithWaterman.h"
+#include "SwipeAligner.h"
 
 class EvalueComputation;
 
@@ -10,8 +11,8 @@ class BlockAligner {
 public:
     BlockAligner(
         int dbtype,
-        BaseMatrix *m, SubstitutionMatrix::FastMatrix* fastMatrix, EvalueComputation * evaluer,
-        bool compBiasCorrection, float compBiasCorrectionScale,
+        BaseMatrix *m, SubstitutionMatrix::FastMatrix* fastMatrix, const SwipeAligner::BiasTable* compBiasTable, EvalueComputation * evaluer,
+        bool compBiasCorrection,
         int8_t gapOpen, int8_t gapExtend, size_t memoryLimit, int threads
     );
 
@@ -135,8 +136,6 @@ private:
     SizeRange range;
 
     bool compBiasCorrection;
-    // weight for the correlation score, if set to 0.0 it is turned off
-    float compBiasCorrectionScale;
 
     int dbtype;
     // costs to open and extend a gap
@@ -154,8 +153,7 @@ private:
     int16_t* queryCompBias;
     int16_t* targetCompBias;
     std::vector<int8_t> tmpCompBias;
-    std::vector<int8_t> compBiasTable;
-    std::vector<int> compBiasTableOffsets;
+    const SwipeAligner::BiasTable* compBiasTable;
     int8_t* queryRevNumSeq;
     int8_t* targetRevNumSeq;
     int16_t* queryCompBiasRev;

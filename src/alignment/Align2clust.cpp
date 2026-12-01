@@ -347,6 +347,7 @@ AlignmentScoring::AlignmentScoring(const Parameters &par, size_t dbResidues, int
       subMat(isNucleotide ? new NucleotideMatrix(par.scoringMatrixFile.values.nucleotide().c_str(), 1.0, 0.0)
                           : new SubstitutionMatrix(par.scoringMatrixFile.values.aminoacid().c_str(), 2.0, 0.0)),
       fastMatrix(SubstitutionMatrix::createAsciiSubMat(*subMat)),
+      biasTable(SwipeAligner::createBiasTable(subMat, par.compBiasCorrectionScale)),
       gapOpen(isNucleotide ? par.gapOpen.values.nucleotide() : par.gapOpen.values.aminoacid()),
       gapExtend(isNucleotide ? par.gapExtend.values.nucleotide() : par.gapExtend.values.aminoacid()),
       alignerGapOpen(isNucleotide ? gapOpen + gapExtend : gapOpen),
@@ -908,6 +909,20 @@ bool alignReverseTarget(const Parameters &par, NucleotideAligners &nucleotideAli
     return isAccepted;
 }
 
+// forward first, a target not accepted forward goes to the reverse complemented rep
+bool alignTargetStrands(const Parameters &par, BlockAligner &blockAligner, bool &blockAlignerInitialized, NucleotideAligners *nucleotideAligners, Sequence &query, Sequence &target,
+                        const AlignmentScoring &scoring, unsigned short &diagonal, bool alignForward, bool alignReverse, const ClusterAssignment *assignedCluster, size_t targetId,
+                        Matcher::result_t *result, SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds) {
+    bool isAccepted = false;
+    if (alignForward) {
+        isAccepted = alignTarget(par, blockAligner, blockAlignerInitialized, query, target, scoring, diagonal, assignedCluster, targetId, result, swipeTargets, swipeSeeds);
+    }
+    if (isAccepted == false && alignReverse) {
+        isAccepted = alignReverseTarget(par, *nucleotideAligners, query, target, scoring, diagonal, assignedCluster, targetId, result, swipeTargets, swipeSeeds);
+    }
+    return isAccepted;
+}
+
 static void (*clusterThreadFunc)(ClusterAssignment*) = NULL;
 
 static void addSetCoverCandidate(const ClusterResult &result) {
@@ -1267,8 +1282,8 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         Sequence query(db_maxseqlen, seqType, scoring.subMat, 0, false, par.compBiasCorrection);
         Sequence target(db_maxseqlen, seqType, scoring.subMat, 0, false, par.compBiasCorrection);
         Sequence element(db_maxseqlen, seqType, scoring.subMat, 0, false, par.compBiasCorrection);
-        BlockAligner blockAligner(seqType, scoring.subMat, &scoring.fastMatrix,
-                                 &scoring.evaluer, par.compBiasCorrection, par.compBiasCorrectionScale,
+        BlockAligner blockAligner(seqType, scoring.subMat, &scoring.fastMatrix, &scoring.biasTable,
+                                 &scoring.evaluer, par.compBiasCorrection,
                                  -scoring.alignerGapOpen, -scoring.gapExtend, scoring.memoryLimit, scoring.threads);
         // reverse hits align the reverse complement of the rep, as in upstream align
         NucleotideAligners *nucleotideAligners = scoring.isNucleotide ? new NucleotideAligners(par, scoring, db_maxseqlen, 2) : NULL;
@@ -1614,16 +1629,12 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                         targetSequence = targetSeqBuffer.c_str();
                     }
                     target.mapSequence(targetId, targetKey, targetSequence, targetLength);
-                    bool isAccepted = false;
+                    // without a prefilter strand, a nucleotide target not accepted forward, queued or not, also goes to the reverse complemented rep
+                    bool isAccepted = alignTargetStrands(par, blockAligner, blockAlignerInitialized, nucleotideAligners, query, target, scoring, diagonal, isReverse == false,
+                                                         isReverse || (nucleotideAligners != NULL && reversePrefilterResult == false), assignedCluster, targetId,
+                                                         includeAlignFiles ? &targetResult : NULL, isSwipeEnabled ? &swipeTargets : NULL, swipeSeeds);
                     if (isReverse == false) {
-                        isAccepted = alignTarget(par, blockAligner, blockAlignerInitialized, query, target, scoring, diagonal, assignedCluster, targetId,
-                                                 includeAlignFiles ? &targetResult : NULL, isSwipeEnabled ? &swipeTargets : NULL, swipeSeeds);
                         forwardAcceptedTarget = isAccepted ? targetId : SIZE_MAX;
-                    }
-                    // without a prefilter strand, a nucleotide target not accepted here, queued or not, also goes to the reverse complemented rep
-                    if (isReverse || (isAccepted == false && nucleotideAligners != NULL && reversePrefilterResult == false)) {
-                        isAccepted = alignReverseTarget(par, *nucleotideAligners, query, target, scoring, diagonal, assignedCluster, targetId,
-                                                        includeAlignFiles ? &targetResult : NULL, isSwipeEnabled ? &swipeTargets : NULL, swipeSeeds);
                     }
                     if (isAccepted && memberChecks.isMemberCheckDeferred) {
                         acceptedTargets.push_back(std::make_pair(targetId, diagonal));

@@ -13,14 +13,19 @@ class Sequence;
 // SWIPE: one query against one target per SIMD lane
 class SwipeAligner {
 public:
-    SwipeAligner(BaseMatrix *subMat, size_t maxSeqLen, bool aaBiasCorrection, float aaBiasCorrectionScale, int gapOpen, int gapExtend);
+    // one per matrix and scale, shared by all aligners
+    struct BiasTable {
+        std::vector<int8_t> bias;
+        std::vector<int> offsets;
+    };
+
+    SwipeAligner(BaseMatrix *subMat, const BiasTable *biasTable, size_t maxSeqLen, bool aaBiasCorrection, int gapOpen, int gapExtend);
     ~SwipeAligner();
 
     void initQuery(const Sequence *query);
 
-    static void fillBiasTable(const BaseMatrix *subMat, float scale, std::vector<int8_t> &biasTable, std::vector<int> &biasTableOffsets);
-    static void computeQueryBias(BaseMatrix *subMat, const Sequence *q, bool aaBiasCorrection, float aaBiasCorrectionScale,
-                                 const std::vector<int8_t> &biasTable, const std::vector<int> &biasTableOffsets, std::vector<int8_t> &bias);
+    static BiasTable createBiasTable(const BaseMatrix *subMat, float scale);
+    static void computeQueryBias(BaseMatrix *subMat, const Sequence *q, bool aaBiasCorrection, const BiasTable &biasTable, std::vector<int8_t> &bias);
 
     // word 0 starts in 8 bit lanes, 1 in 16 bit, 2 if 16 bit saturates
     void alignForward(size_t count, const unsigned char *const *targets, const int *targetLengths, s_align *aligns);
@@ -54,17 +59,15 @@ private:
                    s_align *aligns, std::string *backtraces);
 
     BaseMatrix *subMat;
+    const BiasTable *biasTable;
     int alphabetSize;
     bool aaBiasCorrection;
-    float aaBiasCorrectionScale;
     int gapOpen;
     int gapExtend;
 
     int queryLength;
     std::vector<unsigned char> query;
     std::vector<int8_t> bias;
-    std::vector<int8_t> biasTable;
-    std::vector<int> biasTableOffsets;
 
     int matrixBias;
     int byteBias;

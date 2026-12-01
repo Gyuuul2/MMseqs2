@@ -22,19 +22,19 @@ static const int DIAG_WORD_SATURATED = 32767 + DIAG_MIN_SCORE * DIAG_MAX_STEP;
 
 BlockAligner::BlockAligner(
     int dbtype,
-    BaseMatrix *m, SubstitutionMatrix::FastMatrix* fastMatrix, EvalueComputation * evaluer,
-    bool compBiasCorrection, float compBiasCorrectionScale,
+    BaseMatrix *m, SubstitutionMatrix::FastMatrix* fastMatrix, const SwipeAligner::BiasTable* compBiasTable, EvalueComputation * evaluer,
+    bool compBiasCorrection,
     int8_t gapOpen, int8_t gapExtend, size_t memoryLimit, int threads
 ) : 
     memoryLimit(memoryLimit),
     threadMemory(memoryLimit / threads),
     gaps({gapOpen, gapExtend}),
     compBiasCorrection(compBiasCorrection),
-    compBiasCorrectionScale(compBiasCorrectionScale),
     dbtype(dbtype),
     subMat((SubstitutionMatrix*) m),
     fastMatrix(fastMatrix),
-    evaluer(evaluer) {
+    evaluer(evaluer),
+    compBiasTable(compBiasTable) {
     range={MIN_SIZE, MAX_SIZE};
     
     if (Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_HMM_PROFILE) == false) {
@@ -55,7 +55,6 @@ BlockAligner::BlockAligner(
     blockTrace = NULL;
     blockNoTrace = NULL;
     cigar = NULL;
-    SwipeAligner::fillBiasTable(subMat, compBiasCorrectionScale, compBiasTable, compBiasTableOffsets);
     diagSubMatrix = new int8_t[subMat->alphabetSize * subMat->alphabetSize];
     for (int a = 0; a < subMat->alphabetSize; a++) {
         for (int b = 0; b < subMat->alphabetSize; b++) {
@@ -192,7 +191,7 @@ void BlockAligner::computeQueryCompBias(){
     compBiasQueryKey = currentQuery->getDbKey();
     compBiasQueryLength = queryLength;
     if (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS)&& compBiasCorrection){
-        SwipeAligner::computeQueryBias(subMat, currentQuery, true, compBiasCorrectionScale, compBiasTable, compBiasTableOffsets, tmpCompBias);
+        SwipeAligner::computeQueryBias(subMat, currentQuery, true, *compBiasTable, tmpCompBias);
         std::copy(tmpCompBias.begin(), tmpCompBias.end(), queryCompBias);
     } else {
         memset(queryCompBias, 0, queryLength * sizeof(int16_t));

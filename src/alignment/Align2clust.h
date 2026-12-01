@@ -50,6 +50,7 @@ struct AlignmentScoring {
     int seqType;
     BaseMatrix *subMat;
     SubstitutionMatrix::FastMatrix fastMatrix;
+    SwipeAligner::BiasTable biasTable;
     int gapOpen;
     int gapExtend;
     // the aligners count the first extend in open; nucleotide gaps cost open + k * extend as in ksw2 and the e-value statistics
@@ -104,7 +105,7 @@ struct SwipeBatch {
     std::vector<size_t> gapped;
 
     SwipeBatch(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen)
-        : aligner(scoring.subMat, maxSeqLen, par.compBiasCorrection, par.compBiasCorrectionScale, scoring.alignerGapOpen, scoring.gapExtend),
+        : aligner(scoring.subMat, &scoring.biasTable, maxSeqLen, par.compBiasCorrection, scoring.alignerGapOpen, scoring.gapExtend),
           evaluer(scoring.evaluer), isQueryInitialized(false) {}
 
     void startRep() {
@@ -300,8 +301,8 @@ struct NucleotideAligners {
 
     NucleotideAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen, int strandCount)
         : reverseQuery(maxSeqLen, Parameters::DBTYPE_NUCLEOTIDES, scoring.subMat, 0, false, par.compBiasCorrection),
-          reverseBlockAligner(Parameters::DBTYPE_NUCLEOTIDES, scoring.subMat, &scoring.fastMatrix,
-                              &scoring.evaluer, par.compBiasCorrection, par.compBiasCorrectionScale, -scoring.alignerGapOpen, -scoring.gapExtend,
+          reverseBlockAligner(Parameters::DBTYPE_NUCLEOTIDES, scoring.subMat, &scoring.fastMatrix, &scoring.biasTable,
+                              &scoring.evaluer, par.compBiasCorrection, -scoring.alignerGapOpen, -scoring.gapExtend,
                               scoring.memoryLimit, scoring.threads),
           strandCount(strandCount), isReverseQueryMapped(false), memberBlockAlignerInitialized(false), reverseBlockAlignerInitialized(false),
           scoring(scoring) {}
@@ -395,6 +396,9 @@ bool alignTarget(const Parameters &par, BlockAligner &blockAligner, bool &blockA
                  SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds = NULL);
 bool alignReverseTarget(const Parameters &par, NucleotideAligners &nucleotideAligners, Sequence &query, Sequence &target, const AlignmentScoring &scoring, unsigned short &diagonal,
                         const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result, SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds);
+bool alignTargetStrands(const Parameters &par, BlockAligner &blockAligner, bool &blockAlignerInitialized, NucleotideAligners *nucleotideAligners, Sequence &query, Sequence &target,
+                        const AlignmentScoring &scoring, unsigned short &diagonal, bool alignForward, bool alignReverse, const ClusterAssignment *assignedCluster, size_t targetId,
+                        Matcher::result_t *result, SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds);
 bool doSwipeExtensionsPass(const Parameters &par, SwipeTargets &swipeTargets, size_t i, Matcher::result_t &result);
 int align2clustLinfinity(Parameters &par);
 
