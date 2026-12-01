@@ -58,9 +58,10 @@ BlockAligner::BlockAligner(
         Debug(Debug::ERROR) << "blockaligner for profile is not supported yet. \n";
         EXIT(EXIT_FAILURE);
     }
-    blockTrace = block_new_aa_trace_xdrop(maxSequenceLength, maxSequenceLength, range.max);
-    blockNoTrace = block_new_aa_xdrop(maxSequenceLength, maxSequenceLength, range.max);
-    cigar = block_new_cigar(maxSequenceLength, maxSequenceLength);
+    // allocated by initQuery, ungapped alignments do not need them
+    blockTrace = NULL;
+    blockNoTrace = NULL;
+    cigar = NULL;
     queryCompBias = new int16_t[maxSequenceLength];
     targetCompBias = new int16_t[maxSequenceLength];
     queryCompBiasRev = new int16_t[maxSequenceLength];
@@ -84,9 +85,11 @@ BlockAligner::BlockAligner(
 }
 
 BlockAligner::~BlockAligner() {
-    block_free_cigar(cigar);
-    block_free_aa_trace_xdrop(blockTrace);
-    block_free_aa_xdrop(blockNoTrace);
+    if (cigar != NULL) {
+        block_free_cigar(cigar);
+        block_free_aa_trace_xdrop(blockTrace);
+        block_free_aa_xdrop(blockNoTrace);
+    }
     block_free_padded_aa(query);
     block_free_pos_bias(queryBias);
     if (Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_HMM_PROFILE) == false) {
@@ -105,6 +108,11 @@ BlockAligner::~BlockAligner() {
 }
 
 void BlockAligner::initQuery(Sequence* query){
+    if (cigar == NULL) {
+        blockTrace = block_new_aa_trace_xdrop(maxSequenceLength, maxSequenceLength, range.max);
+        blockNoTrace = block_new_aa_xdrop(maxSequenceLength, maxSequenceLength, range.max);
+        cigar = block_new_cigar(maxSequenceLength, maxSequenceLength);
+    }
     setQuery(query);
     computeQueryCompBias();
     // only the first queryLength positions are read

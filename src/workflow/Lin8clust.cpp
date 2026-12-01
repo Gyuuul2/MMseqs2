@@ -42,6 +42,12 @@ void setLin8clustAutomagicParameters(Parameters& par) {
     if (par.seqIdThr >= 0.7f && par.PARAM_LINCLUST_ITERATIONS.wasSet == false) {
         par.linclustIterations = 1;
     }
+    // the linfinity k-mer matches have no diagonal
+    if (par.diagonalMode == Parameters::DIAGONAL_MODE_KMER) {
+        Debug(Debug::WARNING) << "--diagonal-mode " << Parameters::DIAGONAL_MODE_KMER << " cannot be combined with linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";
+        Debug(Debug::WARNING) << "We recompute with --diagonal-mode " << Parameters::DIAGONAL_MODE_UNGAPPED << "\n";
+        par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
+    }
 }
 
 int lin8clust(int argc, const char **argv, const Command& command) {
@@ -80,6 +86,14 @@ int lin8clust(int argc, const char **argv, const Command& command) {
     }
 
     setLin8clustAutomagicParameters(par);
+    // nucleotide parameters are tuned for one iteration only
+    if (Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES) && par.linclustIterations > 1) {
+        if (par.PARAM_LINCLUST_ITERATIONS.wasSet) {
+            Debug(Debug::WARNING) << "--linclust-iterations " << par.linclustIterations << " cannot be combined with nucleotide databases\n";
+            Debug(Debug::WARNING) << "We recompute with --linclust-iterations 1\n";
+        }
+        par.linclustIterations = 1;
+    }
     if (par.clusteringMode != Parameters::SET_COVER && par.clusteringMode != Parameters::GREEDY && par.clusteringMode != Parameters::GREEDY_MEM) {
         Debug(Debug::ERROR) << "align2clust supports only --cluster-mode " << Parameters::SET_COVER << ", " << Parameters::GREEDY << " and " << Parameters::GREEDY_MEM
                             << " for linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";

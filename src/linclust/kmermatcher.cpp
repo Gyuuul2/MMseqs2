@@ -35,7 +35,7 @@
 #endif
 
 static float diagCovScale = 0.0f;
-// linclust2: a nucleotide k-mer and its reverse complement are one k-mer, the strand only picks the adjacent residues
+// without diagonals, a nucleotide k-mer and its reverse complement are one k-mer, the strand only picks the adjacent residues
 static bool strandlessKmers = false;
 
 BaseMatrix *adjSubMat = NULL;
@@ -2305,7 +2305,7 @@ int kmermatcherInner(Parameters& par, DBReader<DBKeyType>& seqDbr) {
                    ? Parameters::CLUST_LINEAR_DIAG_COV_SCALE : 0.0f;
 
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(querySeqType) & Parameters::DBTYPE_EXTENDED_LINFINITY;
-    strandlessKmers = isLinfinity || par.linclustVersion == Parameters::LINCLUST_VERSION2;
+    strandlessKmers = par.diagonalMode != Parameters::DIAGONAL_MODE_KMER;
     size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
     size_t seedMemberMemory = seedMembers.capacity() * sizeof(SeedMember);
     if (seedMemberMemory >= memoryLimit) {
@@ -2327,8 +2327,7 @@ int kmermatcherInner(Parameters& par, DBReader<DBKeyType>& seqDbr) {
         for (size_t i = 0; i < seedMembers.size(); i++) {
             totalKmers += computeSeqKmerCount(static_cast<int>(seedMembers[i].seqLen), par.kmerSize, par.kmersPerSequence, kmersPerSequenceScale);
         }
-        if (par.linclustVersion == Parameters::LINCLUST_VERSION2
-            && (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS) || Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES))) {
+        if (par.diagonalMode != Parameters::DIAGONAL_MODE_KMER) {
             runKmermatcherWithoutDiagonal<T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, totalKmers);
         } else {
             runKmermatcherWithDiagonal<T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, totalKmers);
@@ -2568,10 +2567,14 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
             Debug(Debug::ERROR) << "The k-mer size " << par.kmerSize << " is not valid for nucleotide linfinity databases, use -k 31 or less\n";
             EXIT(EXIT_FAILURE);
         }
+        par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
+    } else if (par.linclustVersion != Parameters::LINCLUST_VERSION2
+               || (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS) == false && Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES) == false)) {
+        // linclust version 1 and profiles always match k-mers on their diagonal
+        par.diagonalMode = Parameters::DIAGONAL_MODE_KMER;
     }
 
-    const bool withoutDiagonal = isLinfinity || (par.linclustVersion == Parameters::LINCLUST_VERSION2
-                                                 && (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS) || Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES)));
+    const bool withoutDiagonal = par.diagonalMode != Parameters::DIAGONAL_MODE_KMER;
     if (withoutDiagonal) {
         if (par.includeOnlyExtendable && par.PARAM_INCLUDE_ONLY_EXTENDABLE.wasSet && MMseqsNode::isMaster()) {
             Debug(Debug::WARNING) << "--include-only-extendable cannot be combined with --linclust-version 2 or linfinity databases\n";
@@ -2904,38 +2907,40 @@ void mergeKmerFilesAndOutput(DBWriter &dbw,
         char buffer[1024];
         bool hasRepSeq = (repSequence.size() > 0);
         DBKeyType currRepSeq = DB_KEY_INVALID;
-        DBKeyType prevHitId = DB_KEY_INVALID;
-        short prevDiagonal = 0;
-        int diagonalScore = 0;
-        int bestDiagonalCnt = 0;
-        int bestRevertMask = 0;
-        unsigned int strandMask = 0;
-        short bestDiagonal = 0;
-        int topScore = 0;
-        bool hasHit = false;
+        // entries of one hit, a file is not sorted by the short diagonal once lengths reach SHRT_MAX
+        std::vector<FileKmerPosition> hitEntries;
 
         const auto flushHit = [&]() {
-            if(hasHit == false){
+            if (hitEntries.empty()) {
                 return;
             }
-            if(diagonalScore >= bestDiagonalCnt){
-                bestDiagonalCnt = diagonalScore;
-                bestDiagonal = prevDiagonal;
+            SORT_SERIAL(hitEntries.begin(), hitEntries.end(), FileKmerPosition::compareByDiagonal);
+            int bestDiagonalScore = 0;
+            short bestDiagonal = 0;
+            bool bestIsReverse = false;
+            unsigned int strandMask = 0;
+            int topScore = 0;
+            for (size_t i = 0; i < hitEntries.size();) {
+                short diagonal = hitEntries[i].pos;
+                int diagonalScore = 0;
+                int reverseScore = 0;
+                for (; i < hitEntries.size() && hitEntries[i].pos == diagonal; i++) {
+                    diagonalScore += hitEntries[i].score;
+                    reverseScore += (hitEntries[i].reverse != 0) ? hitEntries[i].score : 0;
+                    strandMask |= hitEntries[i].reverse;
+                }
+                topScore += diagonalScore;
+                if (diagonalScore >= bestDiagonalScore) {
+                    bestDiagonalScore = diagonalScore;
+                    bestDiagonal = diagonal;
+                    bestIsReverse = (2 * reverseScore > diagonalScore);
+                }
             }
             hit_t h;
-            h.seqId = prevHitId;
+            h.seqId = hitEntries[0].id;
             h.diagonal = bestDiagonal;
-            appendStrandHits(prefResultsOutString, h, topScore, isStrandMask ? strandMask : (bestRevertMask ? REVERSE_STRAND : FORWARD_STRAND));
-
-            prevHitId = DB_KEY_INVALID;
-            prevDiagonal = 0;
-            diagonalScore = 0;
-            bestDiagonalCnt = 0;
-            bestRevertMask = 0;
-            strandMask = 0;
-            bestDiagonal = 0;
-            topScore = 0;
-            hasHit = false;
+            appendStrandHits(prefResultsOutString, h, topScore, isStrandMask ? strandMask : (bestIsReverse ? REVERSE_STRAND : FORWARD_STRAND));
+            hitEntries.clear();
         };
 
         const auto flushRepSeq = [&]() {
@@ -2978,29 +2983,10 @@ void mergeKmerFilesAndOutput(DBWriter &dbw,
                 continue;
             }
 
-            if (hasHit == false || prevHitId != res.id) {
+            if (hitEntries.empty() == false && hitEntries[0].id != res.id) {
                 flushHit();
-                hasHit = true;
-                prevHitId = res.id;
-                prevDiagonal = res.pos;
-                diagonalScore = 0;
-            } else if (prevDiagonal != res.pos) {
-                if(diagonalScore >= bestDiagonalCnt){
-                    bestDiagonalCnt = diagonalScore;
-                    bestDiagonal = prevDiagonal;
-                }
-                prevDiagonal = res.pos;
-                diagonalScore = 0;
             }
-
-            diagonalScore += res.score;
-            if(diagonalScore >= bestDiagonalCnt){
-                bestDiagonalCnt = diagonalScore;
-                bestDiagonal = res.pos;
-                bestRevertMask = res.reverse;
-            }
-            strandMask |= res.reverse;
-            topScore += res.score;
+            hitEntries.push_back(res);
 
             queueNextEntryStreaming<TYPE, T>(queue, res.file, offsetPos[res.file],
                                              entries[res.file], entrySizes[res.file], repSeqIds[res.file]);
@@ -3111,6 +3097,7 @@ void writeKmersToDisk(std::string tmpFile, KmerPositionType *hashSeqPair, size_t
                 int forward = 0;
                 int reverse = 0;
 
+                // one strand per entry, the merge adds up the strands of all splits
                 do {
                     diagonalScore += (diagonalScore == 0 || (lastTargetId == targetId && lastDiagonal == diagonal));
                     lastTargetId = hashSeqPair[kmerPos].getId();
@@ -3122,9 +3109,7 @@ void writeKmersToDisk(std::string tmpFile, KmerPositionType *hashSeqPair, size_t
                     }
                     kmerPos++;
                 } while (diagonalScore < UCHAR_MAX &&
-                        repSeqId == (TYPE == Parameters::DBTYPE_NUCLEOTIDES
-                                         ? BIT_CLEAR(hashSeqPair[kmerPos].getKmer(), 63)
-                                         : hashSeqPair[kmerPos].getKmer()) &&
+                        hashSeqPair[kmerPos].getKmer() == hashSeqPair[kmerPos - 1].getKmer() &&
                         targetId == hashSeqPair[kmerPos].getId() &&
                         static_cast<posType>(hashSeqPair[kmerPos].getPos()) == diagonal &&
                         kmerPos < endIdx && hashSeqPair[kmerPos].getKmer() != SIZE_T_MAX);

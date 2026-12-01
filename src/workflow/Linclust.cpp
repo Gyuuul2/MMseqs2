@@ -32,6 +32,12 @@ int linclust(int argc, const char **argv, const Command& command) {
     par.PARAM_INCLUDE_ONLY_EXTENDABLE.addCategory(MMseqsParameter::COMMAND_EXPERT);
 
     par.parseParameters(argc, argv, command, false, 0, 0);
+    const int dbType = FileUtil::parseDbType(par.db1.c_str());
+    const bool isNucleotide = Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES);
+    // an ungapped scan costs the length product, long nucleotide pairs keep their k-mer diagonal
+    if (isNucleotide && par.linclustVersion == Parameters::LINCLUST_VERSION2 && par.PARAM_DIAGONAL_MODE.wasSet == false) {
+        par.diagonalMode = Parameters::DIAGONAL_MODE_KMER;
+    }
     std::string tmpDir = par.db3;
     std::string hash = SSTR(par.hashParameter(command.databases, par.filenames, par.linclustworkflow));
     if (par.reuseLatest) {
@@ -41,8 +47,6 @@ int linclust(int argc, const char **argv, const Command& command) {
     par.filenames.pop_back();
     par.filenames.push_back(tmpDir);
 
-    const int dbType = FileUtil::parseDbType(par.db1.c_str());
-    const bool isNucleotide = Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES);
     if (par.PARAM_CLUST_HASH.wasSet == false) {
         par.clustHash = (par.linclustVersion == Parameters::LINCLUST_VERSION2);
     }
@@ -127,6 +131,14 @@ int linclust(int argc, const char **argv, const Command& command) {
     }
 
     if (isLinclust2 && par.seqIdThr >= 0.7f && par.PARAM_LINCLUST_ITERATIONS.wasSet == false) {
+        par.linclustIterations = 1;
+    }
+    // nucleotide parameters are tuned for one iteration only
+    if (isLinclust2 && isNucleotide && par.linclustIterations > 1) {
+        if (par.PARAM_LINCLUST_ITERATIONS.wasSet) {
+            Debug(Debug::WARNING) << "--linclust-iterations " << par.linclustIterations << " cannot be combined with nucleotide databases\n";
+            Debug(Debug::WARNING) << "We recompute with --linclust-iterations 1\n";
+        }
         par.linclustIterations = 1;
     }
 

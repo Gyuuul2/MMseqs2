@@ -326,7 +326,8 @@ struct __attribute__((__packed__)) KmerPosition {
         if(second.id < first.id) return false;
         if(first.pos < second.pos) return true;
         if(second.pos < first.pos) return false;
-        return false;
+        // both strands can share the position
+        return first.kmer < second.kmer;
     }
 
     static bool compareRepSequenceAndIdAndDiagReverse(
@@ -339,7 +340,8 @@ struct __attribute__((__packed__)) KmerPosition {
         if(second.id < first.id) return false;
         if(first.pos < second.pos) return true;
         if(second.pos < first.pos) return false;
-        return false;
+        // both strands can share the position
+        return first.kmer < second.kmer;
     }
 
     static bool compareRepSequenceAndIdAndDiag(
@@ -417,6 +419,12 @@ struct FileKmerPosition {
             repSeq(repSeq), id(id), pos(pos), score(score), file(file), reverse(0) {}
     FileKmerPosition(DBKeyType repSeq, DBKeyType id,short pos, unsigned char score, char reverse, unsigned int file):
             repSeq(repSeq), id(id), pos(pos), score(score), file(file), reverse(reverse) {}
+    static bool compareByDiagonal(const FileKmerPosition &first, const FileKmerPosition &second) {
+        if (first.pos != second.pos) {
+            return first.pos < second.pos;
+        }
+        return first.reverse < second.reverse;
+    }
 };
 
 class CompareResultBySeqId {
