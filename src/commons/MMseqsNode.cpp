@@ -229,28 +229,47 @@ void MMseqsNode::publishLog(FILE *file, const std::string &log, PolledFile &prog
     progress.publish(SSTR(key) + "\t" + SSTR(size) + "\n");
 }
 
-void MMseqsNode::publishLog(int &fd, const std::string &log, PolledFile &progress, size_t key, const char *data, size_t size, size_t offset) {
-    FileUtil::pwriteSynced(fd, log, O_WRONLY, data, size, offset);
-    progress.publish(SSTR(key) + "\t" + SSTR(offset + size) + "\n");
+MMseqsNode::LogChecksum::LogChecksum() : state(XXH64_createState()), publishedSize(0), publishedChecksum(0) {
+    Util::checkAllocation(state, "Can not allocate log checksum memory");
+    XXH64_reset(static_cast<XXH64_state_t *>(state), getExchangeFileMagic());
 }
 
-bool MMseqsNode::readLogProgress(PolledFile &progress, size_t &key, size_t &size) {
+MMseqsNode::LogChecksum::~LogChecksum() {
+    XXH64_freeState(static_cast<XXH64_state_t *>(state));
+}
+
+void MMseqsNode::publishLog(int &fd, const std::string &log, PolledFile &progress, size_t key, const char *data, size_t size, size_t offset, LogChecksum *checksum) {
+    FileUtil::pwriteSynced(fd, log, O_WRONLY, data, size, offset);
+    std::string record = SSTR(key) + "\t" + SSTR(offset + size);
+    if (checksum != NULL) {
+        XXH64_update(static_cast<XXH64_state_t *>(checksum->state), data, size);
+        record += "\t" + SSTR(XXH64_digest(static_cast<XXH64_state_t *>(checksum->state)));
+    }
+    progress.publish(record + "\n");
+}
+
+bool MMseqsNode::readLogProgress(PolledFile &progress, size_t &key, size_t &size, LogChecksum *checksum) {
     std::string content;
     if (progress.read(content) == false) {
         return false;
     }
-    const char *columns[2];
-    if (Util::getWordsOfLine((char *) content.c_str(), columns, 2) < 2) {
+    const char *columns[3];
+    size_t columnCount = (checksum != NULL) ? 3 : 2;
+    if (Util::getWordsOfLine((char *) content.c_str(), columns, columnCount) < columnCount) {
         Debug(Debug::ERROR) << "Cannot read " << progress.file << "\n";
         EXIT(EXIT_FAILURE);
     }
     key = Util::fast_atoi<size_t>(columns[0]);
     size = Util::fast_atoi<size_t>(columns[1]);
+    if (checksum != NULL && size >= checksum->publishedSize) {
+        checksum->publishedSize = size;
+        checksum->publishedChecksum = Util::fast_atoi<uint64_t>(columns[2]);
+    }
     return true;
 }
 
 void MMseqsNode::waitForLog(const std::string &log, size_t &key, size_t &size) {
-    PolledFile progress(log + ".progress");
+    PolledFile progress(log + ".progress", true);
     WaitWarning warning;
     Timer waited;
     while (readLogProgress(progress, key, size) == false) {
@@ -259,7 +278,7 @@ void MMseqsNode::waitForLog(const std::string &log, size_t &key, size_t &size) {
     }
 }
 
-bool MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *data, bool wait) {
+bool MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *data, bool wait, LogChecksum *checksum) {
     size_t size = to - from;
     if (size == 0) {
         return true;
@@ -289,6 +308,15 @@ bool MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *d
             }
         }
         if (isRead) {
+            if (checksum != NULL) {
+                XXH64_state_t *state = static_cast<XXH64_state_t *>(checksum->state);
+                XXH64_update(state, data, size);
+                if (to == checksum->publishedSize && XXH64_digest(state) != checksum->publishedChecksum) {
+                    Debug(Debug::ERROR) << "Cannot read " << log << ": the first " << to << " bytes differ from their checksum\n"
+                                        << "Run the same command again to redo this step\n";
+                    EXIT(EXIT_FAILURE);
+                }
+            }
             return true;
         }
         if (wait == false) {
@@ -353,7 +381,7 @@ MMseqsNode::PolledFile::~PolledFile() {
 
 void MMseqsNode::PolledFile::decideMode() {
     if (isModeKnown == false) {
-        isOpenedPerRead = FileUtil::needsDirectoryRefresh(file);
+        isOpenedPerRead = isRenamedOnPublish || FileUtil::needsDirectoryRefresh(file);
         isModeKnown = true;
     }
 }

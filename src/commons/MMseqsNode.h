@@ -76,8 +76,9 @@ public:
     static void listDirectory(const std::string &directory, std::vector<std::string> &names);
 
     struct PolledFile {
-        PolledFile() : fd(-1), isModeKnown(false), isOpenedPerRead(false), invalidLineSince(0), invalidLineAttempts(0) {}
-        explicit PolledFile(const std::string &file) : file(file), fd(-1), isModeKnown(false), isOpenedPerRead(false), invalidLineSince(0), invalidLineAttempts(0) {}
+        PolledFile() : fd(-1), isModeKnown(false), isOpenedPerRead(false), isRenamedOnPublish(false), invalidLineSince(0), invalidLineAttempts(0) {}
+        explicit PolledFile(const std::string &file, bool isRenamedOnPublish = false)
+            : file(file), fd(-1), isModeKnown(false), isOpenedPerRead(false), isRenamedOnPublish(isRenamedOnPublish), invalidLineSince(0), invalidLineAttempts(0) {}
         PolledFile(const PolledFile &) = delete;
         PolledFile &operator=(const PolledFile &) = delete;
         ~PolledFile();
@@ -91,17 +92,32 @@ public:
         int fd;
         bool isModeKnown;
         bool isOpenedPerRead;
+        // writer and readers of the file set it, a kept fd would read the replaced file
+        bool isRenamedOnPublish;
         std::vector<char> buffer;
         time_t invalidLineSince;
         unsigned int invalidLineAttempts;
     };
 
+    // XXH64 of the log bytes in log order, a reader compares it at the largest published size it read
+    struct LogChecksum {
+        LogChecksum();
+        ~LogChecksum();
+        LogChecksum(const LogChecksum &) = delete;
+        LogChecksum &operator=(const LogChecksum &) = delete;
+
+        void *state;
+        size_t publishedSize;
+        uint64_t publishedChecksum;
+    };
+
     // a stream cannot write its lost pages again
     static void publishLog(FILE *file, const std::string &log, PolledFile &progress, size_t key, size_t size);
-    static void publishLog(int &fd, const std::string &log, PolledFile &progress, size_t key, const char *data, size_t size, size_t offset);
-    static bool readLogProgress(PolledFile &progress, size_t &key, size_t &size);
+    static void publishLog(int &fd, const std::string &log, PolledFile &progress, size_t key, const char *data, size_t size, size_t offset, LogChecksum *checksum = NULL);
+    static bool readLogProgress(PolledFile &progress, size_t &key, size_t &size, LogChecksum *checksum = NULL);
     static void waitForLog(const std::string &log, size_t &key, size_t &size);
-    static bool readLog(const std::string &log, size_t from, size_t to, char *data, bool wait = true);
+    // a checksum needs the log read in order from 0, bytes that differ from the written ones end the run
+    static bool readLog(const std::string &log, size_t from, size_t to, char *data, bool wait = true, LogChecksum *checksum = NULL);
     static void removeLog(const std::string &log);
 
     // a wrong header ends the run unless mayRewrite, which needs region checksums for the data

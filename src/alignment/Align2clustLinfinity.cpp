@@ -2142,7 +2142,8 @@ struct AcceptedPairClustering {
           hasWriterThread(hasWriterThread), assignedWords((dbSize + 63) / 64), orderKeyEnd((sizeClassCount - 1) * paddedDbSize + dbSize),
           assigned(static_cast<uint64_t *>(mem_align(2 * 1024 * 1024, assignedWords * sizeof(uint64_t)))), threadAssignedKeys(threads),
           nodeHasProgress(MMseqsNode::count, 0), nodeRepOrderKeys(MMseqsNode::count, 0), nodeLogSize(MMseqsNode::count, 0), nodeClusteredLogs(MMseqsNode::count),
-          nodeAcceptedLogs(MMseqsNode::count), nodeAcceptedProgress(MMseqsNode::count), assignedKeysProgress(assignedKeysLog + ".progress"), stepWords(getStepWords(memoryLimit)),
+          nodeAcceptedLogs(MMseqsNode::count), nodeAcceptedProgress(MMseqsNode::count), nodeAcceptedChecksums(MMseqsNode::count), assignedKeysProgress(assignedKeysLog + ".progress", true),
+          stepWords(getStepWords(memoryLimit)),
           nodeStepWords(std::max((size_t) 1, stepWords / MMseqsNode::count)),
           logReadBytesPerNode(std::max((size_t) 1, std::min(stepWords, memoryLimit / 64 / sizeof(uint64_t)) / MMseqsNode::count) * sizeof(uint64_t)),
           isWritingAssignedKeys(false), memberCount(0), pairFile(pairSets, setCoverPrefix + "_clustered_pairsets", stepWords, memoryLimit, assigned),
@@ -2159,6 +2160,7 @@ struct AcceptedPairClustering {
             setvbuf(clusteredLog.file, clusteredLog.buffer, _IOFBF, CLUSTERED_LOG_BUFFER_SIZE);
             nodeClusteredLogs[node] = clusteredLog;
             nodeAcceptedProgress[node].file = accepted + "." + SSTR(node) + ".progress";
+            nodeAcceptedProgress[node].isRenamedOnPublish = true;
         }
         assignedKeysFd = FileUtil::openSharedFd(assignedKeysLog, O_WRONLY | O_CREAT | O_TRUNC);
         assignedKeysSize = 0;
@@ -2200,7 +2202,7 @@ struct AcceptedPairClustering {
         for (size_t node = 0; node < MMseqsNode::count; node++) {
             size_t repKey;
             size_t logSize;
-            if ((nodeHasProgress[node] && nodeRepOrderKeys[node] == orderKeyEnd) || MMseqsNode::readLogProgress(nodeAcceptedProgress[node], repKey, logSize) == false) {
+            if ((nodeHasProgress[node] && nodeRepOrderKeys[node] == orderKeyEnd) || MMseqsNode::readLogProgress(nodeAcceptedProgress[node], repKey, logSize, &nodeAcceptedChecksums[node]) == false) {
                 continue;
             }
             if (nodeHasProgress[node] && repKey <= nodeRepOrderKeys[node] && logSize <= nodeLogSize[node]) {
@@ -2221,7 +2223,8 @@ struct AcceptedPairClustering {
             }
         }
         if (doneRepOrderKey <= clusteredOrderKey) {
-            idleMicroseconds = static_cast<unsigned int>(1000000 * std::min(0.16, std::max(0.01, LOG_COST_FACTOR * pollCostSeconds)));
+            // each poll opens the progress file of every align node
+            idleMicroseconds = static_cast<unsigned int>(1000000 * std::max((MMseqsNode::count - 1.0) / PROGRESS_READS_PER_SECOND, std::min(0.16, std::max(0.01, LOG_COST_FACTOR * pollCostSeconds))));
             waitWarning.check(accepted + "." + SSTR(slowestNode) + ".progress");
             gapTimer = pollTimer;
             isIdle = true;
@@ -2259,7 +2262,7 @@ struct AcceptedPairClustering {
                     }
                     size_t to = std::min(nodeLogSize[node], from + logReadBytesPerNode);
                     nodeWords.resize(word + (to - from) / sizeof(uint64_t));
-                    MMseqsNode::readLog(log, from, to, (char *) (nodeWords.data() + word));
+                    MMseqsNode::readLog(log, from, to, (char *) (nodeWords.data() + word), true, &nodeAcceptedChecksums[node]);
                     from = to;
                 }
             }
@@ -2650,7 +2653,7 @@ struct AcceptedPairClustering {
         close(assignedKeysFd);
         if (assignedBits.empty() == false) {
             int assignedFd = FileUtil::openSharedFd(assignedBits, O_WRONLY | O_CREAT | O_TRUNC);
-            MMseqsNode::PolledFile assignedBitsProgress(assignedBits + ".progress");
+            MMseqsNode::PolledFile assignedBitsProgress(assignedBits + ".progress", true);
             MMseqsNode::publishLog(assignedFd, assignedBits, assignedBitsProgress, dbSize, (const char *) assigned, assignedWords * sizeof(uint64_t), 0);
             close(assignedFd);
         }
@@ -2662,7 +2665,7 @@ struct AcceptedPairClustering {
                 Debug(Debug::ERROR) << "Cannot write " << clusteredLogFile << "\n";
                 EXIT(EXIT_FAILURE);
             }
-            MMseqsNode::PolledFile clusteredProgress(clusteredLogFile + ".progress");
+            MMseqsNode::PolledFile clusteredProgress(clusteredLogFile + ".progress", true);
             MMseqsNode::publishLog(nodeClusteredLogs[node].file, clusteredLogFile, clusteredProgress, dbSize, nodeClusteredLogs[node].bytes + bits.size() * sizeof(uint64_t));
             if (fclose(nodeClusteredLogs[node].file) != 0) {
                 Debug(Debug::ERROR) << "Cannot close " << clusteredLogFile << "\n";
@@ -2699,7 +2702,7 @@ private:
     void writeAssignedKeys(size_t clusteredKey) {
         Timer writeTimer;
         size_t size = writtenAssignedKeys.size() * sizeof(uint64_t);
-        MMseqsNode::publishLog(assignedKeysFd, assignedKeysLog, assignedKeysProgress, clusteredKey, (const char *) writtenAssignedKeys.data(), size, assignedKeysSize);
+        MMseqsNode::publishLog(assignedKeysFd, assignedKeysLog, assignedKeysProgress, clusteredKey, (const char *) writtenAssignedKeys.data(), size, assignedKeysSize, &assignedKeysChecksum);
         assignedKeysSize += size;
         assignedKeysWriteSeconds += writeTimer.getTimediff();
         isWritingAssignedKeys = false;
@@ -2739,7 +2742,9 @@ private:
     std::vector<ClusteredLog> nodeClusteredLogs;
     std::vector<AcceptedLog> nodeAcceptedLogs;
     std::vector<MMseqsNode::PolledFile> nodeAcceptedProgress;
+    std::vector<MMseqsNode::LogChecksum> nodeAcceptedChecksums;
     MMseqsNode::PolledFile assignedKeysProgress;
+    MMseqsNode::LogChecksum assignedKeysChecksum;
     int assignedKeysFd;
     size_t assignedKeysSize;
     const size_t stepWords;
@@ -2826,7 +2831,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     unsigned int swMode = Alignment::initSWMode(par.alignmentMode, par.covThr, par.seqIdThr);
     const std::string acceptedFile = par.db3 + "_accepted." + SSTR(rank);
     int acceptedFd = FileUtil::openSharedFd(acceptedFile, O_WRONLY | O_CREAT | O_TRUNC);
-    MMseqsNode::PolledFile acceptedProgress(acceptedFile + ".progress");
+    MMseqsNode::PolledFile acceptedProgress(acceptedFile + ".progress", true);
+    MMseqsNode::LogChecksum acceptedChecksum;
     size_t acceptedSize = 0;
     // logged since the last publish
     std::vector<uint64_t> acceptedWords;
@@ -2839,7 +2845,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         Timer publishTimer;
         publishCount++;
         size_t size = words.size() * sizeof(uint64_t);
-        MMseqsNode::publishLog(acceptedFd, acceptedFile, acceptedProgress, repKey, (const char *) words.data(), size, bytes - size);
+        MMseqsNode::publishLog(acceptedFd, acceptedFile, acceptedProgress, repKey, (const char *) words.data(), size, bytes - size, &acceptedChecksum);
         publishedDoneRepKey.store(repKey);
         publishCostSeconds += publishTimer.getTimediff();
         publishPeriod.store(std::min(PUBLISH_SECONDS, std::max(MIN_PUBLISH_SECONDS, LOG_COST_FACTOR * publishCostSeconds / publishCount)));
@@ -2874,18 +2880,19 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     size_t assignedKeysSize = 0;
     double assignedKeysDecodeSeconds = 0;
     std::vector<uint64_t> assignedKeyWords;
-    MMseqsNode::PolledFile assignedKeysProgress(assignedKeysLog + ".progress");
+    MMseqsNode::PolledFile assignedKeysProgress(assignedKeysLog + ".progress", true);
+    MMseqsNode::LogChecksum assignedKeysChecksum;
     const auto readAssignedKeys = [&](bool wait) {
         size_t publishedKey;
         size_t publishedSize;
-        if (MMseqsNode::readLogProgress(assignedKeysProgress, publishedKey, publishedSize) == false) {
+        if (MMseqsNode::readLogProgress(assignedKeysProgress, publishedKey, publishedSize, &assignedKeysChecksum) == false) {
             return;
         }
         if (publishedSize <= assignedKeysSize) {
             return;
         }
         assignedKeyWords.resize((publishedSize - assignedKeysSize) / sizeof(uint64_t));
-        if (MMseqsNode::readLog(assignedKeysLog, assignedKeysSize, publishedSize, (char *) assignedKeyWords.data(), wait) == false) {
+        if (MMseqsNode::readLog(assignedKeysLog, assignedKeysSize, publishedSize, (char *) assignedKeyWords.data(), wait, &assignedKeysChecksum) == false) {
             return;
         }
         Timer decodeTimer;
@@ -5560,7 +5567,7 @@ int align2clustLinfinity(Parameters &par) {
             sequenceFiles.push_back(memberRequests + "." + SSTR(MMseqsNode::rank));
         }
     }
-    // readers keep log progress files open, removeLog removes them
+    // readers poll these files before the first publish, removeLog removes the log progress files
     std::vector<std::string> createdFiles(sequenceIndexes);
     createdFiles.push_back(accepted + "." + SSTR(MMseqsNode::rank) + ".progress");
     createdFiles.push_back(clusteredLogPrefix + "." + SSTR(MMseqsNode::rank) + ".progress");
