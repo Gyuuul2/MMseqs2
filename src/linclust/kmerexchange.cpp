@@ -958,6 +958,7 @@ static PrefExchangeParts openPrefExchangeFiles(const KeySplitPref &pref, const s
     }
     parts.fds.resize(files.size());
     parts.names.resize(files.size());
+#pragma omp parallel for schedule(dynamic, 1)
     for (size_t node = 0; node < files.size(); node++) {
         const std::vector<size_t> &partStarts = files[node].partStarts;
         for (size_t part = 0; part < partStarts.size(); part++) {
@@ -1093,6 +1094,7 @@ static size_t getKeySplitColumn(const KeySplitPref &pref, size_t group, size_t k
 // own columns of the offset table and of the checksum table behind it
 static void readTables(const PrefExchangeParts &parts, const std::vector<PrefExchangeFile> &files, size_t firstColumn, size_t columnCount,
                        std::vector<std::vector<size_t> > &tables, std::vector<std::vector<size_t> > &checksums) {
+#pragma omp parallel for schedule(dynamic, 1)
     for (size_t node = 0; node < files.size(); node++) {
         const PrefExchangeFile &file = files[node];
         size_t columnSize = file.flushCount * sizeof(size_t);
