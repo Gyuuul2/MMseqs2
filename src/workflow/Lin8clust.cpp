@@ -114,6 +114,7 @@ int lin8clust(int argc, const char **argv, const Command& command) {
     cmd.addVariable("KMERMATCHER_PAR", par.createParameterString(par.kmermatcher).c_str());
     cmd.addVariable("ALIGN2CLUST_PAR", par.createParameterString(par.align2clust).c_str());
     cmd.addVariable("VERBOSITY", par.createParameterString(par.onlyverbosity).c_str());
+    cmd.addVariable("RMDB_PAR", par.createParameterString(par.rmdb).c_str());
     cmd.addVariable("LINCLUST_ITERATIONS", SSTR(par.linclustIterations).c_str());
     // second iteration as in linclust
     if (par.linclustIterations > 1) {

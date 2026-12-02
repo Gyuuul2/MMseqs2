@@ -255,6 +255,33 @@ else ()
 endif ()
 endif ()
 
+find_package(CURL QUIET)
+find_package(OpenSSL QUIET COMPONENTS Crypto)
+if (CURL_FOUND AND OPENSSL_FOUND)
+    message("-- Found CURL and OpenSSL")
+    set(OLD_CMAKE_REQUIRED_INCLUDES ${CMAKE_REQUIRED_INCLUDES})
+    set(OLD_CMAKE_REQUIRED_LIBRARIES ${CMAKE_REQUIRED_LIBRARIES})
+    set(CMAKE_REQUIRED_INCLUDES ${CURL_INCLUDE_DIRS} ${OPENSSL_INCLUDE_DIR})
+    set(CMAKE_REQUIRED_LIBRARIES ${CURL_LIBRARIES} ${OPENSSL_CRYPTO_LIBRARY})
+    check_cxx_source_compiles("
+        #include <curl/curl.h>
+        #include <openssl/hmac.h>
+        int main() { curl_easy_init(); HMAC(EVP_sha256(), 0, 0, 0, 0, 0, 0); return 0; }"
+        HAVE_S3_CHECK)
+    set(CMAKE_REQUIRED_INCLUDES ${OLD_CMAKE_REQUIRED_INCLUDES})
+    set(CMAKE_REQUIRED_LIBRARIES ${OLD_CMAKE_REQUIRED_LIBRARIES})
+    if(HAVE_S3_CHECK)
+        message("-- S3 works")
+        target_include_directories(mmseqs-framework PUBLIC ${CURL_INCLUDE_DIRS} ${OPENSSL_INCLUDE_DIR})
+        target_compile_definitions(mmseqs-framework PUBLIC -DHAVE_S3=1)
+        target_link_libraries(mmseqs-framework ${CURL_LIBRARIES} ${OPENSSL_CRYPTO_LIBRARY})
+    else ()
+        message("-- S3 does not work")
+    endif()
+else ()
+    message("-- Could not find CURL and OpenSSL, no S3 support")
+endif ()
+
 # MPI
 if (HAVE_MPI)
     find_package(MPI REQUIRED)

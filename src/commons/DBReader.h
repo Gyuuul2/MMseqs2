@@ -384,6 +384,8 @@ public:
     static const unsigned int USE_SOURCE     = 32;
     static const unsigned int USE_SOURCE_REV = 64;
     static const unsigned int USE_LINFINITY  = 128;
+    // one data file in S3 (--s3-tmp), its index is a file
+    static const unsigned int USE_S3         = 256;
 
 
     // compressed

@@ -1,0 +1,823 @@
+#define XXH_INLINE_ALL
+#include "xxhash.h"
+
+#include "S3Client.h"
+#include "Debug.h"
+#include "FileUtil.h"
+#include "MMseqsNode.h"
+#include "Timer.h"
+#include "Util.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+#ifdef HAVE_S3
+#include <curl/curl.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#endif
+
+#ifdef OPENMP
+#include <omp.h>
+#endif
+
+bool S3Client::enabled = false;
+const int S3Client::OBJECT_FD;
+const size_t S3Client::SEGMENT_SIZE;
+
+#ifdef HAVE_S3
+static std::string bucket;
+static std::string keyPrefix;
+static std::string region;
+static std::string endpoint;
+static std::string host;
+static bool isPathStyle = false;
+static std::string stagingDirectory;
+static std::string workingDirectory;
+
+struct Credentials {
+    std::string accessKey;
+    std::string secretKey;
+    std::string sessionToken;
+    time_t expiration;
+};
+static Credentials credentials;
+static bool isInstanceRole = false;
+static std::string metadataToken;
+static time_t metadataTokenExpiration = 0;
+static CURL *metadataCurl = NULL;
+static std::mutex credentialsMutex;
+
+static std::vector<CURL *> freeHandles;
+static size_t handlesInUse = 0;
+static size_t maxHandles = 1;
+static size_t maxHandlesInUse = 0;
+static std::mutex handleMutex;
+static std::condition_variable handleCondition;
+
+struct Upload {
+    std::string objectPath;
+    std::string stagingName;
+    // written or hole bytes
+    std::vector<size_t> coveredBytes;
+    std::vector<size_t> holeBytes;
+    std::vector<char> isUploaded;
+};
+static std::map<int, Upload> uploads;
+static std::mutex uploadMutex;
+
+static size_t putBytes = 0;
+static size_t putRequests = 0;
+static size_t getBytes = 0;
+static size_t getRequests = 0;
+static size_t deletedObjects = 0;
+static size_t deleteRequests = 0;
+static size_t retries = 0;
+static size_t throttledRetries = 0;
+static size_t credentialRefreshes = 0;
+
+static std::string toHex(const std::string &data) {
+    static const char digits[] = "0123456789abcdef";
+    std::string hex(2 * data.size(), '0');
+    for (size_t i = 0; i < data.size(); i++) {
+        hex[2 * i] = digits[static_cast<unsigned char>(data[i]) >> 4];
+        hex[2 * i + 1] = digits[static_cast<unsigned char>(data[i]) & 15];
+    }
+    return hex;
+}
+
+static std::string sha256(const std::string &data) {
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int size = 0;
+    EVP_Digest(data.data(), data.size(), digest, &size, EVP_sha256(), NULL);
+    return std::string((const char *) digest, size);
+}
+
+static std::string hmac(const std::string &key, const std::string &data) {
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int size = 0;
+    HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()), (const unsigned char *) data.data(), data.size(), digest, &size);
+    return std::string((const char *) digest, size);
+}
+
+static std::string md5Base64(const std::string &data) {
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int size = 0;
+    EVP_Digest(data.data(), data.size(), digest, &size, EVP_md5(), NULL);
+    unsigned char encoded[4 * ((EVP_MAX_MD_SIZE + 2) / 3) + 1];
+    int encodedSize = EVP_EncodeBlock(encoded, digest, static_cast<int>(size));
+    return std::string((const char *) encoded, encodedSize);
+}
+
+// SigV4 with the headers sorted by name, which hold host, x-amz-date and x-amz-content-sha256
+static std::string getAuthorization(const std::string &method, const std::string &path, const std::string &query, std::vector<std::pair<std::string, std::string> > headers,
+                                    const Credentials &used) {
+    std::sort(headers.begin(), headers.end());
+    std::string canonicalHeaders;
+    std::string signedHeaders;
+    std::string amzDate;
+    std::string payloadHash;
+    for (size_t i = 0; i < headers.size(); i++) {
+        canonicalHeaders += headers[i].first + ":" + headers[i].second + "\n";
+        signedHeaders += (i > 0 ? ";" : "") + headers[i].first;
+        if (headers[i].first == "x-amz-date") {
+            amzDate = headers[i].second;
+        } else if (headers[i].first == "x-amz-content-sha256") {
+            payloadHash = headers[i].second;
+        }
+    }
+    std::string scope = amzDate.substr(0, 8) + "/" + region + "/s3/aws4_request";
+    std::string canonicalQuery = (query.empty() || query.find('=') != std::string::npos) ? query : query + "=";
+    std::string request = method + "\n" + path + "\n" + canonicalQuery + "\n" + canonicalHeaders + "\n" + signedHeaders + "\n" + payloadHash;
+    std::string stringToSign = "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + toHex(sha256(request));
+    std::string key = hmac(hmac(hmac(hmac("AWS4" + used.secretKey, amzDate.substr(0, 8)), region), "s3"), "aws4_request");
+    return "AWS4-HMAC-SHA256 Credential=" + used.accessKey + "/" + scope + ",SignedHeaders=" + signedHeaders + ",Signature=" + toHex(hmac(key, stringToSign));
+}
+
+static std::string encodePath(const std::string &path) {
+    std::string encoded;
+    for (size_t i = 0; i < path.size(); i++) {
+        unsigned char c = path[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || c == '/') {
+            encoded += c;
+        } else {
+            char hex[4];
+            snprintf(hex, sizeof(hex), "%%%02X", c);
+            encoded += hex;
+        }
+    }
+    return encoded;
+}
+
+static std::string getXmlValue(const std::string &xml, const std::string &tag) {
+    size_t begin = xml.find("<" + tag + ">");
+    size_t end = xml.find("</" + tag + ">");
+    if (begin == std::string::npos || end == std::string::npos || end < begin) {
+        return "";
+    }
+    begin += tag.size() + 2;
+    return xml.substr(begin, end - begin);
+}
+
+static std::string getJsonValue(const std::string &json, const std::string &name) {
+    size_t at = json.find("\"" + name + "\"");
+    at = (at == std::string::npos) ? at : json.find(':', at);
+    size_t begin = (at == std::string::npos) ? at : json.find('"', at);
+    size_t end = (begin == std::string::npos) ? begin : json.find('"', begin + 1);
+    return (end == std::string::npos) ? "" : json.substr(begin + 1, end - begin - 1);
+}
+
+// the absolute path without its leading /
+static std::string getObjectPath(const std::string &fileName) {
+    std::string path = (fileName.empty() == false && fileName[0] == '/') ? fileName : workingDirectory + "/" + fileName;
+    std::vector<std::string> parts;
+    for (size_t begin = 0; begin <= path.size();) {
+        size_t end = std::min(path.find('/', begin), path.size());
+        std::string part = path.substr(begin, end - begin);
+        if (part == "..") {
+            if (parts.empty() == false) {
+                parts.pop_back();
+            }
+        } else if (part.empty() == false && part != ".") {
+            parts.push_back(part);
+        }
+        begin = end + 1;
+    }
+    std::string objectPath;
+    for (size_t i = 0; i < parts.size(); i++) {
+        objectPath += (i > 0 ? "/" : "") + parts[i];
+    }
+    return objectPath;
+}
+
+// a hash first spreads the keys over S3 partitions
+static std::string getSegmentKey(const std::string &objectPath, size_t segment) {
+    char hash[3];
+    snprintf(hash, sizeof(hash), "%02x", static_cast<unsigned int>(XXH64(objectPath.data(), objectPath.size(), 0) & 0xFF));
+    return keyPrefix + hash + "/" + objectPath + "/" + SSTR(segment);
+}
+
+static size_t onMetadataBody(char *data, size_t size, size_t count, void *body) {
+    ((std::string *) body)->append(data, size * count);
+    return size * count;
+}
+
+static long requestMetadata(const char *method, const std::string &path, const std::string &header, std::string &body) {
+    if (metadataCurl == NULL) {
+        metadataCurl = curl_easy_init();
+    }
+    body.clear();
+    struct curl_slist *list = curl_slist_append(NULL, header.c_str());
+    curl_easy_reset(metadataCurl);
+    curl_easy_setopt(metadataCurl, CURLOPT_URL, ("http://169.254.169.254/latest/" + path).c_str());
+    curl_easy_setopt(metadataCurl, CURLOPT_CUSTOMREQUEST, method);
+    curl_easy_setopt(metadataCurl, CURLOPT_HTTPHEADER, list);
+    curl_easy_setopt(metadataCurl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(metadataCurl, CURLOPT_CONNECTTIMEOUT, 2L);
+    curl_easy_setopt(metadataCurl, CURLOPT_TIMEOUT, 5L);
+    curl_easy_setopt(metadataCurl, CURLOPT_WRITEFUNCTION, onMetadataBody);
+    curl_easy_setopt(metadataCurl, CURLOPT_WRITEDATA, &body);
+    CURLcode code = curl_easy_perform(metadataCurl);
+    curl_slist_free_all(list);
+    long status = 0;
+    curl_easy_getinfo(metadataCurl, CURLINFO_RESPONSE_CODE, &status);
+    return (code == CURLE_OK) ? status : 0;
+}
+
+// IMDSv2, the caller holds credentialsMutex
+static bool getInstanceMetadata(const std::string &path, std::string &value) {
+    for (int attempt = 0; attempt < 3; attempt++) {
+        time_t now = time(NULL);
+        if (metadataToken.empty() || now + 60 >= metadataTokenExpiration) {
+            if (requestMetadata("PUT", "api/token", "X-aws-ec2-metadata-token-ttl-seconds: 21600", metadataToken) != 200) {
+                metadataToken.clear();
+                continue;
+            }
+            metadataTokenExpiration = now + 21600;
+        }
+        long status = requestMetadata("GET", "meta-data/" + path, "X-aws-ec2-metadata-token: " + metadataToken, value);
+        if (status == 200) {
+            return true;
+        }
+        if (status == 401) {
+            metadataToken.clear();
+        }
+    }
+    return false;
+}
+
+static bool loadInstanceCredentials() {
+    std::string roles;
+    std::string json;
+    if (getInstanceMetadata("iam/security-credentials/", roles) == false) {
+        return false;
+    }
+    std::string role = roles.substr(0, roles.find('\n'));
+    if (role.empty() || getInstanceMetadata("iam/security-credentials/" + role, json) == false) {
+        return false;
+    }
+    Credentials loaded;
+    loaded.accessKey = getJsonValue(json, "AccessKeyId");
+    loaded.secretKey = getJsonValue(json, "SecretAccessKey");
+    loaded.sessionToken = getJsonValue(json, "Token");
+    struct tm expiration;
+    memset(&expiration, 0, sizeof(expiration));
+    std::string expirationValue = getJsonValue(json, "Expiration");
+    if (loaded.accessKey.empty() || loaded.secretKey.empty() || strptime(expirationValue.c_str(), "%Y-%m-%dT%H:%M:%SZ", &expiration) == NULL) {
+        return false;
+    }
+    loaded.expiration = timegm(&expiration);
+    credentials = loaded;
+    return true;
+}
+
+// new role credentials are there at least five minutes before the old ones expire
+static Credentials getCredentials(const Credentials *expired) {
+    std::lock_guard<std::mutex> lock(credentialsMutex);
+    bool isExpired = expired != NULL && expired->accessKey == credentials.accessKey && expired->sessionToken == credentials.sessionToken;
+    if (isInstanceRole && (isExpired || time(NULL) + 300 >= credentials.expiration) && loadInstanceCredentials()) {
+        __sync_fetch_and_add(&credentialRefreshes, 1);
+    }
+    return credentials;
+}
+
+static CURL *acquireHandle() {
+    std::unique_lock<std::mutex> lock(handleMutex);
+    while (freeHandles.empty() && handlesInUse == maxHandles) {
+        handleCondition.wait(lock);
+    }
+    CURL *curl = NULL;
+    if (freeHandles.empty()) {
+        curl = curl_easy_init();
+    } else {
+        curl = freeHandles.back();
+        freeHandles.pop_back();
+    }
+    handlesInUse++;
+    maxHandlesInUse = std::max(maxHandlesInUse, handlesInUse);
+    return curl;
+}
+
+static void releaseHandle(CURL *curl) {
+    std::lock_guard<std::mutex> lock(handleMutex);
+    freeHandles.push_back(curl);
+    handlesInUse--;
+    handleCondition.notify_one();
+}
+
+struct Request {
+    Request(const char *method, const std::string &key) : method(method), key(key), upload(NULL), uploadFd(-1), uploadOffset(0), uploadSize(0), download(NULL), downloadSize(0) {}
+    const char *method;
+    std::string key;
+    std::string query;
+    std::vector<std::pair<std::string, std::string> > headers;
+    // a POST body from memory or a PUT body from a file
+    const char *upload;
+    int uploadFd;
+    size_t uploadOffset;
+    size_t uploadSize;
+    char *download;
+    size_t downloadSize;
+};
+
+struct Transfer {
+    CURL *curl;
+    const Request *request;
+    std::string body;
+    size_t sent;
+    size_t received;
+    bool isTooLong;
+};
+
+static size_t onBody(char *data, size_t size, size_t count, void *pointer) {
+    Transfer &transfer = *(Transfer *) pointer;
+    const Request &request = *transfer.request;
+    size_t bytes = size * count;
+    long status = 0;
+    curl_easy_getinfo(transfer.curl, CURLINFO_RESPONSE_CODE, &status);
+    if (status / 100 != 2 || request.download == NULL) {
+        transfer.body.append(data, bytes);
+        return bytes;
+    }
+    if (transfer.received + bytes > request.downloadSize) {
+        transfer.isTooLong = true;
+        return 0;
+    }
+    memcpy(request.download + transfer.received, data, bytes);
+    transfer.received += bytes;
+    return bytes;
+}
+
+static size_t onUpload(char *buffer, size_t size, size_t count, void *pointer) {
+    Transfer &transfer = *(Transfer *) pointer;
+    const Request &request = *transfer.request;
+    size_t bytes = std::min(size * count, request.uploadSize - transfer.sent);
+    for (size_t done = 0; done < bytes;) {
+        ssize_t readSize = pread(request.uploadFd, buffer + done, bytes - done, request.uploadOffset + transfer.sent + done);
+        if (readSize < 0 && errno == EINTR) {
+            continue;
+        }
+        if (readSize <= 0) {
+            return CURL_READFUNC_ABORT;
+        }
+        done += readSize;
+    }
+    transfer.sent += bytes;
+    return bytes;
+}
+
+static int onSeek(void *pointer, curl_off_t offset, int origin) {
+    if (origin != SEEK_SET) {
+        return CURL_SEEKFUNC_CANTSEEK;
+    }
+    ((Transfer *) pointer)->sent = offset;
+    return CURL_SEEKFUNC_OK;
+}
+
+static std::string getObjectUri(const std::string &key) {
+    return "s3://" + bucket + "/" + key;
+}
+
+// AWS SDK standard retries: full jitter, base 50 ms or 1 s for throttling, at most 20 s; 0 for a failed request that mayFail
+static long perform(const Request &request, std::string &body, bool mayFail) {
+    const std::string path = encodePath(isPathStyle ? "/" + bucket + (request.key.empty() ? "" : "/" + request.key) : "/" + request.key);
+    const std::string url = endpoint + path + (request.query.empty() ? "" : "?" + request.query);
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    unsigned int seed = static_cast<unsigned int>(time(NULL)) ^ static_cast<unsigned int>((size_t) &request);
+    bool isExpired = false;
+    Credentials used;
+    CURL *curl = acquireHandle();
+    for (;;) {
+        used = getCredentials(isExpired ? &used : NULL);
+        char amzDate[17];
+        time_t now = time(NULL);
+        struct tm utc;
+        gmtime_r(&now, &utc);
+        strftime(amzDate, sizeof(amzDate), "%Y%m%dT%H%M%SZ", &utc);
+        std::vector<std::pair<std::string, std::string> > headers = request.headers;
+        headers.push_back(std::make_pair("host", host));
+        headers.push_back(std::make_pair("x-amz-content-sha256", "UNSIGNED-PAYLOAD"));
+        headers.push_back(std::make_pair("x-amz-date", std::string(amzDate)));
+        if (used.sessionToken.empty() == false) {
+            headers.push_back(std::make_pair("x-amz-security-token", used.sessionToken));
+        }
+        struct curl_slist *list = NULL;
+        for (size_t i = 0; i < headers.size(); i++) {
+            list = curl_slist_append(list, (headers[i].first + ": " + headers[i].second).c_str());
+        }
+        list = curl_slist_append(list, ("Authorization: " + getAuthorization(request.method, path, request.query, headers, used)).c_str());
+        list = curl_slist_append(list, "Expect:");
+
+        Transfer transfer = { curl, &request, std::string(), 0, 0, false };
+        curl_easy_reset(curl);
+        curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_PATH_AS_IS, 1L);
+        curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, onBody);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &transfer);
+        if (strcmp(request.method, "PUT") == 0) {
+            curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L);
+            curl_easy_setopt(curl, CURLOPT_READFUNCTION, onUpload);
+            curl_easy_setopt(curl, CURLOPT_READDATA, &transfer);
+            curl_easy_setopt(curl, CURLOPT_SEEKFUNCTION, onSeek);
+            curl_easy_setopt(curl, CURLOPT_SEEKDATA, &transfer);
+            curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, (curl_off_t) request.uploadSize);
+        } else if (request.upload != NULL) {
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, request.upload);
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t) request.uploadSize);
+        }
+        CURLcode code = curl_easy_perform(curl);
+        curl_slist_free_all(list);
+        long status = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+        std::string errorCode = getXmlValue(transfer.body, "Code");
+        std::string error;
+        unsigned int baseMilliseconds = 50;
+        isExpired = false;
+        if (transfer.isTooLong) {
+            error = "received more than " + SSTR(request.downloadSize) + " bytes";
+        } else if (code != CURLE_OK) {
+            error = curl_easy_strerror(code);
+        } else if (status == 503 || status == 429 || errorCode == "SlowDown") {
+            error = "HTTP " + SSTR(status) + " " + errorCode;
+            baseMilliseconds = 1000;
+        } else if (status >= 500 || errorCode == "RequestTimeout" || errorCode == "InternalError") {
+            error = "HTTP " + SSTR(status) + " " + errorCode;
+        } else if ((status == 400 || status == 403) && (errorCode == "ExpiredToken" || errorCode == "TokenRefreshRequired")) {
+            error = "HTTP " + SSTR(status) + " " + errorCode;
+            isExpired = true;
+        } else if (status / 100 == 2 && request.download != NULL && transfer.received != request.downloadSize) {
+            error = "received " + SSTR(transfer.received) + " of " + SSTR(request.downloadSize) + " bytes";
+        }
+        if (error.empty()) {
+            releaseHandle(curl);
+            if (status / 100 != 2 && mayFail == false) {
+                std::string message = getXmlValue(transfer.body, "Message");
+                Debug(Debug::ERROR) << "Cannot " << request.method << " " << getObjectUri(request.key) << ": HTTP " << status << (errorCode.empty() ? "" : " " + errorCode)
+                                    << (message.empty() ? "" : ": " + message) << "\n";
+                EXIT(EXIT_FAILURE);
+            }
+            body.swap(transfer.body);
+            return status;
+        }
+        if (FileUtil::hasFailedTooLong(failedSince, attempts)) {
+            releaseHandle(curl);
+            if (mayFail) {
+                body = error;
+                return 0;
+            }
+            Debug(Debug::ERROR) << "Cannot " << request.method << " " << getObjectUri(request.key) << ": " << error << "\n"
+                                << "Run the same command again\n";
+            EXIT(EXIT_FAILURE);
+        }
+        __sync_fetch_and_add(&retries, 1);
+        if (baseMilliseconds > 50) {
+            __sync_fetch_and_add(&throttledRetries, 1);
+        }
+        if (attempts == 10) {
+            Debug(Debug::WARNING) << "Retrying " << request.method << " " << getObjectUri(request.key) << " after " << attempts << " attempts: " << error << "\n";
+        }
+        unsigned long maxMilliseconds = std::min(20000UL, static_cast<unsigned long>(baseMilliseconds) << std::min(attempts - 1, 10u));
+        std::this_thread::sleep_for(std::chrono::milliseconds(rand_r(&seed) % (maxMilliseconds + 1)));
+    }
+}
+
+static void putSegment(int fd, const std::string &objectPath, size_t segment, size_t size) {
+    Request request("PUT", getSegmentKey(objectPath, segment));
+    request.uploadFd = fd;
+    request.uploadOffset = segment * S3Client::SEGMENT_SIZE;
+    request.uploadSize = size;
+    std::string body;
+    perform(request, body, false);
+    __sync_fetch_and_add(&putBytes, size);
+    __sync_fetch_and_add(&putRequests, 1);
+}
+
+void S3Client::init(const std::string &uri, const std::string &directory, int threads) {
+    size_t slash = uri.find('/', 5);
+    bucket = (uri.compare(0, 5, "s3://") == 0) ? uri.substr(5, slash - std::min(slash, (size_t) 5)) : "";
+    if (bucket.empty()) {
+        Debug(Debug::ERROR) << "--s3-tmp " << uri << " is not s3://bucket or s3://bucket/prefix\n";
+        EXIT(EXIT_FAILURE);
+    }
+    std::string prefix = (slash == std::string::npos) ? "" : uri.substr(slash + 1);
+    while (prefix.empty() == false && prefix[prefix.size() - 1] == '/') {
+        prefix.erase(prefix.size() - 1);
+    }
+    keyPrefix = prefix.empty() ? "" : prefix + "/";
+    stagingDirectory = directory;
+    // ranks of a machine may create it at once
+    if (directory.empty() == false && FileUtil::makeDir(directory.c_str()) == false && FileUtil::directoryExists(directory.c_str()) == false) {
+        Debug(Debug::ERROR) << "Cannot create local tmp dir " << directory << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    workingDirectory = FileUtil::getCurrentWorkingDirectory();
+    maxHandles = std::max(1, threads);
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+        Debug(Debug::ERROR) << "Cannot initialize libcurl\n";
+        EXIT(EXIT_FAILURE);
+    }
+    const char *accessKey = getenv("AWS_ACCESS_KEY_ID");
+    const char *secretKey = getenv("AWS_SECRET_ACCESS_KEY");
+    const char *sessionToken = getenv("AWS_SESSION_TOKEN");
+    if (accessKey != NULL && *accessKey != '\0' && secretKey != NULL && *secretKey != '\0') {
+        credentials.accessKey = accessKey;
+        credentials.secretKey = secretKey;
+        credentials.sessionToken = (sessionToken != NULL) ? sessionToken : "";
+        credentials.expiration = 0;
+    } else {
+        isInstanceRole = loadInstanceCredentials();
+        if (isInstanceRole == false) {
+            Debug(Debug::ERROR) << "--s3-tmp needs credentials in AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY or an instance role\n";
+            EXIT(EXIT_FAILURE);
+        }
+    }
+    const char *regionName = getenv("AWS_REGION");
+    regionName = (regionName != NULL && *regionName != '\0') ? regionName : getenv("AWS_DEFAULT_REGION");
+    if (regionName != NULL && *regionName != '\0') {
+        region = regionName;
+    } else if (getInstanceMetadata("placement/region", region) == false || region.empty()) {
+        Debug(Debug::ERROR) << "--s3-tmp needs the region in AWS_REGION\n";
+        EXIT(EXIT_FAILURE);
+    }
+    const char *endpointUrl = getenv("AWS_ENDPOINT_URL_S3");
+    endpointUrl = (endpointUrl != NULL && *endpointUrl != '\0') ? endpointUrl : getenv("AWS_ENDPOINT_URL");
+    if (endpointUrl != NULL && *endpointUrl != '\0') {
+        endpoint = endpointUrl;
+        while (endpoint.empty() == false && endpoint[endpoint.size() - 1] == '/') {
+            endpoint.erase(endpoint.size() - 1);
+        }
+        size_t hostBegin = endpoint.find("://");
+        if (hostBegin == std::string::npos || endpoint.find('/', hostBegin + 3) != std::string::npos) {
+            Debug(Debug::ERROR) << "The S3 endpoint " << endpointUrl << " is not http(s)://host[:port]\n";
+            EXIT(EXIT_FAILURE);
+        }
+        host = endpoint.substr(hostBegin + 3);
+        isPathStyle = true;
+    } else {
+        host = bucket + ".s3." + region + ".amazonaws.com";
+        endpoint = "https://" + host;
+    }
+    enabled = true;
+    // a wrong bucket, endpoint or right fails here and not hours later
+    char hostName[256] = "";
+    gethostname(hostName, sizeof(hostName) - 1);
+    Request check("PUT", keyPrefix + "access_check/" + hostName + "." + SSTR(getpid()));
+    std::string body;
+    perform(check, body, false);
+    removeObjects(std::vector<std::string>(1, check.key));
+}
+
+FILE *S3Client::createUpload(const std::string &fileName) {
+    std::string stagingName = stagingDirectory + "/" + FileUtil::baseName(fileName) + ".upload";
+    // left by a killed run
+    unlink(stagingName.c_str());
+    int fd = open(stagingName.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0 || unlink(stagingName.c_str()) != 0) {
+        int error = errno;
+        Debug(Debug::ERROR) << "Cannot create " << stagingName << " to upload " << fileName << ": " << strerror(error) << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    FILE *file = fdopen(fd, "w+");
+    if (file == NULL) {
+        Debug(Debug::ERROR) << "Cannot open " << stagingName << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    std::lock_guard<std::mutex> lock(uploadMutex);
+    Upload &upload = uploads[fd];
+    upload.objectPath = getObjectPath(fileName);
+    upload.stagingName = stagingName;
+    return file;
+}
+
+bool S3Client::isUpload(int fd) {
+    if (enabled == false) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(uploadMutex);
+    return uploads.find(fd) != uploads.end();
+}
+
+static void addCovered(int fd, size_t offset, size_t size, bool isHole) {
+    if (S3Client::isEnabled() == false || size == 0) {
+        return;
+    }
+    const size_t segmentSize = S3Client::SEGMENT_SIZE;
+    std::vector<size_t> fullSegments;
+    std::string objectPath;
+    std::string stagingName;
+    {
+        std::lock_guard<std::mutex> lock(uploadMutex);
+        std::map<int, Upload>::iterator it = uploads.find(fd);
+        if (it == uploads.end()) {
+            return;
+        }
+        Upload &upload = it->second;
+        size_t lastSegment = (offset + size - 1) / segmentSize;
+        if (upload.coveredBytes.size() <= lastSegment) {
+            upload.coveredBytes.resize(lastSegment + 1, 0);
+            upload.holeBytes.resize(lastSegment + 1, 0);
+            upload.isUploaded.resize(lastSegment + 1, 0);
+        }
+        for (size_t segment = offset / segmentSize; segment <= lastSegment; segment++) {
+            size_t bytes = std::min(offset + size, (segment + 1) * segmentSize) - std::max(offset, segment * segmentSize);
+            upload.coveredBytes[segment] += bytes;
+            upload.holeBytes[segment] += isHole ? bytes : 0;
+            // segment 0 holds the header, which may be written again
+            if (segment > 0 && upload.coveredBytes[segment] == segmentSize && upload.holeBytes[segment] < segmentSize && upload.isUploaded[segment] == 0) {
+                upload.isUploaded[segment] = 1;
+                fullSegments.push_back(segment);
+            }
+        }
+        if (fullSegments.empty()) {
+            return;
+        }
+        objectPath = upload.objectPath;
+        stagingName = upload.stagingName;
+    }
+    for (size_t i = 0; i < fullSegments.size(); i++) {
+        putSegment(fd, objectPath, fullSegments[i], segmentSize);
+        FileUtil::punchHole(fd, stagingName, fullSegments[i] * segmentSize, segmentSize);
+    }
+}
+
+void S3Client::addWritten(int fd, size_t offset, size_t size) {
+    addCovered(fd, offset, size, false);
+}
+
+void S3Client::addHole(int fd, size_t offset, size_t size) {
+    addCovered(fd, offset, size, true);
+}
+
+void S3Client::finishUpload(FILE *file) {
+    int fd = fileno(file);
+    Upload upload;
+    {
+        std::lock_guard<std::mutex> lock(uploadMutex);
+        std::map<int, Upload>::iterator it = uploads.find(fd);
+        std::swap(upload, it->second);
+        uploads.erase(it);
+    }
+    struct stat st;
+    if (fflush(file) != 0 || fstat(fd, &st) != 0) {
+        int error = errno;
+        Debug(Debug::ERROR) << "Cannot write " << upload.stagingName << ": " << strerror(error) << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    size_t fileSize = st.st_size;
+    size_t segmentCount = (fileSize + SEGMENT_SIZE - 1) / SEGMENT_SIZE;
+    upload.holeBytes.resize(std::max(upload.holeBytes.size(), segmentCount), 0);
+    upload.isUploaded.resize(std::max(upload.isUploaded.size(), segmentCount), 0);
+    std::vector<size_t> segments;
+    for (size_t segment = 0; segment < segmentCount; segment++) {
+        if (upload.isUploaded[segment] == 0 && upload.holeBytes[segment] < std::min(SEGMENT_SIZE, fileSize - segment * SEGMENT_SIZE)) {
+            segments.push_back(segment);
+        }
+    }
+    int threads = static_cast<int>(std::max((size_t) 1, std::min(segments.size(), maxHandles)));
+#pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
+    for (size_t i = 0; i < segments.size(); i++) {
+        putSegment(fd, upload.objectPath, segments[i], std::min(SEGMENT_SIZE, fileSize - segments[i] * SEGMENT_SIZE));
+    }
+    if (fclose(file) != 0) {
+        int error = errno;
+        Debug(Debug::ERROR) << "Cannot close " << upload.stagingName << ": " << strerror(error) << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+}
+
+void S3Client::read(const std::string &fileName, char *destination, size_t offset, size_t size) {
+    std::string objectPath = getObjectPath(fileName);
+    for (size_t done = 0; done < size;) {
+        size_t segment = (offset + done) / SEGMENT_SIZE;
+        size_t begin = offset + done - segment * SEGMENT_SIZE;
+        size_t bytes = std::min(size - done, SEGMENT_SIZE - begin);
+        Request request("GET", getSegmentKey(objectPath, segment));
+        request.headers.push_back(std::make_pair("range", "bytes=" + SSTR(begin) + "-" + SSTR(begin + bytes - 1)));
+        request.download = destination + done;
+        request.downloadSize = bytes;
+        std::string body;
+        perform(request, body, false);
+        __sync_fetch_and_add(&getBytes, bytes);
+        __sync_fetch_and_add(&getRequests, 1);
+        done += bytes;
+    }
+}
+
+void S3Client::addSegmentKeys(std::vector<std::string> &keys, const std::string &fileName, size_t offset, size_t size, size_t fileSize) {
+    std::string objectPath = getObjectPath(fileName);
+    for (size_t segment = (offset + SEGMENT_SIZE - 1) / SEGMENT_SIZE; segment * SEGMENT_SIZE < std::min(offset + size, fileSize); segment++) {
+        if (std::min((segment + 1) * SEGMENT_SIZE, fileSize) <= offset + size) {
+            keys.push_back(getSegmentKey(objectPath, segment));
+        }
+    }
+}
+
+// DeleteObjects takes up to 1,000 keys
+void S3Client::removeObjects(const std::vector<std::string> &keys) {
+    static std::atomic<bool> warned(false);
+    for (size_t first = 0; first < keys.size(); first += 1000) {
+        size_t end = std::min(first + 1000, keys.size());
+        std::string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Quiet>true</Quiet>";
+        for (size_t i = first; i < end; i++) {
+            xml += "<Object><Key>";
+            for (size_t c = 0; c < keys[i].size(); c++) {
+                xml += (keys[i][c] == '&') ? "&amp;" : (keys[i][c] == '<') ? "&lt;" : (keys[i][c] == '>') ? "&gt;" : std::string(1, keys[i][c]);
+            }
+            xml += "</Key></Object>";
+        }
+        xml += "</Delete>";
+        Request request("POST", "");
+        request.query = "delete";
+        request.headers.push_back(std::make_pair("content-md5", md5Base64(xml)));
+        request.headers.push_back(std::make_pair("content-type", "application/xml"));
+        request.upload = xml.data();
+        request.uploadSize = xml.size();
+        std::string body;
+        long status = perform(request, body, true);
+        __sync_fetch_and_add(&deleteRequests, 1);
+        if (status == 200 && body.find("<Error>") == std::string::npos) {
+            __sync_fetch_and_add(&deletedObjects, end - first);
+        } else if (warned.exchange(true) == false) {
+            std::string code = getXmlValue(body, "Code");
+            Debug(Debug::WARNING) << "Cannot delete temporary objects in s3://" << bucket << "/" << keyPrefix << " ("
+                                  << ((status == 0) ? body : "HTTP " + SSTR(status) + (code.empty() ? "" : " " + code)) << "). They stay until the run deletes its --s3-tmp prefix\n";
+        }
+    }
+}
+
+void S3Client::startPhase(const std::string &nextPhase) {
+    if (enabled == false) {
+        return;
+    }
+    static std::string phase;
+    static Timer timer;
+    size_t connections;
+    {
+        std::lock_guard<std::mutex> lock(handleMutex);
+        connections = maxHandlesInUse;
+        maxHandlesInUse = handlesInUse;
+    }
+    char line[512];
+    snprintf(line, sizeof(line), "PUT %zu bytes in %zu requests, GET %zu bytes in %zu requests, deleted %zu objects in %zu requests, %zu retries (%zu throttled), "
+             "%zu credential refreshes, at most %zu connections at once, %.3f s",
+             __atomic_exchange_n(&putBytes, 0, __ATOMIC_RELAXED), __atomic_exchange_n(&putRequests, 0, __ATOMIC_RELAXED),
+             __atomic_exchange_n(&getBytes, 0, __ATOMIC_RELAXED), __atomic_exchange_n(&getRequests, 0, __ATOMIC_RELAXED),
+             __atomic_exchange_n(&deletedObjects, 0, __ATOMIC_RELAXED), __atomic_exchange_n(&deleteRequests, 0, __ATOMIC_RELAXED),
+             __atomic_exchange_n(&retries, 0, __ATOMIC_RELAXED), __atomic_exchange_n(&throttledRetries, 0, __ATOMIC_RELAXED),
+             __atomic_exchange_n(&credentialRefreshes, 0, __ATOMIC_RELAXED), connections, timer.getTimediff());
+    if (phase.empty() == false) {
+        std::string values;
+        MMseqsNode::addPhaseValue(values, "S3 in " + phase, line);
+        MMseqsNode::printPhaseValues(values);
+    }
+    phase = nextPhase;
+    timer.reset();
+}
+
+#else
+void S3Client::init(const std::string &, const std::string &, int) {
+    Debug(Debug::ERROR) << "MMseqs was not compiled with S3 support (libcurl, OpenSSL). Can not use --s3-tmp\n";
+    EXIT(EXIT_FAILURE);
+}
+
+FILE *S3Client::createUpload(const std::string &) {
+    return NULL;
+}
+
+bool S3Client::isUpload(int) {
+    return false;
+}
+
+void S3Client::addWritten(int, size_t, size_t) {}
+
+void S3Client::addHole(int, size_t, size_t) {}
+
+void S3Client::finishUpload(FILE *) {}
+
+void S3Client::read(const std::string &, char *, size_t, size_t) {}
+
+void S3Client::addSegmentKeys(std::vector<std::string> &, const std::string &, size_t, size_t, size_t) {}
+
+void S3Client::removeObjects(const std::vector<std::string> &) {}
+
+void S3Client::startPhase(const std::string &) {}
+#endif

@@ -17,7 +17,7 @@ struct io_uring_sqe;
 struct io_uring_cqe;
 #endif
 
-enum StorageKind { STORAGE_LOCAL_FLASH, STORAGE_LOCAL_DISK, STORAGE_MEMORY, STORAGE_PARALLEL_FS, STORAGE_NFS, STORAGE_UNKNOWN };
+enum StorageKind { STORAGE_LOCAL_FLASH, STORAGE_LOCAL_DISK, STORAGE_MEMORY, STORAGE_PARALLEL_FS, STORAGE_NFS, STORAGE_S3, STORAGE_UNKNOWN };
 StorageKind getStorageKind(int fd);
 const char *getStorageName(StorageKind storage);
 

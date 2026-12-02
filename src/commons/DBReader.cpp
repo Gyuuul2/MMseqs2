@@ -1,6 +1,7 @@
 #include "DBReader.h"
 #include "FastSort.h"
 #include "MMseqsNode.h"
+#include "S3Client.h"
 #include <algorithm>
 #include <climits>
 #include <cstring>
@@ -134,7 +135,7 @@ template <typename T> bool DBReader<T>::open(int accessType){
         }
     }
     if (dataMode & USE_DATA) {
-        dataFileNames = FileUtil::findDatafiles(dataFileName);
+        dataFileNames = (dataMode & USE_S3) ? std::vector<std::string>(1, dataFileName) : FileUtil::findDatafiles(dataFileName);
         if (dataFileNames.empty()) {
             Debug(Debug::ERROR) << "No datafile could be found for " << dataFileName << "!\n";
             EXIT(EXIT_FAILURE);
@@ -349,6 +350,11 @@ template <typename T> bool DBReader<T>::open(int accessType){
         size_t directFiles = 0;
         for (size_t fileIdx = 0; fileIdx < dataFileNames.size() + entryOffsetsFileNames.size(); fileIdx++) {
             const std::string &fileName = (fileIdx < dataFileNames.size()) ? dataFileNames[fileIdx] : entryOffsetsFileNames[fileIdx - dataFileNames.size()];
+            if ((dataMode & USE_S3) && fileIdx < dataFileNames.size()) {
+                dataFds.push_back(S3Client::OBJECT_FD);
+                bufferedFds.push_back(S3Client::OBJECT_FD);
+                continue;
+            }
             directFiles += openDataFile(fileName, fileSizes[fileIdx], dataFds, bufferedFds);
         }
 
@@ -475,7 +481,9 @@ static void closeDataFiles(std::vector<int> &fds, std::vector<int> &bufferedFds)
         if (fds[i] != bufferedFds[i]) {
             ::close(fds[i]);
         }
-        ::close(bufferedFds[i]);
+        if (bufferedFds[i] >= 0) {
+            ::close(bufferedFds[i]);
+        }
     }
     fds.clear();
     bufferedFds.clear();
@@ -2049,6 +2057,24 @@ void DBReader<T>::removeDb(const std::string &databaseName){
 #pragma omp parallel for schedule(dynamic, 1)
     for (size_t i = 0; i < files.size(); ++i) {
         FileUtil::remove(files[i].c_str());
+    }
+    // the S3 data files of a linfinity prefilter DB, their sizes are in the index files
+    if (S3Client::isEnabled()) {
+        std::vector<std::string> indexFiles = FileUtil::findDatafiles((databaseName + ".index").c_str());
+        std::vector<std::string> keys;
+        for (size_t i = 0; i < indexFiles.size(); ++i) {
+            size_t indexFileSize;
+            int indexFd = FileUtil::openSharedFd(indexFiles[i], O_RDONLY, &indexFileSize);
+            uint64_t lastIndexPair[2] = { 0, 0 };
+            if (indexFileSize >= sizeof(lastIndexPair)) {
+                FileUtil::preadAll(indexFd, indexFiles[i].c_str(), (char *) lastIndexPair, sizeof(lastIndexPair), indexFileSize - sizeof(lastIndexPair));
+            }
+            ::close(indexFd);
+            if (lastIndexPair[0] == static_cast<uint64_t>(DB_KEY_INVALID)) {
+                S3Client::addSegmentKeys(keys, databaseName + "." + SSTR(i), 0, lastIndexPair[1], lastIndexPair[1]);
+            }
+        }
+        S3Client::removeObjects(keys);
     }
     // linfinity node files
     const char *nodeSuffixes[] = { ".index", ".bits", ".seed_member_requests" };

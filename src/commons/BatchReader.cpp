@@ -3,6 +3,7 @@
 #include "FastSort.h"
 #include "FileUtil.h"
 #include "MMseqsNode.h"
+#include "S3Client.h"
 #include "Util.h"
 
 #include <algorithm>
@@ -30,6 +31,9 @@ static const unsigned int MIN_RING_DEPTH = 64;
 #endif
 
 StorageKind getStorageKind(int fd) {
+    if (fd == S3Client::OBJECT_FD || S3Client::isUpload(fd)) {
+        return STORAGE_S3;
+    }
 #ifdef __linux__
     struct statfs fs;
     if (fstatfs(fd, &fs) != 0) {
@@ -73,6 +77,7 @@ const char *getStorageName(StorageKind storage) {
         case STORAGE_MEMORY: return "memory";
         case STORAGE_PARALLEL_FS: return "a parallel file system";
         case STORAGE_NFS: return "NFS";
+        case STORAGE_S3: return "S3";
         default: return "unknown storage";
     }
 }
@@ -82,7 +87,7 @@ static int getStorageMaxInflightRequests(StorageKind storage, int maxIoThreads) 
         case STORAGE_PARALLEL_FS: return 128;
         case STORAGE_NFS: return 16;
         case STORAGE_LOCAL_DISK: return 1;
-        case STORAGE_LOCAL_FLASH: case STORAGE_MEMORY: return maxIoThreads;
+        case STORAGE_LOCAL_FLASH: case STORAGE_MEMORY: case STORAGE_S3: return maxIoThreads;
         default: return 16;
     }
 }
@@ -97,6 +102,9 @@ BatchReader::BatchReader(int maxIoThreads, int fdToDetectStorage) : nextSplitRea
     inflightReadLimit = MIN_RING_DEPTH;
     failedReadError = 0;
     failedReadFileName = NULL;
+    if (storage == STORAGE_S3) {
+        return;
+    }
     io_uring_params params;
     memset(&params, 0, sizeof(params));
     int fd = syscall(__NR_io_uring_setup, MAX_RING_DEPTH, &params);
@@ -230,6 +238,10 @@ void BatchReader::startRead(const std::vector<ReadRequest> &requests, bool calli
 }
 
 static bool preadRequest(const BatchReader::ReadRequest &request, size_t pageSize, int &error) {
+    if (request.fileToRead == S3Client::OBJECT_FD) {
+        S3Client::read(request.fileName, request.destination, request.fileOffset, request.minBytesToRead);
+        return true;
+    }
     for (size_t done = 0; done < request.minBytesToRead;) {
         ssize_t count = pread(request.fileToRead, request.destination + done, request.bytesToRead - done, request.fileOffset + done);
         if (count < 0 && errno == EINTR) {
@@ -562,6 +574,7 @@ void BatchWriter::writeBuffers(char *joinedWrites) {
             }
             if (isDirect == false) {
                 FileUtil::pwriteAll(firstRequest.fd, firstRequest.fileName, writeData, joinedSize, firstRequest.fileOffset);
+                S3Client::addWritten(firstRequest.fd, firstRequest.fileOffset, joinedSize);
                 continue;
             }
             // whole pages with O_DIRECT, through the page cache from the first failure on
@@ -583,6 +596,7 @@ void BatchWriter::writeBuffers(char *joinedWrites) {
             }
             FileUtil::pwriteAll(firstRequest.fd, firstRequest.fileName, writeData, directStart - firstRequest.fileOffset, firstRequest.fileOffset);
             FileUtil::pwriteAll(firstRequest.fd, firstRequest.fileName, writeData + (directEnd - firstRequest.fileOffset), end - directEnd, directEnd);
+            S3Client::addWritten(firstRequest.fd, firstRequest.fileOffset, joinedSize);
         }
         writeRequests.clear();
         lock.lock();

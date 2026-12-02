@@ -38,6 +38,7 @@ set(commons_header_files
         commons/LibraryReader.h
         commons/Parameters.h
         commons/PatternCompiler.h
+        commons/S3Client.h
         commons/ScoreMatrix.h
         commons/Sequence.h
         commons/SequenceWeights.h
@@ -80,6 +81,7 @@ set(commons_source_files
         commons/Parameters.cpp
         commons/ProfileStates.cpp
         commons/LibraryReader.cpp
+        commons/S3Client.cpp
         commons/ScoreMatrix.cpp
         commons/Sequence.cpp
         commons/SequenceWeights.cpp

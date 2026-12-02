@@ -12,6 +12,7 @@
 #include "itoa.h"
 #include "Timer.h"
 #include "BatchReader.h"
+#include "S3Client.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -738,7 +739,7 @@ size_t MMseqsNode::readExchangeIndexLines(PolledFile &index, size_t firstLine, s
 }
 
 FILE *MMseqsNode::createExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber) {
-    FILE *file = FileUtil::openAndDelete(fileName.c_str(), "w");
+    FILE *file = S3Client::isEnabled() ? S3Client::createUpload(fileName) : FileUtil::openAndDelete(fileName.c_str(), "w");
     ExchangeFileHeader header = { getExchangeFileMagic(), exchangeFileNumber };
     if (fwrite(&header, sizeof(header), 1, file) != 1 || fflush(file) != 0) {
         Debug(Debug::ERROR) << "Cannot write " << fileName << "\n";
@@ -2203,7 +2204,9 @@ void MMseqsNode::writeClusterThreadEntries(BatchWriter &batchWriter, FILE *dataF
 void MMseqsNode::closeClusterFiles(FILE *dataFile, const std::string &dataFileName, FILE *indexFile, const std::string &indexFileName, size_t dataSize, size_t indexSize) {
     uint64_t endEntry[2] = { static_cast<uint64_t>(DB_KEY_INVALID), static_cast<uint64_t>(dataSize) };
     FileUtil::pwriteAll(fileno(indexFile), indexFileName.c_str(), (const char *) endEntry, sizeof(endEntry), indexSize);
-    FileUtil::closeSharedFile(dataFile, dataFileName);
+    if (dataFile != NULL) {
+        FileUtil::closeSharedFile(dataFile, dataFileName);
+    }
     FileUtil::closeSharedFile(indexFile, indexFileName);
 }
 

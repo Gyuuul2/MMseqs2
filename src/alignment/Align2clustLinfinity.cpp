@@ -6,6 +6,7 @@
 #include "FastSort.h"
 #include "Alignment.h"
 #include "FileUtil.h"
+#include "S3Client.h"
 #include <cerrno>
 #include <climits>
 #include <unistd.h>
@@ -1642,7 +1643,7 @@ struct TargetSplitReader : PrefPassReader {
         : PrefPassReader(memoryLimit, sizeClassCount), maxRecordSize(maxRecordSize), par(par), seqDbr(seqDbr), windows(windows),
           targetSplitCount(targetSplitBlockOffsets.size() - 1), paddedDbSize(paddedDbSize), sizeClassCount(sizeClassCount),
           maxRecordTargetCount(std::min((size_t) UINT_MAX, std::max((size_t) 1, maxRecordSize / std::max(seqDbr.getMaxSeqLen() + 2, Util::getPageSize())))),
-          windowPos(0), prefNode(SIZE_MAX), partSize(0) {
+          windowPos(0), prefNode(SIZE_MAX), prefetchedRead(SIZE_MAX), partSize(0) {
         for (size_t split = 0; split < targetSplitCount; split++) {
             if (targetSplitAlignNodes[split] == MMseqsNode::rank) {
                 targetSplits.push_back(split);
@@ -1685,6 +1686,7 @@ private:
     size_t windowPos;
     std::vector<DBReader<DBKeyType> *> prefDbs;
     size_t prefNode;
+    size_t prefetchedRead;
     std::vector<PrefFile> prefFiles;
     std::vector<std::vector<uint64_t> > prefOffsets;
     std::vector<size_t> entrySizes;
@@ -1760,7 +1762,8 @@ private:
             }
             std::string file = SSTR(prefFiles[i].number);
             prefDbs[i] = new DBReader<DBKeyType>((par.db2 + "." + file).c_str(), (par.db2 + ".index." + file).c_str(), par.threads,
-                                                 DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_LINFINITY);
+                                                 DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_LINFINITY
+                                                 | (S3Client::isEnabled() ? DBReader<DBKeyType>::USE_S3 : 0));
             prefDbs[i]->open(DBReader<DBKeyType>::NOSORT);
         }
     }
@@ -1836,8 +1839,14 @@ private:
     }
 
     void startPrefRead() {
+        bool isPrefetched = prefReadPos == prefetchedRead;
+        prefetchedRead = SIZE_MAX;
         const PrefRead prefRead = takePrefRead();
         openPrefDbs(prefRead.prefNode);
+        // S3 latency: the files of a read not prefetched go at once, not one after the other
+        for (size_t i = 0; S3Client::isEnabled() && isPrefetched == false && i < prefDbs.size(); i++) {
+            prefDbs[i]->prefetchData(prefRead.firstEntry - prefFiles[i].firstEntry, prefRead.endEntry - prefFiles[i].firstEntry);
+        }
         for (size_t i = 0; i < prefDbs.size(); i++) {
             prefDbs[i]->loadData(prefRead.firstEntry - prefFiles[i].firstEntry, prefRead.endEntry - prefFiles[i].firstEntry);
         }
@@ -1846,6 +1855,7 @@ private:
         }
         // prefetch here, io_uring reads can fail once their thread ends
         if (prefReadPos < prefReads.size() && prefReads[prefReadPos].prefNode == prefRead.prefNode) {
+            prefetchedRead = prefReadPos;
             for (size_t i = 0; i < prefDbs.size(); i++) {
                 prefDbs[i]->prefetchData(prefReads[prefReadPos].firstEntry - prefFiles[i].firstEntry,
                                          prefReads[prefReadPos].endEntry - prefFiles[i].firstEntry);
@@ -5662,6 +5672,7 @@ static uint64_t *readSingletonBits(const std::string &assignedBits, size_t first
 }
 
 int align2clustLinfinity(Parameters &par) {
+    S3Client::startPhase("align2clust");
     std::string phaseValues;
     Timer phaseValueTimer;
     size_t firstAlignNode = MMseqsNode::getFirstAlignNode();
@@ -6225,6 +6236,7 @@ int align2clustLinfinity(Parameters &par) {
     delete[] singletonBits;
     MMseqsNode::addPhaseTime(phaseValues, "writing the clusters", phaseValueTimer);
     MMseqsNode::removeExchanges(par.db3, clusterPairs, std::vector<std::string>(1, clusterPairs), phaseValues);
+    S3Client::startPhase("");
     MMseqsNode::writeNodeLog(par.db3);
     if (MMseqsNode::isMaster()) {
         // every node is done with both logs

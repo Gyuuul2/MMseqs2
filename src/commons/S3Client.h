@@ -1,0 +1,42 @@
+#ifndef MMSEQS_S3CLIENT_H
+#define MMSEQS_S3CLIENT_H
+
+#include <cstddef>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+// a file is a set of write-once segment objects below --s3-tmp, keyed by its absolute path
+class S3Client {
+public:
+    // fd of a file in S3
+    static const int OBJECT_FD = -2;
+    static const size_t SEGMENT_SIZE = 64 * 1024 * 1024;
+
+    static bool isEnabled() {
+        return enabled;
+    }
+    static void init(const std::string &uri, const std::string &stagingDirectory, int threads);
+
+    // a staging file in stagingDirectory, deleted at once; a segment goes up when its bytes are written or holes
+    static FILE *createUpload(const std::string &fileName);
+    static bool isUpload(int fd);
+    static void addWritten(int fd, size_t offset, size_t size);
+    static void addHole(int fd, size_t offset, size_t size);
+    // uploads the other segments and closes the file
+    static void finishUpload(FILE *file);
+
+    static void read(const std::string &fileName, char *destination, size_t offset, size_t size);
+    // the segments of fileName that lie wholly in [offset, offset + size), the last one ends at fileSize
+    static void addSegmentKeys(std::vector<std::string> &keys, const std::string &fileName, size_t offset, size_t size, size_t fileSize);
+    // a failure leaves objects behind and only warns
+    static void removeObjects(const std::vector<std::string> &keys);
+
+    // the node log gets the transfers since the last call
+    static void startPhase(const std::string &phase);
+
+private:
+    static bool enabled;
+};
+
+#endif

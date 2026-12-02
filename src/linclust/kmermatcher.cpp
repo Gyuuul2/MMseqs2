@@ -19,6 +19,7 @@
 #include "Masker.h"
 #include "MemoryMapped.h"
 #include "MMseqsNode.h"
+#include "S3Client.h"
 
 #include <sys/stat.h>
 #include <sys/mman.h>
@@ -2339,6 +2340,7 @@ int kmermatcherInner(Parameters& par, DBReader<DBKeyType>& seqDbr) {
                                         par.kmersPerSequenceScale.values.nucleotide() : par.kmersPerSequenceScale.values.aminoacid();
     if (isLinfinity) {
         kmermatcherLinfinity<T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, kmersPerSequenceScale);
+        S3Client::startPhase("");
         MMseqsNode::writeNodeLog(par.db2);
     } else {
         size_t totalKmers = computeKmerCount(seqDbr, par.kmerSize, par.kmersPerSequence, kmersPerSequenceScale);
