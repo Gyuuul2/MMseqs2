@@ -1933,8 +1933,9 @@ private:
         }
         size_t firstRecord = parse.firstRecord;
         size_t firstTarget = parse.firstTarget;
-        // nucleotide targets carry the strand mask in the low bits
-        const unsigned int strandBits = Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES) ? STRAND_BITS : 0;
+        // nucleotide targets carry the strand mask in the low bits, with k-mer diagonals the diagonal above it
+        const bool isNucleotide = Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES);
+        const unsigned int targetShift = isNucleotide ? STRAND_BITS + ((par.diagonalMode == Parameters::DIAGONAL_MODE_KMER) ? DIAGONAL_BITS : 0) : 0;
         parse.nextEntry = forEachEntryChunk(parse.nextEntry, partCount, 1, isOneStep, [&](size_t begin, size_t end) {
             std::vector<TargetSplitPiece> pieces(prefDbs.size());
             size_t fetchSize = 0;
@@ -1959,8 +1960,8 @@ private:
                             DBKeyType target = prefFiles[i].firstKey - 1;
                             for (size_t k = 0; k < targetCount; k++) {
                                 uint64_t code = Util::getPrefKey(data);
-                                target += code >> strandBits;
-                                repTargets[repTargetCount++] = (target << strandBits) | (code & ((1u << strandBits) - 1));
+                                target += code >> targetShift;
+                                repTargets[repTargetCount++] = (target << targetShift) | (code & ((1u << targetShift) - 1));
                             }
                             pieces[i].next();
                         }
@@ -1973,12 +1974,12 @@ private:
                     for (size_t first = 0; first < repTargetCount; first += maxRecordTargetCount, j++) {
                         RepTargetsRecord &record = records[j];
                         record.repOrderKeyFirstTarget.repKey = (sizeClassCount - 1 - sizeClass) * paddedDbSize + repKey;
-                        record.repOrderKeyFirstTarget.memberKey = repTargets[first] >> strandBits;
+                        record.repOrderKeyFirstTarget.memberKey = repTargets[first] >> targetShift;
                         record.targetCount = static_cast<unsigned int>(std::min(repTargetCount - first, maxRecordTargetCount));
                         record.targetOffset = repTargets + first - targets.data();
                         record.readSize = repSize;
                         for (unsigned int i = 0; i < record.targetCount; i++) {
-                            size_t targetLength = seqDbr.getSeqLenFromRange(targetRange, repTargets[first + i] >> strandBits);
+                            size_t targetLength = seqDbr.getSeqLenFromRange(targetRange, repTargets[first + i] >> targetShift);
                             record.readSize += targetLength + 2 + FETCHED_KEY_SIZE;
                             alignCells += (repSize - FETCHED_KEY_SIZE - 2) * targetLength;
                         }
@@ -2833,8 +2834,9 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     size_t memberSplitSize = memoryLimit / MEMBER_SPLIT_MEMORY_DIVISOR;
     size_t pageSize = Util::getPageSize();
     AlignmentScoring scoring(par, representativeResidues, seqDbr.getDbtype());
-    // nucleotide prefilter targets carry the strand mask below the key
-    const unsigned int strandBits = scoring.isNucleotide ? STRAND_BITS : 0;
+    // nucleotide prefilter targets carry the strand mask below the key, with k-mer diagonals the diagonal above it
+    const unsigned int diagonalBits = (scoring.isNucleotide && par.diagonalMode == Parameters::DIAGONAL_MODE_KMER) ? DIAGONAL_BITS : 0;
+    const unsigned int targetShift = scoring.isNucleotide ? STRAND_BITS + diagonalBits : 0;
     unsigned int swMode = Alignment::initSWMode(par.alignmentMode, par.covThr, par.seqIdThr);
     const std::string acceptedFile = par.db3 + "_accepted." + SSTR(rank);
     MMseqsNode::LogWriter acceptedOutput(acceptedFile);
@@ -3314,8 +3316,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 size_t entry = sequences.recordEntryOffsets[i - sequences.begin];
                 const DBKeyType *targets = prefilterTargets[sequences.prefilterBuffer].data() + record.targetOffset;
                 for (unsigned int j = 0; j < record.targetCount; j++) {
-                    if (isAssigned(targets[j] >> strandBits) == false) {
-                        threadRecordKeys[thread_idx].emplace_back(targets[j] >> strandBits, entry + 1 + j);
+                    if (isAssigned(targets[j] >> targetShift) == false) {
+                        threadRecordKeys[thread_idx].emplace_back(targets[j] >> targetShift, entry + 1 + j);
                     }
                 }
                 if (threadRecordKeys[thread_idx].size() > targetsBegin) {
@@ -4674,7 +4676,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 size_t repLength = seqDbr.getSeqLenFromRange(repRange, record.repOrderKeyFirstTarget.repKey % paddedDbSize);
                 size_t targetRange = SIZE_MAX;
                 for (unsigned int j = 0; j + 1 < record.targetCount && recordEndCells * maxBatches > fetchAlignmentCells * batchOffsets.size(); j++) {
-                    cells += repLength * seqDbr.getSeqLenFromRange(targetRange, targets[j] >> strandBits);
+                    cells += repLength * seqDbr.getSeqLenFromRange(targetRange, targets[j] >> targetShift);
                     if (cells * maxBatches >= fetchAlignmentCells * batchOffsets.size()) {
                         batchOffsets.push_back(i);
                         batchFirstTargets.push_back(j + 1);
@@ -4745,7 +4747,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                     bool blockAlignerInitialized = false;
                     const DBKeyType *targets = prefilterTargets[currentSequences.prefilterBuffer].data() + record.targetOffset;
                     for (unsigned int j = firstTarget; j < endTarget && isAssigned(record.repOrderKeyFirstTarget.repKey) == false; j++) {
-                        DBKeyType targetKey = targets[j] >> strandBits;
+                        DBKeyType targetKey = targets[j] >> targetShift;
                         unsigned int strandMask = scoring.isNucleotide ? (targets[j] & (FORWARD_STRAND | REVERSE_STRAND)) : FORWARD_STRAND;
                         if (isAssigned(targetKey)) {
                             continue;
@@ -4778,7 +4780,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                             targetData = aligners->targetSeqBuffer.c_str();
                         }
                         aligners->target.mapSequence(targetKey, targetKey, targetData, targetLength);
-                        unsigned short diagonal = 0;
+                        unsigned short diagonal = (diagonalBits > 0) ? static_cast<unsigned short>(targets[j] >> STRAND_BITS) : 0;
                         bool isAccepted = alignTargetStrands(par, aligners->blockAligner, blockAlignerInitialized, aligners->nucleotideAligners, aligners->query, aligners->target,
                                                              scoring, diagonal, (strandMask & FORWARD_STRAND) != 0, (strandMask & REVERSE_STRAND) != 0, NULL, 0, NULL,
                                                              isSwipeEnabled ? &aligners->swipeTargets : NULL, NULL);

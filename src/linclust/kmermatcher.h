@@ -89,6 +89,8 @@ struct __attribute__((__packed__)) AdjacentData<false> {
 static const unsigned int STRAND_BITS = 2;
 static const unsigned int FORWARD_STRAND = 1;
 static const unsigned int REVERSE_STRAND = 2;
+// linfinity nucleotide pairs with k-mer diagonals carry the diagonal above the strands
+static const unsigned int DIAGONAL_BITS = 16;
 
 // a pair aligns forward if rep and member share a strand, reverse if they have opposite ones
 static inline unsigned int getStrandMask(unsigned int repStrands, unsigned int memberStrands) {
@@ -106,6 +108,8 @@ struct PackedKmerPosition {
     static unsigned int idShift;
     // 0 for amino acids
     static unsigned int strandBits;
+    // zero bits below a mixed k-mer index that the record leaves out
+    static unsigned int kmerLowBits;
     static size_t unknownPos;
     static size_t maxSeqLen;
     __extension__ typedef unsigned __int128 uint128;
@@ -121,13 +125,13 @@ struct PackedKmerPosition {
         if (isWholeSequence) {
             value |= static_cast<uint128>(kmer) << adjKeyShift;
         } else {
-            value |= (static_cast<uint128>(kmer) << kmerShift) | (static_cast<uint128>(adjKey) << adjKeyShift);
+            value |= (static_cast<uint128>(kmer >> kmerLowBits) << kmerShift) | (static_cast<uint128>(adjKey) << adjKeyShift);
         }
         value |= (pos & unknownPos) | (static_cast<size_t>(strands) << (idShift - strandBits));
     }
 
     bool isWholeSequence() const { return (value >> WHOLE_SEQUENCE_SHIFT) != 0; }
-    uint128 getKmer() const { return value >> (isWholeSequence() ? adjKeyShift : kmerShift); }
+    uint128 getKmer() const { return isWholeSequence() ? value >> adjKeyShift : (value >> kmerShift) << kmerLowBits; }
     unsigned int getAdjKey() const { return getBits(adjKeyShift, kmerShift); }
     static unsigned char getAdjacentSeq(unsigned int adjKey, int index) { return (adjKey >> (RESIDUE_BITS * index)) & ((1u << RESIDUE_BITS) - 1); }
     unsigned char getAdjacentSeq(int index) const { return getAdjacentSeq(getAdjKey(), index); }
@@ -138,6 +142,8 @@ struct PackedKmerPosition {
     unsigned int getStrands() const { return (static_cast<size_t>(value) >> (idShift - strandBits)) & ((1u << strandBits) - 1); }
     // id with the strands below it
     size_t getIdAndStrands() const { return getBits(idShift - strandBits, seqLenShift); }
+    // id with the strands and the position below it
+    size_t getIdStrandsAndPos() const { return getBits(0, seqLenShift); }
 
     bool operator<(const PackedKmerPosition &other) const {
         uint64_t upper = static_cast<uint64_t>(value >> 64);

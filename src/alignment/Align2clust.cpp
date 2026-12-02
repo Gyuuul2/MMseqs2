@@ -1760,7 +1760,8 @@ int align2clust(int argc, const char **argv, const Command &command) {
         Debug(Debug::ERROR)<< "Error: Both filterCluDBFile and filterSeqDBFile should be provided together.\n";
         EXIT(EXIT_FAILURE);
     }
-    const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db1.c_str())) & Parameters::DBTYPE_EXTENDED_LINFINITY;
+    const int seqDbtype = FileUtil::parseDbType(par.db1.c_str());
+    const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(seqDbtype) & Parameters::DBTYPE_EXTENDED_LINFINITY;
     if (isLinfinity) {
         if (par.clusteringMode != Parameters::SET_COVER && par.clusteringMode != Parameters::GREEDY && par.clusteringMode != Parameters::GREEDY_MEM) {
             Debug(Debug::ERROR) << "align2clust supports only --cluster-mode " << Parameters::SET_COVER << ", " << Parameters::GREEDY << " and " << Parameters::GREEDY_MEM
@@ -1787,7 +1788,10 @@ int align2clust(int argc, const char **argv, const Command &command) {
             }
             par.includeAlignFiles = false;
         }
-        par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
+        // amino acid linfinity k-mer matches have no diagonal
+        if (Parameters::isEqualDbtype(seqDbtype, Parameters::DBTYPE_NUCLEOTIDES) == false) {
+            par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
+        }
         return align2clustLinfinity(par);
     }
 

@@ -35,7 +35,7 @@
 #endif
 
 static float diagCovScale = 0.0f;
-// without diagonals, a nucleotide k-mer and its reverse complement are one k-mer, the strand only picks the adjacent residues
+// without diagonals and in linfinity, a nucleotide k-mer and its reverse complement are one k-mer with a strand
 static bool strandlessKmers = false;
 
 BaseMatrix *adjSubMat = NULL;
@@ -45,6 +45,7 @@ unsigned int PackedKmerPosition::adjKeyShift = 0;
 unsigned int PackedKmerPosition::seqLenShift = 0;
 unsigned int PackedKmerPosition::idShift = 0;
 unsigned int PackedKmerPosition::strandBits = 0;
+unsigned int PackedKmerPosition::kmerLowBits = 0;
 size_t PackedKmerPosition::unknownPos = 0;
 size_t PackedKmerPosition::maxSeqLen = 0;
 unsigned int PackedDiagonalKmerPosition::posShift = 0;
@@ -2322,7 +2323,7 @@ int kmermatcherInner(Parameters& par, DBReader<DBKeyType>& seqDbr) {
                    ? Parameters::CLUST_LINEAR_DIAG_COV_SCALE : 0.0f;
 
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(querySeqType) & Parameters::DBTYPE_EXTENDED_LINFINITY;
-    strandlessKmers = par.diagonalMode != Parameters::DIAGONAL_MODE_KMER;
+    strandlessKmers = isLinfinity || par.diagonalMode != Parameters::DIAGONAL_MODE_KMER;
     size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
     size_t seedMemberMemory = seedMembers.capacity() * sizeof(SeedMember) + seedMemberData.capacity();
     if (seedMemberMemory >= memoryLimit) {
@@ -2584,7 +2585,10 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
             Debug(Debug::ERROR) << "The k-mer size " << par.kmerSize << " is not valid for nucleotide linfinity databases, use -k 31 or less\n";
             EXIT(EXIT_FAILURE);
         }
-        par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
+        // amino acid linfinity k-mer matches have no diagonal
+        if (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES) == false) {
+            par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
+        }
     } else if (par.linclustVersion != Parameters::LINCLUST_VERSION2
                || (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS) == false && Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES) == false)) {
         // linclust version 1 and profiles always match k-mers on their diagonal
