@@ -3062,12 +3062,13 @@ static void appendPartitions(BatchWriter &batchWriter, FILE *dataFile, const std
 template <typename T, bool includeAdjacency, typename L>
 static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatrix *subMat, const KmerExchange &exchange, KeySplitPref &pref,
                                   const std::vector<std::vector<PrefExchangeFile> > &markGroups, const std::vector<std::vector<PrefExchangeFile> > &repGroups,
-                                  size_t &prefSize, size_t &pairCount, size_t &sortedPairCount, size_t &repSplitCount) {
+                                  size_t &prefSize, size_t &pairCount, size_t &sortedPairCount, size_t &visitedPairCount, size_t &repSplitCount) {
     Timer firstReadTimer;
     double sequenceWaitAtStart = seqDbr.getReadWaitSeconds();
     double collectSeconds = 0;
     double sortSeconds = 0;
     double encodeSeconds = 0;
+    double keySplitSeconds[3] = {0, 0, 0};
     Debug::Progress progress(100);
     PrefExchangeWriter countWriter(getPrefExchangeName(par.db2 + ".piece_counts", MMseqsNode::rank, 0));
     AnswerGroupParts repParts(par.db2 + ".reps", REP_FILES, repGroups);
@@ -3158,6 +3159,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
         std::vector<uint64_t>().swap(pendingIndexData);
     };
     for (size_t order = 0; order < keySplitOrder.size(); order++) {
+        Timer keySplitTimer;
         size_t ownKeySplit = keySplitOrder[order].second;
         size_t nextOwnKeySplit = (order + 1 < keySplitOrder.size()) ? keySplitOrder[order + 1].second : SIZE_MAX;
         setSendSplit(par, exchange, pref.sendSplits[keySplitSendSplits[ownKeySplit]]);
@@ -3392,6 +3394,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
                     std::pair<DBKeyType, DBKeyType> coveredKeys;
                     int repLength = 0;
                     size_t memberRange = SIZE_MAX;
+                    size_t visitedPairs = 0;
                     auto addPair = [&](const ClusterPair &pair) {
                         if (blockPos == blockEnd) {
                             blockPos = __sync_fetch_and_add(&pairEnd, PAIR_BLOCK_SIZE);
@@ -3448,9 +3451,16 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
                                         coveredKeys = pref.rangeCoveredKeys[repRange];
                                         repLength = static_cast<int>(seqDbr.getIndex()[repRange].length - 2);
                                     }
-                                    for (size_t member = 0; member < members.size(); member++) {
+                                    size_t memberBegin = std::lower_bound(members.begin(), members.end(), coveredKeys.first, [idShift](DBKeyType member, DBKeyType key) {
+                                        return (member >> idShift) < key;
+                                    }) - members.begin();
+                                    size_t memberEnd = std::lower_bound(members.begin() + memberBegin, members.end(), coveredKeys.second, [idShift](DBKeyType member, DBKeyType key) {
+                                        return (member >> idShift) < key;
+                                    }) - members.begin();
+                                    visitedPairs += memberEnd - memberBegin;
+                                    for (size_t member = memberBegin; member < memberEnd; member++) {
                                         DBKeyType memberKey = members[member] >> idShift;
-                                        if (memberKey < coveredKeys.first || memberKey >= coveredKeys.second || memberKey == repKey) {
+                                        if (memberKey == repKey) {
                                             continue;
                                         }
                                         ClusterPair pair = { repKey, members[member] };
@@ -3502,6 +3512,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
                         }
                     }
                     std::fill(pairs + blockPos, pairs + blockEnd, sentinel);
+                    __sync_fetch_and_add(&visitedPairCount, visitedPairs);
                 }
             }
             collectSeconds += repSplitTimer.getTimediff();
@@ -3646,8 +3657,12 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
         pendingDataSize = dataSize;
         pendingIndexData.swap(indexData);
         MMseqsNode::printProgress(progress, order, order + 1, keySplitOrder.size());
+        keySplitSeconds[keySplitOrder[order].first] += keySplitTimer.getTimediff();
     }
     closePendingPrefFile();
+    printPhaseSeconds("writing candidate pairs of sequence batches kept in memory", keySplitSeconds[0]);
+    printPhaseSeconds("writing candidate pairs of sequence batches read back from --local-tmp", keySplitSeconds[1]);
+    printPhaseSeconds("writing candidate pairs of sequence batches computed again", keySplitSeconds[2]);
     printPhaseSeconds("collecting candidate pairs", collectSeconds);
     printPhaseSeconds("sorting candidate pairs", sortSeconds);
     printPhaseSeconds("encoding candidate pairs", encodeSeconds);
@@ -4092,9 +4107,10 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
     size_t prefSize = 0;
     size_t pairCount = 0;
     size_t sortedPairCount = 0;
+    size_t visitedPairCount = 0;
     size_t repSplitCount = 0;
     FileUtil::checkRlimitNoFile(fixedOpenFiles + getPartCount(markGroups) + getPartCount(repGroups) + countLocalExchangeFiles(pref) + pref.sendSplitKeySplitOffsets.back() + 2);
-    sent = writeKeySplitPrefs<T, includeAdjacency, L>(par, seqDbr, subMat, exchange, pref, markGroups, repGroups, prefSize, pairCount, sortedPairCount, repSplitCount);
+    sent = writeKeySplitPrefs<T, includeAdjacency, L>(par, seqDbr, subMat, exchange, pref, markGroups, repGroups, prefSize, pairCount, sortedPairCount, visitedPairCount, repSplitCount);
     std::vector<int> copyFds;
     copyFds.swap(copy.fds);
     removal.run([copyFds]() {
@@ -4117,7 +4133,7 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
     delete[] pref.extractedKeySplit.kmers;
     delete[] pref.writeBuffers;
     MMseqsNode::addPhaseTime(values, "writing candidate pairs", phaseTimer);
-    MMseqsNode::addPhaseValue(values, "Candidate pairs", SSTR(pairCount) + " written in " + SSTR(repSplitCount) + " write batches, " + SSTR(sortedPairCount) + " sorted");
+    MMseqsNode::addPhaseValue(values, "Candidate pairs", SSTR(pairCount) + " written in " + SSTR(repSplitCount) + " write batches, " + SSTR(sortedPairCount) + " sorted, " + SSTR(visitedPairCount) + " visited");
     std::vector<PrefExchangeFile> countFiles = readPrefExchangeFiles(MMseqsNode::barrier(par.db2 + ".piece_counts.done", sent));
     std::vector<std::vector<PrefExchangeFile> > countGroups(1, countFiles);
     removeReleasedPrefExchangeFiles(releasedRemovals[PIECE_COUNT_FILES], prefPrefixes[PIECE_COUNT_FILES], countGroups);
