@@ -1207,11 +1207,11 @@ static void runIteration(
 
         timer.reset();
         if (Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)) {
-            writeKmersToDisk<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev, T>(
+            writeKmersToDisk<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev<T>, T>(
                 splitFile, writeSeqPair, writePos + 1,
                 par.threads, &threadQueryOffsets, iteration);
         } else {
-            writeKmersToDisk<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry, T>(
+            writeKmersToDisk<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry<T>, T>(
                 splitFile, writeSeqPair, writePos + 1,
                 par.threads, &threadQueryOffsets, iteration);
         }
@@ -1818,9 +1818,9 @@ static KmerPositionType *doComputationWithoutDiagonal(size_t totalKmers, size_t 
 
         timer.reset();
         if (Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)) {
-            writeKmersToDiskWithoutDiagonal<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev>(splitFile, hashSeqPair, kmerCount, groupRepSeqs, par.covMode, par.covThr, par.threads, threadQueryOffsets);
+            writeKmersToDiskWithoutDiagonal<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev<short>>(splitFile, hashSeqPair, kmerCount, groupRepSeqs, par.covMode, par.covThr, par.threads, threadQueryOffsets);
         } else {
-            writeKmersToDiskWithoutDiagonal<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry>(splitFile, hashSeqPair, kmerCount, groupRepSeqs, par.covMode, par.covThr, par.threads, threadQueryOffsets);
+            writeKmersToDiskWithoutDiagonal<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry<short>>(splitFile, hashSeqPair, kmerCount, groupRepSeqs, par.covMode, par.covThr, par.threads, threadQueryOffsets);
         }
         Debug(Debug::INFO) << "Time for write: " << timer.lap() << "\n";
         delete[] hashSeqPair;
@@ -1922,14 +1922,14 @@ std::vector<std::pair<size_t, size_t>> setupCountTable(
 }
 
 // isStrandMask: nucleotide hits without diagonal carry a strand mask
-template <bool includeAdjacency>
+template <typename T, bool includeAdjacency>
 static void mergeKmerSplitFiles(Parameters &par, DBReader<DBKeyType> &seqDbr, DBWriter &dbw, const std::vector<std::string> &splitFiles, std::vector<char> &repSequence, int maxIter,
                                 bool isStrandMask) {
     seqDbr.unmapData();
     if (Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)) {
-        mergeKmerFilesAndOutput<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev, includeAdjacency>(dbw, splitFiles, repSequence, par.threads, maxIter, isStrandMask);
+        mergeKmerFilesAndOutput<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev<T>, T, includeAdjacency>(dbw, splitFiles, repSequence, par.threads, maxIter, isStrandMask);
     } else {
-        mergeKmerFilesAndOutput<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry, includeAdjacency>(dbw, splitFiles, repSequence, par.threads, maxIter);
+        mergeKmerFilesAndOutput<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry<T>, T, includeAdjacency>(dbw, splitFiles, repSequence, par.threads, maxIter);
     }
 
     for (int iter = 0; iter < maxIter; ++iter) {
@@ -2033,7 +2033,7 @@ static void kmermatcherWithoutDiagonalInner(Parameters &par, DBReader<DBKeyType>
 
     Timer timer;
     if (splits > 1) {
-        mergeKmerSplitFiles<includeAdjacency>(par, seqDbr, dbw, splitFiles, repSequence, 1, true);
+        mergeKmerSplitFiles<short, includeAdjacency>(par, seqDbr, dbw, splitFiles, repSequence, 1, true);
     } else if (Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)) {
         writeKmerMatcherResultWithoutDiagonal<Parameters::DBTYPE_NUCLEOTIDES>(dbw, hashSeqPair, kmerCount, groupRepSeqs, groupRepSeqCount, par.covMode, par.covThr, repSequence, par.threads);
     } else {
@@ -2243,7 +2243,7 @@ static void kmermatcherWithDiagonalInner(Parameters &par, DBReader<DBKeyType> &s
 
         Timer timer;
         if (splits > 1 || par.needWriteBuffer) {
-            mergeKmerSplitFiles<includeAdjacency>(par, seqDbr, dbw, splitFiles, repSequence, maxIter, false);
+            mergeKmerSplitFiles<T, includeAdjacency>(par, seqDbr, dbw, splitFiles, repSequence, maxIter, false);
         } else if (Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)) {
             writeKmerMatcherResult<Parameters::DBTYPE_NUCLEOTIDES, T>(dbw, hashSeqPair, totalKmersPerSplit, repSequence, 1);
         } else {
@@ -2843,8 +2843,8 @@ void writeKmerMatcherResult(DBWriter & dbw,
     }
 }
 
-template <int TYPE, typename T>
-size_t queueNextEntry(KmerPositionQueue &queue, int file, size_t offsetPos, T *entries, size_t entrySize) {
+template <int TYPE, typename T, typename posType>
+size_t queueNextEntry(KmerPositionQueue<posType> &queue, int file, size_t offsetPos, T *entries, size_t entrySize) {
     if(offsetPos + 1 >= entrySize){
         return offsetPos;
     }
@@ -2852,19 +2852,19 @@ size_t queueNextEntry(KmerPositionQueue &queue, int file, size_t offsetPos, T *e
     size_t pos = 0;
     while(entries[offsetPos + pos].seqId != DB_KEY_INVALID){
         if(TYPE == Parameters::DBTYPE_NUCLEOTIDES){
-            queue.push(FileKmerPosition(repSeqId, entries[offsetPos+pos].seqId, entries[offsetPos+pos].diagonal, entries[offsetPos+pos].score, entries[offsetPos+pos].getRev(), file));
+            queue.push(FileKmerPosition<posType>(repSeqId, entries[offsetPos+pos].seqId, entries[offsetPos+pos].diagonal, entries[offsetPos+pos].score, entries[offsetPos+pos].getRev(), file));
         }else{
-            queue.push(FileKmerPosition(repSeqId, entries[offsetPos+pos].seqId, entries[offsetPos+pos].diagonal, entries[offsetPos+pos].score, file));
+            queue.push(FileKmerPosition<posType>(repSeqId, entries[offsetPos+pos].seqId, entries[offsetPos+pos].diagonal, entries[offsetPos+pos].score, file));
         }
         pos++;
     }
-    queue.push(FileKmerPosition(repSeqId, DB_KEY_INVALID, 0, 0, file));
+    queue.push(FileKmerPosition<posType>(repSeqId, DB_KEY_INVALID, 0, 0, file));
     pos++;
     return offsetPos+pos;
 }
 
-template <int TYPE, typename T>
-static bool queueNextEntryStreaming(KmerPositionQueue &queue, int file, size_t &offsetPos,
+template <int TYPE, typename T, typename posType>
+static bool queueNextEntryStreaming(KmerPositionQueue<posType> &queue, int file, size_t &offsetPos,
                                     T *entries, size_t entrySize, DBKeyType &repSeqId) {
     while (offsetPos < entrySize) {
         if (entries[offsetPos].seqId == DB_KEY_INVALID) {
@@ -2878,10 +2878,10 @@ static bool queueNextEntryStreaming(KmerPositionQueue &queue, int file, size_t &
             continue;
         }
         if(TYPE == Parameters::DBTYPE_NUCLEOTIDES){
-            queue.push(FileKmerPosition(repSeqId, entries[offsetPos].seqId, entries[offsetPos].diagonal,
+            queue.push(FileKmerPosition<posType>(repSeqId, entries[offsetPos].seqId, entries[offsetPos].diagonal,
                                         entries[offsetPos].score, entries[offsetPos].getRev(), file));
         }else{
-            queue.push(FileKmerPosition(repSeqId, entries[offsetPos].seqId, entries[offsetPos].diagonal,
+            queue.push(FileKmerPosition<posType>(repSeqId, entries[offsetPos].seqId, entries[offsetPos].diagonal,
                                         entries[offsetPos].score, file));
         }
         offsetPos++;
@@ -2890,7 +2890,7 @@ static bool queueNextEntryStreaming(KmerPositionQueue &queue, int file, size_t &
     return false;
 }
 
-template <int TYPE, typename T, bool includeAdjacency>
+template <int TYPE, typename T, typename posType, bool includeAdjacency>
 void mergeKmerFilesAndOutput(DBWriter &dbw,
                              std::vector<std::string> tmpFiles,
                              std::vector<char> &repSequence,
@@ -2945,7 +2945,7 @@ void mergeKmerFilesAndOutput(DBWriter &dbw,
             repSeqIds[file]  = DB_KEY_INVALID;
         }
 
-        KmerPositionQueue queue;
+        KmerPositionQueue<posType> queue;
         for (int file = 0; file < fileCnt; file++) {
             queueNextEntryStreaming<TYPE, T>(queue, file, offsetPos[file], entries[file], entrySizes[file], repSeqIds[file]);
         }
@@ -2955,21 +2955,20 @@ void mergeKmerFilesAndOutput(DBWriter &dbw,
         char buffer[1024];
         bool hasRepSeq = (repSequence.size() > 0);
         DBKeyType currRepSeq = DB_KEY_INVALID;
-        // entries of one hit, a file is not sorted by the short diagonal once lengths reach SHRT_MAX
-        std::vector<FileKmerPosition> hitEntries;
+        // entries of one hit, the merge yields them in diagonal order
+        std::vector<FileKmerPosition<posType>> hitEntries;
 
         const auto flushHit = [&]() {
             if (hitEntries.empty()) {
                 return;
             }
-            SORT_SERIAL(hitEntries.begin(), hitEntries.end(), FileKmerPosition::compareByDiagonal);
             int bestDiagonalScore = 0;
-            short bestDiagonal = 0;
+            posType bestDiagonal = 0;
             bool bestIsReverse = false;
             unsigned int strandMask = 0;
             int topScore = 0;
             for (size_t i = 0; i < hitEntries.size();) {
-                short diagonal = hitEntries[i].pos;
+                posType diagonal = hitEntries[i].pos;
                 int diagonalScore = 0;
                 int reverseScore = 0;
                 for (; i < hitEntries.size() && hitEntries[i].pos == diagonal; i++) {
@@ -3017,7 +3016,7 @@ void mergeKmerFilesAndOutput(DBWriter &dbw,
         };
 
         while (queue.empty() == false) {
-            FileKmerPosition res = queue.top();
+            FileKmerPosition<posType> res = queue.top();
             queue.pop();
 
             if (currRepSeq != res.repSeq) {
@@ -3275,19 +3274,23 @@ template std::vector<std::pair<size_t, size_t>>  setupKmerSplits<short, false, s
 template std::vector<std::pair<size_t, size_t>>  setupKmerSplits<int, true, int>(Parameters &, BaseMatrix *, DBReader<DBKeyType> &, size_t, size_t, size_t, size_t *);
 template std::vector<std::pair<size_t, size_t>>  setupKmerSplits<int, false, int>(Parameters &, BaseMatrix *, DBReader<DBKeyType> &, size_t, size_t, size_t, size_t *);
 
-template void writeKmersToDisk<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev, short>(std::string, KmerPosition<short, true> *, size_t, int, std::vector<size_t> *, int);
-template void writeKmersToDisk<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev, int>(std::string, KmerPosition<int, true> *, size_t, int, std::vector<size_t> *, int);
-template void writeKmersToDisk<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry, short>(std::string, KmerPosition<short, true> *, size_t, int, std::vector<size_t> *, int);
-template void writeKmersToDisk<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry, int>(std::string, KmerPosition<int, true> *, size_t, int, std::vector<size_t> *, int);
-template void writeKmersToDisk<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev, short>(std::string, KmerPosition<short, false> *, size_t, int, std::vector<size_t> *, int);
-template void writeKmersToDisk<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev, int>(std::string, KmerPosition<int, false> *, size_t, int, std::vector<size_t> *, int);
-template void writeKmersToDisk<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry, short>(std::string, KmerPosition<short, false> *, size_t, int, std::vector<size_t> *, int);
-template void writeKmersToDisk<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry, int>(std::string, KmerPosition<int, false> *, size_t, int, std::vector<size_t> *, int);
+template void writeKmersToDisk<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev<short>, short>(std::string, KmerPosition<short, true> *, size_t, int, std::vector<size_t> *, int);
+template void writeKmersToDisk<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev<int>, int>(std::string, KmerPosition<int, true> *, size_t, int, std::vector<size_t> *, int);
+template void writeKmersToDisk<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry<short>, short>(std::string, KmerPosition<short, true> *, size_t, int, std::vector<size_t> *, int);
+template void writeKmersToDisk<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry<int>, int>(std::string, KmerPosition<int, true> *, size_t, int, std::vector<size_t> *, int);
+template void writeKmersToDisk<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev<short>, short>(std::string, KmerPosition<short, false> *, size_t, int, std::vector<size_t> *, int);
+template void writeKmersToDisk<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev<int>, int>(std::string, KmerPosition<int, false> *, size_t, int, std::vector<size_t> *, int);
+template void writeKmersToDisk<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry<short>, short>(std::string, KmerPosition<short, false> *, size_t, int, std::vector<size_t> *, int);
+template void writeKmersToDisk<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry<int>, int>(std::string, KmerPosition<int, false> *, size_t, int, std::vector<size_t> *, int);
 
-template void mergeKmerFilesAndOutput<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev, true>(DBWriter &, std::vector<std::string>, std::vector<char> &, int, int, bool);
-template void mergeKmerFilesAndOutput<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry, true>(DBWriter &, std::vector<std::string>, std::vector<char> &, int, int, bool);
-template void mergeKmerFilesAndOutput<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev, false>(DBWriter &, std::vector<std::string>, std::vector<char> &, int, int, bool);
-template void mergeKmerFilesAndOutput<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry, false>(DBWriter &, std::vector<std::string>, std::vector<char> &, int, int, bool);
+template void mergeKmerFilesAndOutput<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev<short>, short, true>(DBWriter &, std::vector<std::string>, std::vector<char> &, int, int, bool);
+template void mergeKmerFilesAndOutput<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev<int>, int, true>(DBWriter &, std::vector<std::string>, std::vector<char> &, int, int, bool);
+template void mergeKmerFilesAndOutput<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry<short>, short, true>(DBWriter &, std::vector<std::string>, std::vector<char> &, int, int, bool);
+template void mergeKmerFilesAndOutput<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry<int>, int, true>(DBWriter &, std::vector<std::string>, std::vector<char> &, int, int, bool);
+template void mergeKmerFilesAndOutput<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev<short>, short, false>(DBWriter &, std::vector<std::string>, std::vector<char> &, int, int, bool);
+template void mergeKmerFilesAndOutput<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev<int>, int, false>(DBWriter &, std::vector<std::string>, std::vector<char> &, int, int, bool);
+template void mergeKmerFilesAndOutput<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry<short>, short, false>(DBWriter &, std::vector<std::string>, std::vector<char> &, int, int, bool);
+template void mergeKmerFilesAndOutput<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry<int>, int, false>(DBWriter &, std::vector<std::string>, std::vector<char> &, int, int, bool);
 
 #undef SIZE_T_MAX
 
