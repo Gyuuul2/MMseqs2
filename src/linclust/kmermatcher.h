@@ -337,9 +337,10 @@ struct __attribute__((__packed__)) KmerPosition {
     }
 };
 
+template <typename T>
 struct __attribute__((__packed__)) KmerEntry {
     DBKeyType seqId;
-    short diagonal;
+    T diagonal;
     unsigned char score;
     void setReverse(bool ){
         ;
@@ -349,9 +350,10 @@ struct __attribute__((__packed__)) KmerEntry {
     }
 };
 
+template <typename T>
 struct __attribute__((__packed__)) KmerEntryRev {
     DBKeyType seqId;
-    short diagonal;
+    T diagonal;
     unsigned char score;
     unsigned char rev;
     void setReverse(bool rev){
@@ -362,23 +364,25 @@ struct __attribute__((__packed__)) KmerEntryRev {
     }
 };
 
+template <typename T>
 struct FileKmerPosition {
     DBKeyType repSeq;
     DBKeyType id;
-    short pos;
+    T pos;
     unsigned char score;
     unsigned int file;
     char reverse;
     FileKmerPosition(){}
-    FileKmerPosition(DBKeyType repSeq, DBKeyType id,short pos, unsigned char score, unsigned int file):
+    FileKmerPosition(DBKeyType repSeq, DBKeyType id, T pos, unsigned char score, unsigned int file):
             repSeq(repSeq), id(id), pos(pos), score(score), file(file), reverse(0) {}
-    FileKmerPosition(DBKeyType repSeq, DBKeyType id,short pos, unsigned char score, char reverse, unsigned int file):
+    FileKmerPosition(DBKeyType repSeq, DBKeyType id, T pos, unsigned char score, char reverse, unsigned int file):
             repSeq(repSeq), id(id), pos(pos), score(score), file(file), reverse(reverse) {}
 };
 
+template <typename T>
 class CompareResultBySeqId {
 public:
-    bool operator() (FileKmerPosition & first, FileKmerPosition & second) const {
+    bool operator() (FileKmerPosition<T> & first, FileKmerPosition<T> & second) const {
         //return (first.eval < second.eval);
         if(first.repSeq > second.repSeq )
             return true;
@@ -396,13 +400,14 @@ public:
     }
 };
 
-template <int TYPE, typename T, bool includeAdjacency = false>
+template <int TYPE, typename T, typename posType, bool includeAdjacency = false>
 void mergeKmerFilesAndOutput(DBWriter & dbw, std::vector<std::string> tmpFiles, std::vector<char> &repSequence, int numThreads = 1, int maxIter = 1);
 
-typedef std::priority_queue<FileKmerPosition, std::vector<FileKmerPosition>, CompareResultBySeqId> KmerPositionQueue;
+template <typename T>
+using KmerPositionQueue = std::priority_queue<FileKmerPosition<T>, std::vector<FileKmerPosition<T>>, CompareResultBySeqId<T>>;
 
-template <int TYPE, typename T>
-size_t queueNextEntry(KmerPositionQueue &queue, int file, size_t offsetPos, T *entries, size_t entrySize);
+template <int TYPE, typename T, typename posType>
+size_t queueNextEntry(KmerPositionQueue<posType> &queue, int file, size_t offsetPos, T *entries, size_t entrySize);
 
 void setKmerLengthAndAlphabet(Parameters &parameters, size_t aaDbSize, int seqType);
 
