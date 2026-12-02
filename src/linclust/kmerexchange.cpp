@@ -3739,12 +3739,61 @@ static std::string writeSizeClasses(const Parameters &par, const KmerExchange &e
             }
         }
     }
+    // nodes own consecutive partitions of about equal piece count bytes
+    std::string sizeLines;
     for (size_t partition = 0; partition < ownPartitions; partition++) {
-        partitionSizes[partition] += partitionSizes[partition] / 2 * (sizeof(PieceCount) + 12) + targetSplitCount * (1 + 3 * sizeof(size_t));
+        sizeLines += SSTR(partitionSizes[partition]) + "\n";
     }
+    std::string allSizeLines = MMseqsNode::barrier(par.db2 + ".partition_sizes", sizeLines);
+    std::vector<size_t> allPartitionSizes;
+    size_t totalSize = 0;
+    for (char *line = (char *) allSizeLines.c_str(); *line != '\0'; line = Util::skipLine(line)) {
+        allPartitionSizes.push_back(Util::fast_atoi<size_t>(line));
+        totalSize += allPartitionSizes.back();
+    }
+    size_t nodeSize = std::max((size_t) 1, (totalSize + nodeCount - 1) / nodeCount);
+    pref.partitionNodeOffsets.assign(nodeCount + 1, allPartitionSizes.size());
+    pref.partitionNodeOffsets[0] = 0;
+    size_t sizeBefore = 0;
+    for (size_t partition = 0, node = 1; partition < allPartitionSizes.size(); partition++) {
+        for (; node < nodeCount && sizeBefore + allPartitionSizes[partition] / 2 >= node * nodeSize; node++) {
+            pref.partitionNodeOffsets[node] = partition;
+        }
+        sizeBefore += allPartitionSizes[partition];
+    }
+    firstPartition = pref.partitionNodeOffsets[MMseqsNode::rank];
+    ownPartitions = pref.partitionNodeOffsets[MMseqsNode::rank + 1] - firstPartition;
+    readTables(parts, countFiles, firstPartition, ownPartitions + 1, tables, checksums);
+    partitionSizes.assign(allPartitionSizes.begin() + firstPartition, allPartitionSizes.begin() + firstPartition + ownPartitions);
+
+    // a class entry is at most one byte longer than its piece count entry of at least two bytes
+    std::vector<size_t> classOffsets(ownPartitions + 1, 0);
+    std::vector<size_t> classSizes(ownPartitions);
+    size_t maxPartitionSize = 0;
+    for (size_t partition = 0; partition < ownPartitions; partition++) {
+        classOffsets[partition + 1] = classOffsets[partition] + partitionSizes[partition] + partitionSizes[partition] / 2 + targetSplitCount;
+        classSizes[partition] = classOffsets[partition + 1] - classOffsets[partition] + targetSplitCount * 3 * sizeof(size_t);
+        maxPartitionSize = std::max(maxPartitionSize, partitionSizes[partition]);
+    }
+    std::vector<std::vector<PieceCount> > threadPieceCounts(par.threads);
+    for (size_t thread = 0; thread < threadPieceCounts.size(); thread++) {
+        threadPieceCounts[thread].reserve(maxPartitionSize / 2);
+    }
+    size_t pieceCountReserve = threadPieceCounts.size() * (maxPartitionSize / 2) * sizeof(PieceCount);
+    // class data takes 3/7 of a pass, the two count buffers at most 2/3 of it each
     std::vector<size_t> passOffsets;
     std::vector<size_t> passSizes;
-    planPasses(partitionSizes, pref.passLimit, passOffsets, passSizes);
+    planPasses(classSizes, (pref.passLimit - std::min(pref.passLimit, pieceCountReserve)) / 7 * 3, passOffsets, passSizes);
+    size_t countBufferSize = 0;
+    size_t classBufferSize = 0;
+    for (size_t pass = 0; pass + 1 < passOffsets.size(); pass++) {
+        size_t countSize = 0;
+        for (size_t partition = passOffsets[pass]; partition < passOffsets[pass + 1]; partition++) {
+            countSize += partitionSizes[partition];
+        }
+        countBufferSize = std::max(countBufferSize, countSize);
+        classBufferSize = std::max(classBufferSize, classOffsets[passOffsets[pass + 1]] - classOffsets[passOffsets[pass]]);
+    }
     std::vector<std::string> dataNames(targetSplitCount);
     std::vector<FILE *> dataFiles(targetSplitCount);
     std::vector<size_t> dataSizes(targetSplitCount, 0);
@@ -3756,7 +3805,11 @@ static std::string writeSizeClasses(const Parameters &par, const KmerExchange &e
     BatchWriter batchWriter(exchange.writeBehindSize, par.threads, fileno(dataFiles[0]));
     BatchReader batchReader(par.threads, parts.fds[0][0]);
     BackgroundRemoval punches;
-    std::vector<char> counts;
+    char *countBuffers = new(std::nothrow) char[2 * countBufferSize];
+    Util::checkAllocation(countBuffers, "Can not allocate countBuffers memory in writeSizeClasses");
+    char *classes = new(std::nothrow) char[classBufferSize];
+    Util::checkAllocation(classes, "Can not allocate classes memory in writeSizeClasses");
+    ExchangeReads countReads;
     std::string rows;
     for (size_t pass = 0; pass + 1 < passOffsets.size(); pass++) {
         size_t passFirst = passOffsets[pass];
@@ -3773,30 +3826,45 @@ static std::string writeSizeClasses(const Parameters &par, const KmerExchange &e
                 readSize += tables[node][passEnd * flushCount + flush] - tables[node][passFirst * flushCount + flush];
             }
         }
-        counts.resize(readSize);
-        ExchangeReads countReads = readTableColumns(parts, countFiles, tables, checksums, passFirst, passEnd, counts.data(), false, batchReader);
+        char *counts = countBuffers + (pass % 2) * countBufferSize;
         if (pass == 0) {
+            countReads = readTableColumns(parts, countFiles, tables, checksums, passFirst, passEnd, counts, false, batchReader);
             printPhaseSeconds("counting the candidate pairs of each representative up to the first read", firstReadTimer.getTimediff());
+        } else {
+            batchReader.waitAsyncRead();
         }
         checkExchangeRegions(countReads, par.threads);
         punches.punch(countReads.requests);
+        // read the next pass while decoding this one
+        if (pass + 2 < passOffsets.size()) {
+            countReads = readTableColumns(parts, countFiles, tables, checksums, passEnd, passOffsets[pass + 2], countBuffers + ((pass + 1) % 2) * countBufferSize, true, batchReader);
+        }
 
-        // decode, sort and encode the partitions
+        // decode, sort and encode the partitions, largest first
+        std::vector<size_t> partitionOrder(passPartitions);
+        for (size_t partition = 0; partition < passPartitions; partition++) {
+            partitionOrder[partition] = partition;
+        }
+        std::stable_sort(partitionOrder.begin(), partitionOrder.end(), [&](size_t first, size_t second) { return partitionSizes[passFirst + first] > partitionSizes[passFirst + second]; });
         std::vector<size_t> partitionPrefSizes(passPartitions, 0);
         std::vector<size_t> partitionCosts(passPartitions, 0);
-        std::vector<std::vector<char> > partitionClasses(passPartitions);
         std::vector<size_t> splitOffsets(passPartitions * (targetSplitCount + 1));
 #pragma omp parallel num_threads(par.threads)
         {
-            std::vector<PieceCount> pieceCounts;
+            unsigned int thread_idx = 0;
+#ifdef OPENMP
+            thread_idx = static_cast<unsigned int>(omp_get_thread_num());
+#endif
+            std::vector<PieceCount> &pieceCounts = threadPieceCounts[thread_idx];
 #pragma omp for schedule(dynamic, 1)
-            for (size_t partition = 0; partition < passPartitions; partition++) {
+            for (size_t order = 0; order < passPartitions; order++) {
+                size_t partition = partitionOrder[order];
                 pieceCounts.clear();
                 for (size_t node = 0, k = 0; node < nodeCount; node++) {
                     size_t flushCount = countFiles[node].flushCount;
                     const size_t *table = tables[node].data();
                     for (size_t flush = 0; flush < flushCount; flush++, k++) {
-                        const char *data = counts.data() + flushStarts[k] + table[(passFirst + partition) * flushCount + flush] - table[passFirst * flushCount + flush];
+                        const char *data = counts + flushStarts[k] + table[(passFirst + partition) * flushCount + flush] - table[passFirst * flushCount + flush];
                         const char *columnEnd = data + table[(passFirst + partition + 1) * flushCount + flush] - table[(passFirst + partition) * flushCount + flush];
                         while (data < columnEnd) {
                             partitionPrefSizes[partition] += Util::getPrefKey(data);
@@ -3828,21 +3896,22 @@ static std::string writeSizeClasses(const Parameters &par, const KmerExchange &e
                 }
                 pieceCounts.resize(kept);
                 SORT_SERIAL(pieceCounts.begin(), pieceCounts.end(), PieceCount::compareBySplit);
-                std::vector<char> &data = partitionClasses[partition];
+                char *data = classes + classOffsets[passFirst + partition] - classOffsets[passFirst];
+                size_t dataSize = 0;
                 size_t *offsets = splitOffsets.data() + partition * (targetSplitCount + 1);
                 for (size_t split = 0, pos = 0; split < targetSplitCount; split++) {
-                    offsets[split] = data.size();
+                    offsets[split] = dataSize;
                     DBKeyType prevRep = pref.partitionFirstKeys[firstPartition + passFirst + partition];
                     for (; pos < pieceCounts.size() && pieceCounts[pos].targetSplit == split; pos++) {
-                        putPrefKey(data, pieceCounts[pos].rep - prevRep);
-                        putPrefKey(data, getBitWidth(pieceCounts[pos].targetCount) - 1);
-                        data.push_back('\0');
+                        dataSize += Util::putPrefKey(data + dataSize, pieceCounts[pos].rep - prevRep);
+                        dataSize += Util::putPrefKey(data + dataSize, getBitWidth(pieceCounts[pos].targetCount) - 1);
+                        data[dataSize++] = '\0';
                         prevRep = pieceCounts[pos].rep;
                     }
-                    data.push_back('\0');
+                    data[dataSize++] = '\0';
                 }
-                offsets[targetSplitCount] = data.size();
-                partitionPrefSizes[partition] += data.size();
+                offsets[targetSplitCount] = dataSize;
+                partitionPrefSizes[partition] += dataSize;
             }
         }
 
@@ -3858,8 +3927,9 @@ static std::string writeSizeClasses(const Parameters &par, const KmerExchange &e
 #pragma omp parallel for schedule(dynamic, 1) num_threads(par.threads)
         for (size_t partition = 0; partition < passPartitions; partition++) {
             const size_t *offsets = splitOffsets.data() + partition * (targetSplitCount + 1);
+            const char *data = classes + classOffsets[passFirst + partition] - classOffsets[passFirst];
             for (size_t split = 0; split < targetSplitCount; split++) {
-                batchWriter.write(fileno(dataFiles[split]), dataNames[split].c_str(), partitionClasses[partition].data() + offsets[split], offsets[split + 1] - offsets[split],
+                batchWriter.write(fileno(dataFiles[split]), dataNames[split].c_str(), data + offsets[split], offsets[split + 1] - offsets[split],
                                   indexData[split][2 * (passFirst + partition) + 1]);
             }
         }
@@ -3868,6 +3938,14 @@ static std::string writeSizeClasses(const Parameters &par, const KmerExchange &e
                     + "\t" + SSTR(MMseqsNode::rank) + "\n";
         }
         MMseqsNode::printProgress(progress, passFirst, passEnd, ownPartitions);
+    }
+    Util::releasePages(classes, classBufferSize);
+    delete[] classes;
+    Util::releasePages(countBuffers, 2 * countBufferSize);
+    delete[] countBuffers;
+#pragma omp parallel for schedule(static, 1) num_threads(par.threads)
+    for (size_t thread = 0; thread < threadPieceCounts.size(); thread++) {
+        std::vector<PieceCount>().swap(threadPieceCounts[thread]);
     }
     batchWriter.waitWrites();
     classSize = 0;
@@ -4219,6 +4297,7 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
         }
         MMseqsNode::publishRunFile(par.db2 + ".merged", "");
         removal.removeFile(par.db2 + ".piece_counts.done");
+        removal.removeFile(par.db2 + ".partition_sizes");
         std::string partitions = "key_splits\t" + SSTR(pref.keySplits.size()) + "\n";
         for (size_t split = 0; split < pref.targetSplitBlockOffsets.size(); split++) {
             partitions += SSTR(pref.targetSplitBlockOffsets[split]) + ((split + 1 < pref.targetSplitBlockOffsets.size()) ? "\t" : "\n");
