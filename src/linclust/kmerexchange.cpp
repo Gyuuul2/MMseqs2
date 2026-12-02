@@ -897,7 +897,7 @@ static bool hasLocalRoom(const KeySplitPref &pref, size_t size, size_t reservedS
     if (copy.isCopying) {
         copyShare = copy.fds.empty() ? freeSize / (2 * local.nodes) + local.heldSize / 2 : copy.maxSize - std::min(copy.maxSize, copy.size);
     }
-    return freeSize != SIZE_MAX && (2 * size + reservedSize + copyShare) * local.nodes <= freeSize;
+    return freeSize != SIZE_MAX && (2 * size + reservedSize + copyShare + S3Client::getMaxStagingSize()) * local.nodes <= freeSize;
 }
 
 static int getOwnRowFd(KeySplitPref &pref, const PrefExchangeWriter &writer, size_t offset, size_t size, size_t reservedSize, const char *&fileName) {
@@ -1122,14 +1122,6 @@ static size_t getKeySplitColumn(const KeySplitPref &pref, size_t group, size_t k
     return column;
 }
 
-static void preadRequest(const BatchReader::ReadRequest &read) {
-    if (read.fileToRead == S3Client::OBJECT_FD) {
-        S3Client::read(read.fileName, read.destination, read.fileOffset, read.bytesToRead);
-    } else {
-        FileUtil::preadAll(read.fileToRead, read.fileName, read.destination, read.bytesToRead, read.fileOffset);
-    }
-}
-
 // own columns of the offset table and of the checksum table behind it
 static void readTables(const PrefExchangeParts &parts, const std::vector<PrefExchangeFile> &files, size_t firstColumn, size_t columnCount,
                        std::vector<std::vector<size_t> > &tables, std::vector<std::vector<size_t> > &checksums) {
@@ -1145,7 +1137,12 @@ static void readTables(const PrefExchangeParts &parts, const std::vector<PrefExc
         size_t columnSize = file.flushCount * sizeof(size_t);
         size_t tableStart = file.tableOffset + ((table % 2 == 0) ? (file.size - file.tableOffset) / 2 : 0);
         char *destination = (char *) ((table % 2 == 0) ? checksums[node].data() : tables[node].data());
-        preadRequest(parts.getRead(file, node, destination, tableStart + firstColumn * columnSize, columnCount * columnSize));
+        BatchReader::ReadRequest read = parts.getRead(file, node, destination, tableStart + firstColumn * columnSize, columnCount * columnSize);
+        int error = 0;
+        // preadAll waits and retries a failed pread
+        if (BatchReader::preadRequest(read, Util::getPageSize(), error) == false) {
+            FileUtil::preadAll(read.fileToRead, read.fileName, read.destination, read.bytesToRead, read.fileOffset);
+        }
     }
 #pragma omp parallel for schedule(dynamic, 1)
     for (size_t node = 0; node < files.size(); node++) {
@@ -4635,10 +4632,13 @@ static void serveSeedMembers(const Parameters &par, DBReader<DBKeyType> &seqDbr,
 
 template <typename T, bool includeAdjacency, typename L>
 void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatrix *subMat, size_t memoryLimit, float kmersPerSequenceScale) {
-    // staging on the shared folder would write it twice
-    if (S3Client::isEnabled() && par.localTmp.empty()) {
-        Debug(Debug::ERROR) << "--s3-tmp needs --local-tmp, where kmermatcher writes the files before it uploads them\n";
-        EXIT(EXIT_FAILURE);
+    if (par.s3Tmp.empty() == false) {
+        // staging on the shared folder would write it twice
+        if (par.localTmp.empty()) {
+            Debug(Debug::ERROR) << "--s3-tmp needs --local-tmp, where kmermatcher writes the files before it uploads them\n";
+            EXIT(EXIT_FAILURE);
+        }
+        S3Client::init(par.s3Tmp, par.localTmp, par.threads);
     }
     const DBReader<DBKeyType>::Index *index = seqDbr.getIndex();
     KmerExchange exchange;

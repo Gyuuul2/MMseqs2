@@ -45,7 +45,6 @@ static std::string endpoint;
 static std::string host;
 static bool isPathStyle = false;
 static std::string stagingDirectory;
-static std::string workingDirectory;
 
 struct Credentials {
     std::string accessKey;
@@ -146,11 +145,12 @@ static std::string getAuthorization(const std::string &method, const std::string
     return "AWS4-HMAC-SHA256 Credential=" + used.accessKey + "/" + scope + ",SignedHeaders=" + signedHeaders + ",Signature=" + toHex(hmac(key, stringToSign));
 }
 
-static std::string encodePath(const std::string &path) {
+// UriEncode of SigV4
+static std::string uriEncode(const std::string &value, bool encodeSlash) {
     std::string encoded;
-    for (size_t i = 0; i < path.size(); i++) {
-        unsigned char c = path[i];
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || c == '/') {
+    for (size_t i = 0; i < value.size(); i++) {
+        unsigned char c = value[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || (c == '/' && encodeSlash == false)) {
             encoded += c;
         } else {
             char hex[4];
@@ -171,6 +171,24 @@ static std::string getXmlValue(const std::string &xml, const std::string &tag) {
     return xml.substr(begin, end - begin);
 }
 
+static std::string unescapeXml(const std::string &text) {
+    const char *entities[][2] = { { "&amp;", "&" }, { "&lt;", "<" }, { "&gt;", ">" }, { "&quot;", "\"" }, { "&apos;", "'" } };
+    std::string plain;
+    for (size_t i = 0; i < text.size(); i++) {
+        size_t entity = 0;
+        while (entity < ARRAY_SIZE(entities) && text.compare(i, strlen(entities[entity][0]), entities[entity][0]) != 0) {
+            entity++;
+        }
+        if (entity < ARRAY_SIZE(entities)) {
+            plain += entities[entity][1];
+            i += strlen(entities[entity][0]) - 1;
+        } else {
+            plain += text[i];
+        }
+    }
+    return plain;
+}
+
 static std::string getJsonValue(const std::string &json, const std::string &name) {
     size_t at = json.find("\"" + name + "\"");
     at = (at == std::string::npos) ? at : json.find(':', at);
@@ -179,27 +197,10 @@ static std::string getJsonValue(const std::string &json, const std::string &name
     return (end == std::string::npos) ? "" : json.substr(begin + 1, end - begin - 1);
 }
 
-// the absolute path without its leading /
+// the real path of the folder and the file name, which may not exist yet, without the leading /
 static std::string getObjectPath(const std::string &fileName) {
-    std::string path = (fileName.empty() == false && fileName[0] == '/') ? fileName : workingDirectory + "/" + fileName;
-    std::vector<std::string> parts;
-    for (size_t begin = 0; begin <= path.size();) {
-        size_t end = std::min(path.find('/', begin), path.size());
-        std::string part = path.substr(begin, end - begin);
-        if (part == "..") {
-            if (parts.empty() == false) {
-                parts.pop_back();
-            }
-        } else if (part.empty() == false && part != ".") {
-            parts.push_back(part);
-        }
-        begin = end + 1;
-    }
-    std::string objectPath;
-    for (size_t i = 0; i < parts.size(); i++) {
-        objectPath += (i > 0 ? "/" : "") + parts[i];
-    }
-    return objectPath;
+    std::string path = FileUtil::getRealPathFromSymLink(FileUtil::dirName(fileName) + "/.") + "/" + FileUtil::baseName(fileName);
+    return path.substr(path.find_first_not_of('/'));
 }
 
 // a hash first spreads the keys over S3 partitions
@@ -392,7 +393,7 @@ static std::string getObjectUri(const std::string &key) {
 
 // AWS SDK standard retries: full jitter, base 50 ms or 1 s for throttling, at most 20 s; 0 for a failed request that mayFail
 static long perform(const Request &request, std::string &body, bool mayFail) {
-    const std::string path = encodePath(isPathStyle ? "/" + bucket + (request.key.empty() ? "" : "/" + request.key) : "/" + request.key);
+    const std::string path = uriEncode(isPathStyle ? "/" + bucket + (request.key.empty() ? "" : "/" + request.key) : "/" + request.key, false);
     const std::string url = endpoint + path + (request.query.empty() ? "" : "?" + request.query);
     time_t failedSince = 0;
     unsigned int attempts = 0;
@@ -529,7 +530,6 @@ void S3Client::init(const std::string &uri, const std::string &directory, int th
         Debug(Debug::ERROR) << "Cannot create local tmp dir " << directory << "\n";
         EXIT(EXIT_FAILURE);
     }
-    workingDirectory = FileUtil::getCurrentWorkingDirectory();
     maxHandles = std::max(1, threads);
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
         Debug(Debug::ERROR) << "Cannot initialize libcurl\n";
@@ -573,7 +573,9 @@ void S3Client::init(const std::string &uri, const std::string &directory, int th
         host = endpoint.substr(hostBegin + 3);
         isPathStyle = true;
     } else {
-        host = bucket + ".s3." + region + ".amazonaws.com";
+        // the TLS certificate *.s3.<region>.amazonaws.com does not match a bucket name with dots
+        isPathStyle = bucket.find('.') != std::string::npos;
+        host = isPathStyle ? "s3." + region + ".amazonaws.com" : bucket + ".s3." + region + ".amazonaws.com";
         endpoint = "https://" + host;
     }
     enabled = true;
@@ -614,6 +616,11 @@ bool S3Client::isUpload(int fd) {
     }
     std::lock_guard<std::mutex> lock(uploadMutex);
     return uploads.find(fd) != uploads.end();
+}
+
+size_t S3Client::getMaxStagingSize() {
+    std::lock_guard<std::mutex> lock(uploadMutex);
+    return uploads.size() * 2 * SEGMENT_SIZE;
 }
 
 static void addCovered(int fd, size_t offset, size_t size, bool isHole) {
@@ -731,9 +738,17 @@ void S3Client::addSegmentKeys(std::vector<std::string> &keys, const std::string 
     }
 }
 
+static void warnRemoveFailure(long status, const std::string &body) {
+    static std::atomic<bool> warned(false);
+    if (warned.exchange(true) == false) {
+        std::string code = getXmlValue(body, "Code");
+        Debug(Debug::WARNING) << "Cannot delete temporary objects in s3://" << bucket << "/" << keyPrefix << " ("
+                              << ((status == 0) ? body : "HTTP " + SSTR(status) + (code.empty() ? "" : " " + code)) << "). They stay until the run deletes its --s3-tmp prefix\n";
+    }
+}
+
 // DeleteObjects takes up to 1,000 keys
 void S3Client::removeObjects(const std::vector<std::string> &keys) {
-    static std::atomic<bool> warned(false);
     for (size_t first = 0; first < keys.size(); first += 1000) {
         size_t end = std::min(first + 1000, keys.size());
         std::string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Quiet>true</Quiet>";
@@ -756,12 +771,43 @@ void S3Client::removeObjects(const std::vector<std::string> &keys) {
         __sync_fetch_and_add(&deleteRequests, 1);
         if (status == 200 && body.find("<Error>") == std::string::npos) {
             __sync_fetch_and_add(&deletedObjects, end - first);
-        } else if (warned.exchange(true) == false) {
-            std::string code = getXmlValue(body, "Code");
-            Debug(Debug::WARNING) << "Cannot delete temporary objects in s3://" << bucket << "/" << keyPrefix << " ("
-                                  << ((status == 0) ? body : "HTTP " + SSTR(status) + (code.empty() ? "" : " " + code)) << "). They stay until the run deletes its --s3-tmp prefix\n";
+        } else {
+            warnRemoveFailure(status, body);
         }
     }
+}
+
+// ListObjectsV2 in each of the 256 hash partitions of getSegmentKey
+void S3Client::removeFiles(const std::string &fileNamePrefix) {
+    const std::string objectPathPrefix = getObjectPath(fileNamePrefix);
+    std::vector<std::vector<std::string> > keys(256);
+    int threads = static_cast<int>(std::min(keys.size(), maxHandles));
+#pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
+    for (size_t hash = 0; hash < keys.size(); hash++) {
+        char hashName[3];
+        snprintf(hashName, sizeof(hashName), "%02x", static_cast<unsigned int>(hash));
+        const std::string prefix = keyPrefix + hashName + "/" + objectPathPrefix;
+        std::string token;
+        do {
+            Request request("GET", "");
+            request.query = (token.empty() ? "" : "continuation-token=" + uriEncode(token, true) + "&") + "list-type=2&prefix=" + uriEncode(prefix, true);
+            std::string body;
+            long status = perform(request, body, true);
+            if (status != 200) {
+                warnRemoveFailure(status, body);
+                break;
+            }
+            for (size_t begin = body.find("<Key>"); begin != std::string::npos; begin = body.find("<Key>", begin)) {
+                begin += strlen("<Key>");
+                keys[hash].push_back(unescapeXml(body.substr(begin, body.find("</Key>", begin) - begin)));
+            }
+            token = (getXmlValue(body, "IsTruncated") == "true") ? getXmlValue(body, "NextContinuationToken") : "";
+        } while (token.empty() == false);
+    }
+    for (size_t hash = 1; hash < keys.size(); hash++) {
+        keys[0].insert(keys[0].end(), keys[hash].begin(), keys[hash].end());
+    }
+    removeObjects(keys[0]);
 }
 
 void S3Client::startPhase(const std::string &nextPhase) {
@@ -818,6 +864,12 @@ void S3Client::read(const std::string &, char *, size_t, size_t) {}
 void S3Client::addSegmentKeys(std::vector<std::string> &, const std::string &, size_t, size_t, size_t) {}
 
 void S3Client::removeObjects(const std::vector<std::string> &) {}
+
+void S3Client::removeFiles(const std::string &) {}
+
+size_t S3Client::getMaxStagingSize() {
+    return 0;
+}
 
 void S3Client::startPhase(const std::string &) {}
 #endif

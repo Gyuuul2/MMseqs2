@@ -5672,6 +5672,9 @@ static uint64_t *readSingletonBits(const std::string &assignedBits, size_t first
 }
 
 int align2clustLinfinity(Parameters &par) {
+    if (par.s3Tmp.empty() == false) {
+        S3Client::init(par.s3Tmp, par.localTmp, par.threads);
+    }
     S3Client::startPhase("align2clust");
     std::string phaseValues;
     Timer phaseValueTimer;

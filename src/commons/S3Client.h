@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-// a file is a set of write-once segment objects below --s3-tmp, keyed by its absolute path
+// a file is a set of write-once segment objects below --s3-tmp, keyed by its real path
 class S3Client {
 public:
     // fd of a file in S3
@@ -21,6 +21,8 @@ public:
     // a staging file in stagingDirectory, deleted at once; a segment goes up when its bytes are written or holes
     static FILE *createUpload(const std::string &fileName);
     static bool isUpload(int fd);
+    // segment 0 and a partly written segment of each open upload
+    static size_t getMaxStagingSize();
     static void addWritten(int fd, size_t offset, size_t size);
     static void addHole(int fd, size_t offset, size_t size);
     // uploads the other segments and closes the file
@@ -31,6 +33,8 @@ public:
     static void addSegmentKeys(std::vector<std::string> &keys, const std::string &fileName, size_t offset, size_t size, size_t fileSize);
     // a failure leaves objects behind and only warns
     static void removeObjects(const std::vector<std::string> &keys);
+    // every segment of the files whose names start with fileNamePrefix
+    static void removeFiles(const std::string &fileNamePrefix);
 
     // the node log gets the transfers since the last call
     static void startPhase(const std::string &phase);

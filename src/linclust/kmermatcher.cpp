@@ -2545,6 +2545,9 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
     if (isLinfinity == false) {
         std::vector<MMseqsParameter *> *params = command.params;
         par.printParameters(command.cmd, argc, argv, *params);
+        if (par.s3Tmp.empty() == false) {
+            Debug(Debug::WARNING) << "--s3-tmp is only used with linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";
+        }
     }
     Debug(Debug::INFO) << "Database size: " << seqDbr.getSize() << " type: " << seqDbr.getDbTypeName() << "\n";
 

@@ -6,7 +6,6 @@
 #include "ByteParser.h"
 #include "FileUtil.h"
 #include "MMseqsNode.h"
-#include "S3Client.h"
 
 #include <map>
 #include <iomanip>
@@ -2208,9 +2207,6 @@ void Parameters::parseParameters(int argc, const char *pargv[], const Command &c
 #ifndef OPENMP
     threads = 1;
 #endif
-    if (s3Tmp.empty() == false) {
-        S3Client::init(s3Tmp, localTmp, threads);
-    }
 
 
     bool ignorePathCountChecks = command.databases.empty() == false && command.databases[0].specialType & DbType::ZERO_OR_ALL && filenames.size() == 0;

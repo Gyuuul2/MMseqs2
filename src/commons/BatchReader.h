@@ -44,6 +44,8 @@ public:
     void readAsync(const std::vector<ReadRequest> &requests);
     void waitAsyncRead();
     void readSync(const std::vector<ReadRequest> &requests);
+    // one request from S3 or with pread, false and error set if a pread fails
+    static bool preadRequest(const ReadRequest &request, size_t pageSize, int &error);
 
     StorageKind getStorage() const {
         return storage;

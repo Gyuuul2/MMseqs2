@@ -237,7 +237,7 @@ void BatchReader::startRead(const std::vector<ReadRequest> &requests, bool calli
     }
 }
 
-static bool preadRequest(const BatchReader::ReadRequest &request, size_t pageSize, int &error) {
+bool BatchReader::preadRequest(const ReadRequest &request, size_t pageSize, int &error) {
     if (request.fileToRead == S3Client::OBJECT_FD) {
         S3Client::read(request.fileName, request.destination, request.fileOffset, request.minBytesToRead);
         return true;

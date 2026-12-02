@@ -75,6 +75,8 @@ fi
 STEP=$((STEP + 1))
 if { notExists "${TMP_PATH}/pref.dbtype" || notExists "${TMP_PATH}/pref.partitions"; } && notExistsBeforeRefinement "${CLUDB}.dbtype"; then
     echo "Clustering step $STEP of $STEPS: find pairs of sequences that share k-mers (kmermatcher)"
+    # shellcheck disable=SC2086
+    "$MMSEQS" rmdb "${TMP_PATH}/pref" ${RMDB_PAR} || fail "rmdb died"
     removeFiles "${TMP_PATH}/pref" "${TMP_PATH}/pref."*
     # shellcheck disable=SC2086
     $RUNNER "$MMSEQS" kmermatcher "$INPUT" "${TMP_PATH}/pref" ${KMERMATCHER_PAR} \
@@ -143,6 +145,8 @@ if [ "$LINCLUST_ITERATIONS" -ge 2 ]; then
     STEP=$((STEP + 1))
     if { notExists "${TMP_PATH}/pref_rep.dbtype" || notExists "${TMP_PATH}/pref_rep.partitions"; } && notExists "${TMP_PATH}/clu_rep.dbtype"; then
         echo "Clustering step $STEP of $STEPS: find pairs of representatives that share k-mers (kmermatcher)"
+        # shellcheck disable=SC2086
+        "$MMSEQS" rmdb "${TMP_PATH}/pref_rep" ${RMDB_PAR} || fail "rmdb died"
         removeFiles "${TMP_PATH}/pref_rep" "${TMP_PATH}/pref_rep."*
         # shellcheck disable=SC2086
         $RUNNER "$MMSEQS" kmermatcher "${TMP_PATH}/input_rep" "${TMP_PATH}/pref_rep" ${KMERMATCHER_PAR2} \

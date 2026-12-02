@@ -2058,23 +2058,9 @@ void DBReader<T>::removeDb(const std::string &databaseName){
     for (size_t i = 0; i < files.size(); ++i) {
         FileUtil::remove(files[i].c_str());
     }
-    // the S3 data files of a linfinity prefilter DB, their sizes are in the index files
+    // the S3 data files of a linfinity prefilter DB and the exchange files left by a failed kmermatcher
     if (S3Client::isEnabled()) {
-        std::vector<std::string> indexFiles = FileUtil::findDatafiles((databaseName + ".index").c_str());
-        std::vector<std::string> keys;
-        for (size_t i = 0; i < indexFiles.size(); ++i) {
-            size_t indexFileSize;
-            int indexFd = FileUtil::openSharedFd(indexFiles[i], O_RDONLY, &indexFileSize);
-            uint64_t lastIndexPair[2] = { 0, 0 };
-            if (indexFileSize >= sizeof(lastIndexPair)) {
-                FileUtil::preadAll(indexFd, indexFiles[i].c_str(), (char *) lastIndexPair, sizeof(lastIndexPair), indexFileSize - sizeof(lastIndexPair));
-            }
-            ::close(indexFd);
-            if (lastIndexPair[0] == static_cast<uint64_t>(DB_KEY_INVALID)) {
-                S3Client::addSegmentKeys(keys, databaseName + "." + SSTR(i), 0, lastIndexPair[1], lastIndexPair[1]);
-            }
-        }
-        S3Client::removeObjects(keys);
+        S3Client::removeFiles(databaseName + ".");
     }
     // linfinity node files
     const char *nodeSuffixes[] = { ".index", ".bits", ".seed_member_requests" };
