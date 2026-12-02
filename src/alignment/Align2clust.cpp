@@ -1153,10 +1153,9 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                           && seqStat.st_dev == cluSeqStat.st_dev && seqStat.st_ino == cluSeqStat.st_ino;
         sequenceBytes += cluDbr->getTotalDataSize() + (isSameFile ? 0 : cluSeqDbr->getTotalDataSize());
     }
-    const bool isPrefBatched = alnDbr.isCompressed() == DBReader<DBKeyType>::UNCOMPRESSED && (par.preloadMode == Parameters::PRELOAD_MODE_FREAD
-                               || (par.preloadMode == Parameters::PRELOAD_MODE_AUTO && sequenceBytes + alnDbr.getTotalDataSize() > freeMemory));
-    // the rest goes half to the ring and half to the two prefilter buffers
-    size_t prefBufferSize = isPrefBatched ? (freeMemory - std::min(freeMemory, sequenceBytes)) / 4 : 0;
+    const bool isPrefBatched = alnDbr.isCompressed() == DBReader<DBKeyType>::UNCOMPRESSED && par.preloadMode != Parameters::PRELOAD_MODE_MMAP
+                               && par.preloadMode != Parameters::PRELOAD_MODE_MMAP_TOUCH;
+    const size_t prefBufferSize = isPrefBatched ? 1024 * 1024 * 1024 : 0;
     Debug(Debug::INFO) << "Prefilter " << MMseqsNode::formatBytes(alnDbr.getTotalDataSize()) << (isPrefBatched ? " read in windows of " + MMseqsNode::formatBytes(prefBufferSize) : " mapped")
                        << " (sequences " << MMseqsNode::formatBytes(sequenceBytes) << ", free memory " << MMseqsNode::formatBytes(freeMemory) << ")\n";
     if (par.preloadMode == Parameters::PRELOAD_MODE_MMAP_TOUCH) {
