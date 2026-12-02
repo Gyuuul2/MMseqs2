@@ -3710,6 +3710,20 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     std::vector<const char *> requestColumns(nodes + 3);
     bool isServedProgressChanged = false;
     std::vector<char> receivedEntries;
+    struct PieceRead {
+        unsigned int node;
+        SequenceRequest *request;
+        ServedPiece piece;
+        std::string fileName;
+        size_t offset;
+        int fd;
+        int error;
+        size_t observedSize;
+        uint64_t observedNumber;
+    };
+    std::vector<PieceRead> pieceReads;
+    std::vector<size_t> pieceReadPartOffsets;
+    std::vector<unsigned int> receivedNodes;
     std::vector<DBKeyType> servedKeys;
     std::vector<DBKeyType> rawKeys;
     std::vector<size_t> requestOffsets;
@@ -3935,6 +3949,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             }
         }
 
+        receivedNodes.clear();
         for (unsigned int node = 0; node < nodes; node++) {
             bool isOwed = false;
             for (size_t i = 0; i < ownRequests.size() && isOwed == false; i++) {
@@ -3967,71 +3982,106 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                     }
                 }
             }
-            for (size_t i = 0; i < ownRequests.size(); i++) {
-                SequenceRequest &request = ownRequests[i];
-                for (size_t j = 0; j < servedPieces[node].size(); j++) {
-                    const ServedPiece &piece = servedPieces[node][j];
-                    if (piece.request != request.number || piece.piece != request.receivedPieces[node]) {
-                        continue;
-                    }
-                    // read the next piece, retry after the next progress read
-                    std::string fileName = getServedFile(node, piece.file);
-                    size_t observedSize;
-                    uint64_t observedNumber;
-                    int lastError;
-                    int fd = MMseqsNode::tryOpenExchangeFile(fileName, MMseqsNode::EXCHANGE_FILE_HEADER_BYTES + piece.fileSize, piece.file, observedSize, observedNumber, lastError);
-                    if (fd < 0) {
-                        if (lastError != 0 && lastError != ENOENT && FileUtil::isTransientError(lastError) == false) {
-                            Debug(Debug::ERROR) << "Cannot open sequence file " << fileName << ": " << strerror(lastError) << "\n";
-                            EXIT(EXIT_FAILURE);
+            receivedNodes.push_back(node);
+        }
+
+        // read the next piece of every node together, a failed one waits for the next progress read
+        for (bool isReceived = receivedNodes.empty() == false; isReceived;) {
+            isReceived = false;
+            pieceReads.clear();
+            size_t readSize = 0;
+            for (size_t k = 0; k < receivedNodes.size(); k++) {
+                unsigned int node = receivedNodes[k];
+                size_t nodeReads = pieceReads.size();
+                for (size_t i = 0; i < ownRequests.size() && pieceReads.size() == nodeReads; i++) {
+                    SequenceRequest &request = ownRequests[i];
+                    for (size_t j = 0; j < servedPieces[node].size(); j++) {
+                        const ServedPiece &piece = servedPieces[node][j];
+                        if (piece.request != request.number || piece.piece != request.receivedPieces[node]) {
+                            continue;
                         }
-                        failIfMissingTooLong(missingServedSince[node], missingServedAttempts[node], "Cannot open complete served sequence file " + fileName
-                                             + MMseqsNode::describeExchangeFile(MMseqsNode::EXCHANGE_FILE_HEADER_BYTES + piece.fileSize, observedSize, piece.file, observedNumber, lastError));
+                        if (readSize == 0 || readSize + piece.size <= maxServedFileSize) {
+                            PieceRead read = { node, &request, piece, getServedFile(node, piece.file), readSize, -1, 0, SIZE_MAX, UINT64_MAX };
+                            pieceReads.push_back(read);
+                            readSize += piece.size;
+                        }
                         break;
                     }
-                    if (receivedEntries.size() < piece.size) {
-                        receivedEntries.resize(piece.size);
-                    }
-                    size_t partCount = (piece.size + BatchReader::MAX_READ_REQUEST_SIZE - 1) / BatchReader::MAX_READ_REQUEST_SIZE;
-                    std::vector<int> readErrors(partCount, 0);
-                    runSharedLoop(partCount, [&](size_t part) {
-                        size_t offset = part * BatchReader::MAX_READ_REQUEST_SIZE;
-                        size_t partSize = std::min(BatchReader::MAX_READ_REQUEST_SIZE, piece.size - offset);
-                        int partError;
-                        MMseqsNode::IoCall io("pread", fileName);
-                        if (FileUtil::tryPreadAll(fd, receivedEntries.data() + offset, partSize, MMseqsNode::EXCHANGE_FILE_HEADER_BYTES + piece.offset + offset, partError) < partSize) {
-                            readErrors[part] = (partError != 0) ? partError : -1;
-                        }
-                    });
-                    int readError = 0;
-                    for (size_t part = 0; part < partCount; part++) {
-                        readError = (readErrors[part] != 0) ? readErrors[part] : readError;
-                    }
-                    int closeError;
-                    {
-                        MMseqsNode::IoCall io("close", fileName);
-                        closeError = (close(fd) != 0) ? errno : 0;
-                    }
-                    int error = (readError > 0) ? readError : closeError;
-                    if (error != 0 && error != EINTR && FileUtil::isTransientError(error) == false) {
-                        Debug(Debug::ERROR) << "Cannot read sequence file " << fileName << ": " << strerror(error) << "\n";
+                }
+            }
+            if (pieceReads.empty()) {
+                break;
+            }
+            if (receivedEntries.size() < readSize) {
+                receivedEntries.resize(readSize);
+            }
+            runSharedLoop(pieceReads.size(), [&](size_t k) {
+                PieceRead &read = pieceReads[k];
+                read.fd = MMseqsNode::tryOpenExchangeFile(read.fileName, MMseqsNode::EXCHANGE_FILE_HEADER_BYTES + read.piece.fileSize, read.piece.file, read.observedSize, read.observedNumber, read.error);
+            });
+            pieceReadPartOffsets.assign(pieceReads.size() + 1, 0);
+            for (size_t k = 0; k < pieceReads.size(); k++) {
+                size_t partCount = (pieceReads[k].fd < 0) ? 0 : (pieceReads[k].piece.size + BatchReader::MAX_READ_REQUEST_SIZE - 1) / BatchReader::MAX_READ_REQUEST_SIZE;
+                pieceReadPartOffsets[k + 1] = pieceReadPartOffsets[k] + partCount;
+            }
+            std::vector<int> readErrors(pieceReadPartOffsets[pieceReads.size()], 0);
+            runSharedLoop(readErrors.size(), [&](size_t part) {
+                size_t k = std::upper_bound(pieceReadPartOffsets.begin(), pieceReadPartOffsets.end(), part) - pieceReadPartOffsets.begin() - 1;
+                const PieceRead &read = pieceReads[k];
+                size_t offset = (part - pieceReadPartOffsets[k]) * BatchReader::MAX_READ_REQUEST_SIZE;
+                size_t partSize = std::min(BatchReader::MAX_READ_REQUEST_SIZE, read.piece.size - offset);
+                int partError;
+                MMseqsNode::IoCall io("pread", read.fileName);
+                if (FileUtil::tryPreadAll(read.fd, receivedEntries.data() + read.offset + offset, partSize, MMseqsNode::EXCHANGE_FILE_HEADER_BYTES + read.piece.offset + offset, partError) < partSize) {
+                    readErrors[part] = (partError != 0) ? partError : -1;
+                }
+            });
+            for (size_t k = 0; k < pieceReads.size(); k++) {
+                const PieceRead &read = pieceReads[k];
+                unsigned int node = read.node;
+                const ServedPiece &piece = read.piece;
+                const std::string &fileName = read.fileName;
+                if (read.fd < 0) {
+                    if (read.error != 0 && read.error != ENOENT && FileUtil::isTransientError(read.error) == false) {
+                        Debug(Debug::ERROR) << "Cannot open sequence file " << fileName << ": " << strerror(read.error) << "\n";
                         EXIT(EXIT_FAILURE);
                     }
-                    if (readError != 0 || closeError != 0) {
-                        failIfMissingTooLong(missingServedSince[node], missingServedAttempts[node], "Cannot read complete served sequence file " + fileName + " (error " + SSTR(error) + ")\n");
-                        break;
-                    }
-                    missingServedAttempts[node] = 0;
-                    FetchedSequences *sequences = request.sequences;
-                    size_t firstKey = sequences->fetchSourceKeyOffsets[node] + request.receivedKeys[node];
-                    unpackEntries(receivedEntries.data(), piece.keyCount, sequences->entryOffsets.data() + firstKey, sequences->entries, par.threads, runSharedLoop);
-                    request.receivedKeys[node] += piece.keyCount;
-                    request.receivedPieces[node]++;
-                    receivedSize += piece.size;
-                    servedProgressSeconds[node] = fastReadSeconds;
-                    nextServedProgressReads[node] = serviceTimer.getTimediff() + fastReadSeconds;
-                    hasWorked = true;
+                    failIfMissingTooLong(missingServedSince[node], missingServedAttempts[node], "Cannot open complete served sequence file " + fileName
+                                         + MMseqsNode::describeExchangeFile(MMseqsNode::EXCHANGE_FILE_HEADER_BYTES + piece.fileSize, read.observedSize, piece.file, read.observedNumber, read.error));
+                    receivedNodes.erase(std::remove(receivedNodes.begin(), receivedNodes.end(), node), receivedNodes.end());
+                    continue;
                 }
+                int readError = 0;
+                for (size_t part = pieceReadPartOffsets[k]; part < pieceReadPartOffsets[k + 1]; part++) {
+                    readError = (readErrors[part] != 0) ? readErrors[part] : readError;
+                }
+                int closeError;
+                {
+                    MMseqsNode::IoCall io("close", fileName);
+                    closeError = (close(read.fd) != 0) ? errno : 0;
+                }
+                int error = (readError > 0) ? readError : closeError;
+                if (error != 0 && error != EINTR && FileUtil::isTransientError(error) == false) {
+                    Debug(Debug::ERROR) << "Cannot read sequence file " << fileName << ": " << strerror(error) << "\n";
+                    EXIT(EXIT_FAILURE);
+                }
+                if (readError != 0 || closeError != 0) {
+                    failIfMissingTooLong(missingServedSince[node], missingServedAttempts[node], "Cannot read complete served sequence file " + fileName + " (error " + SSTR(error) + ")\n");
+                    receivedNodes.erase(std::remove(receivedNodes.begin(), receivedNodes.end(), node), receivedNodes.end());
+                    continue;
+                }
+                missingServedAttempts[node] = 0;
+                SequenceRequest &request = *read.request;
+                FetchedSequences *sequences = request.sequences;
+                size_t firstKey = sequences->fetchSourceKeyOffsets[node] + request.receivedKeys[node];
+                unpackEntries(receivedEntries.data() + read.offset, piece.keyCount, sequences->entryOffsets.data() + firstKey, sequences->entries, par.threads, runSharedLoop);
+                request.receivedKeys[node] += piece.keyCount;
+                request.receivedPieces[node]++;
+                receivedSize += piece.size;
+                servedProgressSeconds[node] = fastReadSeconds;
+                nextServedProgressReads[node] = serviceTimer.getTimediff() + fastReadSeconds;
+                hasWorked = true;
+                isReceived = true;
             }
         }
 
