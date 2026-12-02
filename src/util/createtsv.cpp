@@ -53,7 +53,8 @@ static void growBuffer(T *&buffer, size_t &capacity, size_t size) {
 }
 
 static size_t writeMemberAccessions(MemberAccession *memberAccessions, size_t accessionCount, const char *accessions, const std::vector<size_t> &repKeyOffsets,
-                                    FILE *file, const std::string &fileName, std::vector<size_t> &indexData, size_t &writtenBytes, const std::string &ownExchange, size_t ownBytesLimit) {
+                                    FILE *file, const std::string &fileName, std::vector<size_t> &indexData, size_t &writtenBytes, const std::string &ownExchange, size_t ownBytesLimit,
+                                    char *&writeBuffer, size_t &writeBufferCapacity) {
     SORT_PARALLEL(memberAccessions, memberAccessions + accessionCount, MemberAccession::compareByRep);
     std::vector<size_t> nodeAccessionOffsets(MMseqsNode::count + 1, accessionCount);
     for (size_t node = 0; node < MMseqsNode::count; node++) {
@@ -74,8 +75,7 @@ static size_t writeMemberAccessions(MemberAccession *memberAccessions, size_t ac
     }
 
     size_t writeBufferBytes = threadOffsets[threads];
-    char *writeBuffer = static_cast<char *>(malloc(writeBufferBytes));
-    Util::checkAllocation(writeBuffer, "Can not allocate writeBuffer memory in createtsv");
+    growBuffer(writeBuffer, writeBufferCapacity, writeBufferBytes);
     std::vector<size_t> nodeOffsets(MMseqsNode::count + 1, writeBufferBytes);
 #pragma omp parallel for schedule(static)
     for (int thread = 0; thread < threads; thread++) {
@@ -126,8 +126,6 @@ static size_t writeMemberAccessions(MemberAccession *memberAccessions, size_t ac
         FileUtil::pwriteAll(fileno(file), fileName.c_str(), threadRecords[thread].data(), threadRecords[thread].size(), writtenBytes + threadOffsets[thread]);
     }
 
-    Util::releasePages(writeBuffer, writeBufferBytes);
-    free(writeBuffer);
     for (int indexLine = 0; indexLine < indexLines; indexLine++) {
         MMseqsNode::addExchangeFlush(indexData, writtenBytes, nodeOffsets, 0, 0, threadOffsets[threads * indexLine / indexLines], threadOffsets[threads * (indexLine + 1) / indexLines]);
     }
@@ -166,6 +164,8 @@ static std::string readMemberAccessions(const std::string &sortedByMemberIndex, 
     char *accessions = NULL;
     size_t accessionsBytes = 0;
     size_t accessionsCapacity = 0;
+    char *writeBuffer = NULL;
+    size_t writeBufferCapacity = 0;
     int threads = Parameters::getInstance().threads;
     std::vector<std::string> threadAccessions(threads);
     std::vector<size_t> threadAccessionOffsets(threads + 1);
@@ -221,7 +221,7 @@ static std::string readMemberAccessions(const std::string &sortedByMemberIndex, 
             }
             if (accessionsBytes + accessionCount * sizeof(MemberAccession) >= memoryLimit / 8) {
                 keptOwnBytes += writeMemberAccessions(memberAccessions, accessionCount, accessions, tsvKeyOffsets, repHandle, repFile, repIndexData, writtenBytes,
-                                                      sortedByRep, memoryLimit / 4 - keptOwnBytes);
+                                                      sortedByRep, memoryLimit / 4 - keptOwnBytes, writeBuffer, writeBufferCapacity);
                 accessionCount = 0;
                 accessionsBytes = 0;
             }
@@ -234,11 +234,13 @@ static std::string readMemberAccessions(const std::string &sortedByMemberIndex, 
         EXIT(EXIT_FAILURE);
     }
     writeMemberAccessions(memberAccessions, accessionCount, accessions, tsvKeyOffsets, repHandle, repFile, repIndexData, writtenBytes,
-                          sortedByRep, SIZE_MAX);
+                          sortedByRep, SIZE_MAX, writeBuffer, writeBufferCapacity);
     Util::releasePages(memberAccessions, memberAccessionCapacity * sizeof(MemberAccession));
     free(memberAccessions);
     Util::releasePages(accessions, accessionsCapacity);
     free(accessions);
+    Util::releasePages(writeBuffer, writeBufferCapacity);
+    free(writeBuffer);
     MMseqsNode::closeExchangeFiles(memberFiles, sortedByMember);
     return MMseqsNode::closeExchange(repHandle, repFile, sortedByRep + ".index", repIndexData);
 }
@@ -260,6 +262,8 @@ static void writeClusterTsvLines(const std::string &sortedByRepIndex, const std:
     std::vector<std::string> threadLines(par.threads);
     std::vector<size_t> threadLineOffsets(par.threads + 1);
     size_t writeBufferBytes = std::min(BatchReader::MAX_READ_REQUEST_SIZE, std::max((size_t) 1, memoryLimit / 8 / par.threads));
+    // write behind, the next records are read while the lines are written
+    BatchWriter batchWriter(memoryLimit / 16, par.threads, fileno(tsvHandle));
 
     // representative of the cluster the previous range ended in
     std::string repAccession;
@@ -313,7 +317,7 @@ static void writeClusterTsvLines(const std::string &sortedByRepIndex, const std:
                     lines.append(records.data() + memberAccession.accessionOffset, memberAccession.accessionLength);
                     lines.push_back('\n');
                     if (lines.size() >= writeBufferBytes) {
-                        FileUtil::pwriteAll(fileno(tsvHandle), tsvFile.c_str(), lines.data(), lines.size(), writeOffset);
+                        batchWriter.write(fileno(tsvHandle), tsvFile.c_str(), lines.data(), lines.size(), writeOffset);
                         writeOffset += lines.size();
                         lines.clear();
                     }
@@ -321,7 +325,7 @@ static void writeClusterTsvLines(const std::string &sortedByRepIndex, const std:
                 if (pass == 0) {
                     threadLineOffsets[thread + 1] = writeOffset;
                 } else {
-                    FileUtil::pwriteAll(fileno(tsvHandle), tsvFile.c_str(), lines.data(), lines.size(), writeOffset);
+                    batchWriter.write(fileno(tsvHandle), tsvFile.c_str(), lines.data(), lines.size(), writeOffset);
                 }
             }
             if (pass == 0) {
@@ -342,6 +346,7 @@ static void writeClusterTsvLines(const std::string &sortedByRepIndex, const std:
 
     Util::releasePages(memberAccessions, memberAccessionCapacity * sizeof(MemberAccession));
     free(memberAccessions);
+    batchWriter.waitWrites();
     FileUtil::closeSharedFile(tsvHandle, tsvFile);
     MMseqsNode::closeExchangeFiles(repFiles, sortedByRep);
 }
