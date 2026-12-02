@@ -2559,7 +2559,7 @@ struct AcceptedPairClustering {
                             setAssigned(logWords[i], threadAssignedKeys[thread_idx]);
                             const AcceptedLog &acceptedLog = nodeAcceptedLogs[reps[rep].log];
                             size_t bit = i - acceptedLog.wordOffset + acceptedLog.bitOffset;
-                            __sync_fetch_and_or(&nodeClusteredLogs[reps[rep].log].bits[bit / 64], 1ULL << (bit % 64));
+                            __atomic_fetch_or(&nodeClusteredLogs[reps[rep].log].bits[bit / 64], 1ULL << (bit % 64), __ATOMIC_RELAXED);
                             memberCount++;
                         }
                     }
@@ -2704,7 +2704,7 @@ private:
     }
 
     void setAssigned(DBKeyType key, std::vector<DBKeyType> &keys) {
-        if ((__sync_fetch_and_or(&assigned[key / 64], 1ULL << (key % 64)) & (1ULL << (key % 64))) == 0) {
+        if ((__atomic_fetch_or(&assigned[key / 64], 1ULL << (key % 64), __ATOMIC_RELAXED) & (1ULL << (key % 64))) == 0) {
             keys.push_back(key);
         }
     }
@@ -3290,13 +3290,18 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         // fetches ahead may still add pending pairs
         sequences.isLast = sequences.end == sequences.begin && sequences.pendingPairCount == 0 && (memberDbr == NULL || hasRecordsAhead == false) && acceptedPairs.empty();
         fetchBytesLimit = std::min(2 * fetchBytesLimit, maxFetchBytesLimit);
-        sequences.recordEntryOffsets.resize(sequences.end - sequences.begin + 1);
+        size_t recordCount = sequences.end - sequences.begin;
+        sequences.recordEntryOffsets.resize(recordCount + 1);
         sequences.recordEntryOffsets[0] = 0;
+#pragma omp parallel for schedule(static)
         for (size_t i = sequences.begin; i < sequences.end; i++) {
             const RepTargetsRecord &record = prefilterRecords[sequences.prefilterBuffer][i];
-            sequences.recordEntryOffsets[i - sequences.begin + 1] = sequences.recordEntryOffsets[i - sequences.begin] + (isAssigned(record.repOrderKeyFirstTarget.repKey) ? 0 : record.targetCount + 1);
+            sequences.recordEntryOffsets[i - sequences.begin + 1] = isAssigned(record.repOrderKeyFirstTarget.repKey) ? 0 : record.targetCount + 1;
         }
-        sequences.recordEntries.assign(sequences.recordEntryOffsets.back(), SIZE_MAX);
+        sumOffsets(sequences.recordEntryOffsets.data(), recordCount, par.threads);
+        size_t recordEntryCount = sequences.recordEntryOffsets[recordCount];
+        sequences.recordEntries.resize(recordEntryCount);
+        std::vector<size_t> threadRecordKeyOffsets(threadRecordKeys.size() + 1, 0);
 #pragma omp parallel
         {
             unsigned int thread_idx = 0;
@@ -3306,6 +3311,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             threadRecordKeys[thread_idx].clear();
 #pragma omp for schedule(dynamic, 100)
             for (size_t i = sequences.begin; i < sequences.end; i++) {
+                // entries of a record stay unset until its keys are placed
+                std::fill(sequences.recordEntries.begin() + sequences.recordEntryOffsets[i - sequences.begin], sequences.recordEntries.begin() + sequences.recordEntryOffsets[i - sequences.begin + 1], SIZE_MAX);
                 const RepTargetsRecord &record = prefilterRecords[sequences.prefilterBuffer][i];
                 size_t repKey = record.repOrderKeyFirstTarget.repKey % paddedDbSize;
                 const char *previousRep = getFetchedEntry(previous, repKey);
@@ -3334,10 +3341,17 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                     }
                 }
             }
-        }
-        recordKeys.clear();
-        for (size_t thread = 0; thread < threadRecordKeys.size(); thread++) {
-            recordKeys.insert(recordKeys.end(), threadRecordKeys[thread].begin(), threadRecordKeys[thread].end());
+#pragma omp single
+            {
+                for (size_t thread = 0; thread < threadRecordKeys.size(); thread++) {
+                    threadRecordKeyOffsets[thread + 1] = threadRecordKeyOffsets[thread] + threadRecordKeys[thread].size();
+                }
+                recordKeys.resize(threadRecordKeyOffsets.back());
+            }
+#pragma omp for schedule(static) nowait
+            for (size_t thread = 0; thread < threadRecordKeys.size(); thread++) {
+                std::copy(threadRecordKeys[thread].begin(), threadRecordKeys[thread].end(), recordKeys.begin() + threadRecordKeyOffsets[thread]);
+            }
         }
         SORT_PARALLEL(recordKeys.begin(), recordKeys.end());
         // record entries hold the first pair of their key until the keys are placed
@@ -3487,6 +3501,9 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     double sequenceWaitSeconds = 0;
     double longestSequenceWaitSeconds = 0;
     double ownKeyCopySeconds = 0;
+    double selectSeconds = 0;
+    double planSeconds = 0;
+    double batchTailSeconds = 0;
     double alignedCells = 0;
     double alignSeconds = 0;
     double memberLookupSeconds = 0;
@@ -4557,6 +4574,28 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             runIoLoop(i == 0);
         });
     }
+    // own keys of the fetches ahead are copied while a fetch aligns
+    if (isAligningNode) {
+        ioThreads.emplace_back([&]() {
+#ifdef OPENMP
+            omp_set_num_threads(1);
+#endif
+            for (;;) {
+                uint64_t seenWork;
+                {
+                    std::lock_guard<std::mutex> lock(serviceMutex);
+                    if (isAligningDone) {
+                        return;
+                    }
+                    seenWork = ioWork;
+                }
+                if (copyOwnKeysAhead() == false) {
+                    std::unique_lock<std::mutex> lock(serviceMutex);
+                    serviceCondition.wait(lock, [&]() { return ioWork != seenWork; });
+                }
+            }
+        });
+    }
     if (isAligningNode) {
         {
             std::lock_guard<std::mutex> lock(serviceMutex);
@@ -4572,6 +4611,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     double plannedBytesPerSecond = 0;
     size_t alignThreadCount = par.threads - ioThreadCount;
     while (currentSequences.isLast == false) {
+        Timer selectTimer;
+        double prefilterWaited = prefilterWaitSeconds;
         // fetch ahead within fetchAheadSeconds, memory and the current buffer
         for (;;) {
             bool isFirstAhead = fetchesInFlight.empty();
@@ -4597,6 +4638,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             for (size_t i = 0; i + 1 < idleFetches.size() && fetchMemory + limitedFetchSize > fetchBudget; i++) {
                 FetchedSequences &idle = *idleFetches[i];
                 fetchMemory -= idle.memorySize();
+                Util::releasePages(idle.entries, idle.allocatedSize);
+                Util::releasePages(idle.recordEntries.data(), idle.recordEntries.capacity() * sizeof(size_t));
                 delete[] idle.entries;
                 idle.entries = NULL;
                 idle.allocatedSize = 0;
@@ -4631,6 +4674,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             serviceCondition.notify_all();
             fetchesInFlight.push_back(&selected);
         }
+        selectSeconds += selectTimer.getTimediff() - (prefilterWaitSeconds - prefilterWaited);
         FetchedSequences &nextSequences = *fetchesInFlight.front();
         Timer alignTimer;
         size_t nextRepKey = getFirstRepKey(nextSequences);
@@ -4696,7 +4740,10 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         batchDone.assign(batchCount, 0);
         batchPairs.assign(batchCount, std::vector<ClusterPair>());
         size_t firstUnloggedBatch = 0;
-#pragma omp parallel
+        planSeconds += alignTimer.getTimediff();
+        double firstIdleTime = std::numeric_limits<double>::max();
+        double lastBatchEnd = 0;
+#pragma omp parallel reduction(min: firstIdleTime) reduction(max: lastBatchEnd)
         {
             unsigned int thread_idx = 0;
 #ifdef OPENMP
@@ -4704,6 +4751,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
 #endif
             alignmentThread = thread_idx;
             std::vector<ClusterPair> pairs;
+            double batchEnd = -1;
 #pragma omp for schedule(dynamic, 1)
             for (size_t batch = 0; batch < batchCount; batch++) {
                 {
@@ -4859,11 +4907,17 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                     std::lock_guard<std::mutex> lock(acceptedMutex);
                     hasFinishedBatch = logEnd < batchCount && batchDone[logEnd];
                 }
+                batchEnd = alignTimer.getTimediff();
+            }
+            if (batchEnd >= 0) {
+                firstIdleTime = batchEnd;
+                lastBatchEnd = batchEnd;
             }
             if (memberDbr != NULL && threadTargetAligners[thread_idx] != NULL) {
                 threadTargetAligners[thread_idx]->swipeTargets.release();
             }
         }
+        batchTailSeconds += lastBatchEnd - firstIdleTime;
 
         if (memberDbr != NULL) {
             {
@@ -5317,7 +5371,10 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         MMseqsNode::addPhaseSeconds(phaseValues, "waiting for the master", waitSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "waiting for the sequences", sequenceWaitSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "the longest wait for sequences", longestSequenceWaitSeconds);
-        MMseqsNode::addPhaseSeconds(phaseValues, "copying the sequences of this node", ownKeyCopySeconds);
+        MMseqsNode::addPhaseSeconds(phaseValues, "copying the sequences of this node left at the end of a fetch", ownKeyCopySeconds);
+        MMseqsNode::addPhaseSeconds(phaseValues, "selecting the sequences of a fetch", selectSeconds);
+        MMseqsNode::addPhaseSeconds(phaseValues, "planning the alignment batches", planSeconds);
+        MMseqsNode::addPhaseSeconds(phaseValues, "waiting for the last alignment batch of a fetch", batchTailSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "waiting for the candidate pairs", prefilterWaitSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "decoding the candidate pairs", prefilterReader.parseSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "computing alignments", alignSeconds);
