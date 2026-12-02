@@ -4761,6 +4761,12 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                         if (Util::canBeCovered(par.covThr, par.covMode, static_cast<float>(repLength), static_cast<float>(targetLength)) == false) {
                             continue;
                         }
+                        int diagonal = (diagonalBits > 0) ? static_cast<int>(static_cast<int64_t>(targets[j] << (64 - targetShift)) >> (64 - diagonalBits)) : 0;
+                        int overlap = std::min(static_cast<int>(repLength), static_cast<int>(targetLength) + diagonal) - std::max(0, diagonal);
+                        if (diagonalBits > 0 && static_cast<float>(overlap) < Util::computeMinOverlap(Parameters::CLUST_LINEAR_DIAG_COV_SCALE * par.covThr, par.covMode,
+                                                                                                    static_cast<float>(repLength), static_cast<float>(targetLength))) {
+                            continue;
+                        }
                         if (aligners == NULL) {
                             aligners = new TargetAligners(par, scoring, maxSeqLen);
                             threadTargetAligners[thread_idx] = aligners;
@@ -4781,7 +4787,6 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                             targetData = aligners->targetSeqBuffer.c_str();
                         }
                         aligners->target.mapSequence(targetKey, targetKey, targetData, targetLength);
-                        int diagonal = (diagonalBits > 0) ? static_cast<int>(static_cast<int64_t>(targets[j] << (64 - targetShift)) >> (64 - diagonalBits)) : 0;
                         bool isAccepted = alignTargetStrands(par, aligners->blockAligner, blockAlignerInitialized, aligners->nucleotideAligners, aligners->query, aligners->target,
                                                              scoring, diagonal, (strandMask & FORWARD_STRAND) != 0, (strandMask & REVERSE_STRAND) != 0, NULL, 0, NULL,
                                                              isSwipeEnabled ? &aligners->swipeTargets : NULL, NULL, diagonalBits > 0);
