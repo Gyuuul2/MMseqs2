@@ -23,6 +23,7 @@
 #include <functional>
 #include <algorithm>
 #include <map>
+#include <memory>
 
 #ifdef OPENMP
 #include <omp.h>
@@ -2123,8 +2124,19 @@ static void storeNeededGroups(const Parameters &par, const KmerExchange &exchang
         }
     }
     if (isPass3 == false && pref.neededSize + size > pref.neededLimit && neededSpill.nodes > 0) {
-        if (neededSpill.file == NULL) {
+        bool isNewSpill = neededSpill.file == NULL;
+        if (isNewSpill) {
             neededSpill.file = FileUtil::openAndDelete(neededSpill.name.c_str(), "w+");
+        }
+        int failed = -1;
+#ifdef __linux__
+        do {
+            failed = fallocate(fileno(neededSpill.file), 0, neededSpill.size, size);
+        } while (failed != 0 && errno == EINTR);
+#endif
+        // O_DIRECT writes run in parallel only inside allocated blocks
+        if (isNewSpill && failed == 0) {
+            batchWriter.setDirectFile(fileno(neededSpill.file), neededSpill.name);
         }
         needed.spillOffset = neededSpill.size;
         writeKeySplitRows(par, pref, neededSpill.file, neededSpill.name, neededSpill.size, needed.rowOffsets, 0, neededBits, fileno(neededSpill.file), neededSpill.name.c_str(), batchWriter,
@@ -2158,7 +2170,17 @@ static std::string sendCandidates(Parameters &par, DBReader<DBKeyType> &seqDbr, 
     Debug::Progress progress(100);
     double sequenceWaitAtStart = seqDbr.getReadWaitSeconds();
     std::vector<PrefExchangeWriter> writers = createPrefExchangeWriters(par.db2 + ".candidates", pref.hashRangeGroups);
-    BatchWriter batchWriter(exchange.writeBehindSize, par.threads, fileno(writers[0].file));
+    // a --local-tmp spill gets its own queue, the reserve is above 0 before the first spill only if one may come
+    size_t spillWriterSize = (getSpillReserve(exchange, pref, 0, 0) > 0) ? exchange.writeBehindSize / 2 : 0;
+    BatchWriter batchWriter(exchange.writeBehindSize - spillWriterSize, par.threads, fileno(writers[0].file));
+    std::unique_ptr<BatchWriter> spillWriter;
+    if (spillWriterSize > 0) {
+        int localTmpFd = open(pref.spill.directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        spillWriter.reset(new BatchWriter(spillWriterSize, par.threads, localTmpFd));
+        if (localTmpFd >= 0) {
+            close(localTmpFd);
+        }
+    }
     AnswerGroupParts markParts(par.db2 + ".marks", MARK_FILES, markGroups);
     countKeySplitAnswers(par, pref, markParts);
     BatchReader batchReader(par.threads, fileno(writers[0].file));
@@ -2201,7 +2223,7 @@ static std::string sendCandidates(Parameters &par, DBReader<DBKeyType> &seqDbr, 
             writeKeySplitFlush(par, pref, writers, rowBits, pref.localExchange.nodes == 1, reservedSize, batchWriter, [&](size_t hashRange, KmerCodeWriter &writer) {
                 putCandidateRow(exchange, pref, keySplit, kmers, groups.get(hashRange), hashRange, &writer);
             });
-            storeNeededGroups(par, exchange, pref, pref.neededGroups[ownKeySplit], keySplit, kmers, groups, neededBits, false, batchWriter);
+            storeNeededGroups(par, exchange, pref, pref.neededGroups[ownKeySplit], keySplit, kmers, groups, neededBits, false, spillWriter ? *spillWriter : batchWriter);
             bool isExtractedAgain = pref.neededGroups[ownKeySplit].data == NULL && pref.neededGroups[ownKeySplit].spillOffset == SIZE_MAX;
             if (isExtractedAgain == false) {
                 punches.punch(markReads.requests);
@@ -2218,8 +2240,13 @@ static std::string sendCandidates(Parameters &par, DBReader<DBKeyType> &seqDbr, 
     pref.keptSize = 0;
     seqDbr.releaseDataPages();
     batchWriter.waitWrites();
+    double spillWaitSeconds = 0;
+    if (spillWriter) {
+        spillWriter->waitWrites();
+        spillWaitSeconds = spillWriter->getWaitSeconds();
+    }
     printPhaseSeconds("waiting for reads while sending shared k-mers", batchReader.getWaitSeconds() + seqDbr.getReadWaitSeconds() - sequenceWaitAtStart);
-    printPhaseSeconds("waiting for writes while sending shared k-mers", batchWriter.getWaitSeconds());
+    printPhaseSeconds("waiting for writes while sending shared k-mers", batchWriter.getWaitSeconds() + spillWaitSeconds);
     punches.wait();
     publishFinishedGroups(par, punches, pref.progress);
     return publishPrefExchangeWriters(pref, writers, sentSize);

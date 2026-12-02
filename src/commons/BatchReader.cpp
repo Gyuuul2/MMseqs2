@@ -2,6 +2,7 @@
 #include "Debug.h"
 #include "FastSort.h"
 #include "FileUtil.h"
+#include "MMseqsNode.h"
 #include "Util.h"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <ctime>
+#include <fcntl.h>
 #include <unistd.h>
 
 #ifdef __linux__
@@ -366,15 +368,21 @@ void BatchReader::readWithRing(bool waitForAll) {
 const size_t BatchReader::MAX_READ_REQUEST_SIZE;
 const size_t BatchReader::MAX_INFLIGHT_READ_SIZE;
 const size_t BatchWriter::BUFFER_SIZE;
+const size_t BatchWriter::STRIPE_SIZE;
 
 BatchWriter::BatchWriter(size_t memorySize, int maxIoThreads, int fdToDetectStorage)
-    : bufferSize(std::min(BUFFER_SIZE, std::max((size_t) 1, memorySize / 3))), currentBuffer(NULL), busyBufferCount(0), isClosing(false),
-      writtenBytes(0), reportSeconds(0), isReporting(false), waitingCount(0), waitSeconds(0) {
+    : bufferSize(std::min(BUFFER_SIZE, std::max(Util::getPageSize(), memorySize / 3 / Util::getPageSize() * Util::getPageSize()))), currentBuffer(NULL), busyBufferCount(0),
+      isClosing(false), writtenBytes(0), reportSeconds(0), isReporting(false), waitingCount(0), waitSeconds(0), bufferedFd(-1), directFd(-1) {
     // each thread has a join buffer, threads take at most half
     size_t threads = std::max((size_t) 1, std::min((size_t) std::min(getStorageMaxInflightRequests(getStorageKind(fdToDetectStorage), maxIoThreads), maxIoThreads), memorySize / bufferSize / 2));
     size_t bufferCount = std::max((size_t) 2, memorySize / bufferSize - std::min(memorySize / bufferSize, threads));
-    memory = new(std::nothrow) char[(bufferCount + threads) * bufferSize];
-    Util::checkAllocation(memory, "Can not allocate memory in BatchWriter");
+    // a join buffer has a page more to start file pages at page aligned memory, as O_DIRECT needs
+    size_t joinSize = bufferSize + Util::getPageSize();
+    allocatedSize = bufferCount * bufferSize + threads * joinSize;
+    if (posix_memalign((void **) &memory, Util::getPageSize(), allocatedSize) != 0) {
+        Debug(Debug::ERROR) << "Can not allocate memory in BatchWriter\n";
+        EXIT(EXIT_FAILURE);
+    }
     buffers.resize(bufferCount);
     for (size_t i = 0; i < bufferCount; i++) {
         buffers[i].data = memory + i * bufferSize;
@@ -383,7 +391,7 @@ BatchWriter::BatchWriter(size_t memorySize, int maxIoThreads, int fdToDetectStor
         freeBuffers.push_back(&buffers[i]);
     }
     for (size_t i = 0; i < threads; i++) {
-        writeThreads.emplace_back(&BatchWriter::writeBuffers, this, memory + (bufferCount + i) * bufferSize);
+        writeThreads.emplace_back(&BatchWriter::writeBuffers, this, memory + bufferCount * bufferSize + i * joinSize);
     }
 }
 
@@ -397,8 +405,11 @@ BatchWriter::~BatchWriter() {
     for (size_t i = 0; i < writeThreads.size(); i++) {
         writeThreads[i].join();
     }
-    Util::releasePages(memory, (buffers.size() + writeThreads.size()) * bufferSize);
-    delete[] memory;
+    Util::releasePages(memory, allocatedSize);
+    free(memory);
+    if (directFd >= 0) {
+        close(directFd);
+    }
 }
 
 void BatchWriter::queueCopiedBuffer(Buffer *buffer) {
@@ -421,14 +432,28 @@ void BatchWriter::write(int fd, const char *fileName, const char *data, size_t s
         }
         Buffer *buffer = currentBuffer;
         size_t bufferOffset = buffer->size;
-        size_t copySize = std::min(size - done, bufferSize - bufferOffset);
+        size_t copySize = size - done;
+        if (copySize >= bufferSize - bufferOffset) {
+            currentBuffer = NULL;
+        }
+        if (copySize > bufferSize - bufferOffset) {
+            // a write that does not fit ends this buffer at a 4 MiB or page boundary of the file
+            size_t start = fileOffset + done;
+            size_t end = start + bufferSize - bufferOffset;
+            size_t cut = end - end % STRIPE_SIZE;
+            if (cut < start + (end - start) / 2) {
+                cut = end - end % Util::getPageSize();
+            }
+            copySize = (cut > start) ? cut - start : 0;
+            if (copySize == 0) {
+                queueCopiedBuffer(buffer);
+                continue;
+            }
+        }
         WriteRequest request = { fd, fileName, bufferOffset, copySize, fileOffset + done };
         buffer->writeRequests.push_back(request);
         buffer->size += copySize;
         buffer->activeCopyCount++;
-        if (buffer->size == bufferSize) {
-            currentBuffer = NULL;
-        }
         lock.unlock();
         memcpy(buffer->data + bufferOffset, data + done, copySize);
         lock.lock();
@@ -449,6 +474,20 @@ void BatchWriter::waitWrites() {
         wait(lock);
     }
     reportIfDue(lock, true);
+}
+
+void BatchWriter::setDirectFile(int fd, const std::string &fileName) {
+    // O_DIRECT only on local devices
+    int newDirectFd = -1;
+#ifdef O_DIRECT
+    StorageKind storage = getStorageKind(fd);
+    if (storage == STORAGE_LOCAL_FLASH || storage == STORAGE_LOCAL_DISK) {
+        newDirectFd = ::open(fileName.c_str(), O_WRONLY | O_CLOEXEC | O_DIRECT);
+    }
+#endif
+    std::lock_guard<std::mutex> lock(bufferMutex);
+    bufferedFd = (newDirectFd >= 0) ? fd : -1;
+    directFd = newDirectFd;
 }
 
 void BatchWriter::setReport(const std::function<void(size_t)> &report, double reportSeconds) {
@@ -498,23 +537,52 @@ void BatchWriter::writeBuffers(char *joinedWrites) {
         }
         Buffer *buffer = fullBuffers.front();
         fullBuffers.pop_front();
+        int bufferedFd = this->bufferedFd;
+        int directFd = this->directFd;
         lock.unlock();
         std::vector<WriteRequest> &writeRequests = buffer->writeRequests;
         SORT_SERIAL(writeRequests.begin(), writeRequests.end(), WriteRequest::compareByFile);
+        size_t pageSize = Util::getPageSize();
         // join consecutive writes
         for (size_t first = 0, last = 0; first < writeRequests.size(); first = last) {
             size_t joinedSize = 0;
             for (last = first; last < writeRequests.size() && writeRequests[last].fd == writeRequests[first].fd && writeRequests[last].fileOffset == writeRequests[first].fileOffset + joinedSize; last++) {
                 joinedSize += writeRequests[last].size;
             }
-            const char *writeData = buffer->data + writeRequests[first].bufferOffset;
-            if (last > first + 1) {
-                writeData = joinedWrites;
+            const WriteRequest &firstRequest = writeRequests[first];
+            bool isDirect = firstRequest.fd == bufferedFd;
+            const char *writeData = buffer->data + firstRequest.bufferOffset;
+            if (last > first + 1 || isDirect) {
+                // file pages start at page aligned memory
+                char *joined = joinedWrites + firstRequest.fileOffset % pageSize;
                 for (size_t request = first, joinedPos = 0; request < last; joinedPos += writeRequests[request].size, request++) {
-                    memcpy(joinedWrites + joinedPos, buffer->data + writeRequests[request].bufferOffset, writeRequests[request].size);
+                    memcpy(joined + joinedPos, buffer->data + writeRequests[request].bufferOffset, writeRequests[request].size);
                 }
+                writeData = joined;
             }
-            FileUtil::pwriteAll(writeRequests[first].fd, writeRequests[first].fileName, writeData, joinedSize, writeRequests[first].fileOffset);
+            if (isDirect == false) {
+                FileUtil::pwriteAll(firstRequest.fd, firstRequest.fileName, writeData, joinedSize, firstRequest.fileOffset);
+                continue;
+            }
+            // whole pages with O_DIRECT, through the page cache from the first failure on
+            size_t end = firstRequest.fileOffset + joinedSize;
+            size_t directStart = std::min((firstRequest.fileOffset + pageSize - 1) / pageSize * pageSize, end);
+            size_t directEnd = std::max(end / pageSize * pageSize, directStart);
+            size_t directBytes;
+            {
+                MMseqsNode::IoCall io("pwrite", firstRequest.fileName);
+                int writeError;
+                directBytes = FileUtil::tryPwriteAll(directFd, writeData + (directStart - firstRequest.fileOffset), directEnd - directStart, directStart, writeError);
+            }
+            if (directBytes < directEnd - directStart) {
+                directEnd = directStart;
+                lock.lock();
+                this->bufferedFd = (this->bufferedFd == bufferedFd) ? -1 : this->bufferedFd;
+                lock.unlock();
+                bufferedFd = -1;
+            }
+            FileUtil::pwriteAll(firstRequest.fd, firstRequest.fileName, writeData, directStart - firstRequest.fileOffset, firstRequest.fileOffset);
+            FileUtil::pwriteAll(firstRequest.fd, firstRequest.fileName, writeData + (directEnd - firstRequest.fileOffset), end - directEnd, directEnd);
         }
         writeRequests.clear();
         lock.lock();
