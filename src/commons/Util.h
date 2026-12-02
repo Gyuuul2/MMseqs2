@@ -2,6 +2,7 @@
 #define UTIL_H
 
 #include <string>
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <cstdio>
@@ -441,5 +442,23 @@ public:
     }
 
     static size_t computeMemory(size_t limit);
+
+    // waits until bytes fit under memoryLimit or nothing else is reserved
+    static void reserveMemory(size_t bytes, size_t memoryLimit);
+    static void releaseMemory(size_t bytes);
+
+    // seed members are evenly spaced ranks of compare, moved to the front of members
+    template <typename T, typename Compare>
+    static size_t pickSeedMembers(std::vector<T> &members, size_t membersPerCluster, Compare compare) {
+        size_t memberCount = std::min(members.size(), membersPerCluster);
+        typename std::vector<T>::iterator unranked = members.begin();
+        for (size_t m = 0; m < memberCount; m++) {
+            typename std::vector<T>::iterator rank = members.begin() + (m + 1) * members.size() / (memberCount + 1);
+            std::nth_element(unranked, rank, members.end(), compare);
+            unranked = rank + 1;
+            std::iter_swap(members.begin() + m, rank);
+        }
+        return memberCount;
+    }
 };
 #endif

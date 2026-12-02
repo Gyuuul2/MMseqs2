@@ -65,8 +65,8 @@ public:
     // for pread/pwrite only, the file position starts at 0 again
     static void reopenFile(int fd, const char *fileName);
     static void pwriteAll(int fd, const char *fileName, const char *data, size_t size, size_t offset);
-    // pwrite and fsync, after a transient error opens file with flags again and writes all again
-    static void pwriteSynced(int &fd, const std::string &file, int flags, const char *data, size_t size, size_t offset);
+    // pwrite head then data and fsync, after a transient error opens file with flags again and writes all again
+    static void pwriteSynced(int &fd, const std::string &file, int flags, const char *data, size_t size, size_t offset, const char *head = NULL, size_t headSize = 0);
     // fd open for writing
     static void punchHole(int fd, const std::string &fileName, size_t offset, size_t size);
     static const size_t PUNCH_HOLE_ALIGNMENT = 1024 * 1024;

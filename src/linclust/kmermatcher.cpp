@@ -55,8 +55,9 @@ uint64_t *representativeBits = NULL;
 std::vector<int> sequenceCopyFds;
 int sequenceCopyError = 0;
 
-static DBReader<DBKeyType> *memberDbr = NULL;
 std::vector<SeedMember> seedMembers;
+// sequences of the standard seed members
+static std::vector<char> seedMemberData;
 
 // --kmer-score-mode 1: higher self score first, hash breaks ties
 static inline unsigned short kmerScore(unsigned short hash, const std::vector<int> &selfScore, int maxSelfScore, int levelBits,
@@ -207,6 +208,9 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
     }
 
     Debug::Progress progress(readChunkOffsets.back() - readChunkOffsets.front());
+    // k-mers of a sequence above the thread share of the memory limit are freed after it
+    size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
+    size_t threadMemory = memoryLimit / par.threads;
 #pragma omp parallel num_threads(par.threads)
     {
         unsigned int thread_idx = 0;
@@ -274,7 +278,8 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
             countTableKmerBuffer = new(std::nothrow) KmerPosition<T, includeAdjacency, L>[BUFFER_SIZE];
             Util::checkAllocation(countTableKmerBuffer, "Can not allocate countTableKmerBuffer memory in fillKmerPositionArray");
         }
-        SequencePosition * kmers = (SequencePosition *) malloc((par.pickNbest * (par.maxSeqLen + 1) + 1) * sizeof(SequencePosition) * 2);
+        size_t defaultKmerBytes = (par.pickNbest * (par.maxSeqLen + 1) + 1) * sizeof(SequencePosition) * 2;
+        SequencePosition * kmers = (SequencePosition *) malloc(defaultKmerBytes);
         Util::checkAllocation(kmers, "Can not allocate kmers memory in fillKmerPositionArray");
         size_t kmersArraySize = par.maxSeqLen;
         for (size_t readChunk = 0; readChunk < readChunks.size() + (seedMembers.empty() ? 0 : 1); readChunk++) {
@@ -308,7 +313,7 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                 const char *seqData;
                 if (isSeedMember) {
                     const SeedMember &seedMember = seedMembers[id];
-                    seqData = isLinfinity ? seedMember.seqData : memberDbr->getData(seedMember.memberId, thread_idx);
+                    seqData = seedMember.seqData;
                     seq.mapSequence(seedMember.memberId, seedMember.repKey, seqData, seedMember.seqLen);
                 } else {
                     seqData = isLinfinity ? seqDbr.getDataFromLoadedBuffer(id, cursor) : seqDbr.getData(id, thread_idx);
@@ -345,9 +350,15 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                 }
                 size_t seqKmerCount = 0;
                 DBKeyType seqId = seq.getDbKey();
+                size_t reservedBytes = 0;
                 if (static_cast<size_t>(seq.L) > kmersArraySize) {
-                    kmersArraySize = seq.getMaxLen();
-                    SequencePosition *newKmers = (SequencePosition *) realloc(kmers, (par.pickNbest * (kmersArraySize + 1) + 1) * sizeof(SequencePosition) * 2);
+                    size_t kmerBytes = (par.pickNbest * (seq.L + 1) + 1) * sizeof(SequencePosition) * 2;
+                    if (kmerBytes > threadMemory) {
+                        reservedBytes = kmerBytes;
+                        Util::reserveMemory(reservedBytes, memoryLimit);
+                    }
+                    kmersArraySize = seq.L;
+                    SequencePosition *newKmers = (SequencePosition *) realloc(kmers, kmerBytes);
                     Util::checkAllocation(newKmers, "Can not reallocate kmers memory in fillKmerPositionArray");
                     kmers = newKmers;
                 }
@@ -664,6 +675,12 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                 }
                 for (size_t i = 0; i < seqKmerCount; i++) {
                     scoreDist[(kmers + i)->score] = 0;
+                }
+                if (reservedBytes > 0) {
+                    kmersArraySize = par.maxSeqLen;
+                    kmers = (SequencePosition *) realloc(kmers, defaultKmerBytes);
+                    Util::checkAllocation(kmers, "Can not reallocate kmers memory in fillKmerPositionArray");
+                    Util::releaseMemory(reservedBytes);
                 }
             }
             if (isLinfinity == false) {
@@ -2228,7 +2245,7 @@ int kmermatcherInner(Parameters& par, DBReader<DBKeyType>& seqDbr) {
 
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(querySeqType) & Parameters::DBTYPE_EXTENDED_LINFINITY;
     size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
-    size_t seedMemberMemory = seedMembers.capacity() * sizeof(SeedMember);
+    size_t seedMemberMemory = seedMembers.capacity() * sizeof(SeedMember) + seedMemberData.capacity();
     if (seedMemberMemory >= memoryLimit) {
         Debug(Debug::ERROR) << "Not enough memory to run the kmermatcher. Memory limit: " << memoryLimit
                             << " bytes, the seed member array needs: " << seedMemberMemory << " bytes.\n"
@@ -2501,9 +2518,9 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
 
     // only without diagonals, seed member positions are meaningless
     if (par.filterCluDBFile.empty() == false && withoutDiagonal && isLinfinity == false) {
-        memberDbr = new DBReader<DBKeyType>(par.filterSeqDBFile.c_str(), (par.filterSeqDBFile + ".index").c_str(), par.threads,
-                                            DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
-        memberDbr->open(DBReader<DBKeyType>::NOSORT);
+        DBReader<DBKeyType> memberDbr(par.filterSeqDBFile.c_str(), (par.filterSeqDBFile + ".index").c_str(), par.threads,
+                                      DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
+        memberDbr.open(DBReader<DBKeyType>::NOSORT);
         DBReader<DBKeyType> cluDbr(par.filterCluDBFile.c_str(), (par.filterCluDBFile + ".index").c_str(), par.threads,
                                    DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
         cluDbr.open(DBReader<DBKeyType>::NOSORT);
@@ -2525,13 +2542,15 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
                     Util::parseKey(data, buffer);
                     DBKeyType key = Util::fast_atoi<DBKeyType>(buffer);
                     if (key != repKey) {
-                        size_t id = memberDbr->getId(key);
-                        members.emplace_back(memberDbr->getSeqLen(id), id);
+                        size_t id = memberDbr.getId(key);
+                        members.emplace_back(memberDbr.getSeqLen(id), id);
                     }
                 }
-                size_t repLen = memberDbr->getSeqLen(memberDbr->getId(repKey));
-                size_t memberCount = std::min(members.size(), membersPerCluster);
-                std::vector<std::pair<size_t, size_t> >::iterator unranked = members.begin();
+                size_t repLen = memberDbr.getSeqLen(memberDbr.getId(repKey));
+                // longest first, then smaller id
+                size_t memberCount = Util::pickSeedMembers(members, membersPerCluster, [](const std::pair<size_t, size_t> &first, const std::pair<size_t, size_t> &second) {
+                    return first.first > second.first || (first.first == second.first && first.second < second.second);
+                });
                 for (size_t m = 0; m < membersPerCluster; m++) {
                     SeedMember &seedMember = seedMembers[i * membersPerCluster + m];
                     seedMember.repKey = repKey;
@@ -2539,15 +2558,8 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
                     seedMember.memberId = SIZE_T_MAX;
                     seedMember.seqData = NULL;
                     if (m < memberCount) {
-                        // evenly spaced length ranks, longest first, then smaller id
-                        std::vector<std::pair<size_t, size_t> >::iterator rank = members.begin() + (m + 1) * members.size() / (memberCount + 1);
-                        std::nth_element(unranked, rank, members.end(),
-                                         [](const std::pair<size_t, size_t> &first, const std::pair<size_t, size_t> &second) {
-                                             return first.first > second.first || (first.first == second.first && first.second < second.second);
-                                         });
-                        seedMember.memberId = rank->second;
-                        seedMember.seqLen = rank->first;
-                        unranked = rank + 1;
+                        seedMember.memberId = members[m].second;
+                        seedMember.seqLen = members[m].first;
                     }
                 }
             }
@@ -2565,6 +2577,42 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
             std::vector<SeedMember>(seedMembers).swap(seedMembers);
         }
         cluDbr.close();
+
+        // member order reads the sequences in file order, a window at a time
+        SORT_PARALLEL(seedMembers.begin(), seedMembers.end(), [](const SeedMember &first, const SeedMember &second) { return first.memberId < second.memberId; });
+        size_t seedMemberDataSize = 0;
+        for (size_t i = 0; i < seedMemberCount; i++) {
+            seedMemberDataSize += seedMembers[i].seqLen;
+        }
+        seedMemberData.resize(seedMemberDataSize);
+        char *seqData = seedMemberData.data();
+        for (size_t i = 0; i < seedMemberCount; i++) {
+            seedMembers[i].seqData = seqData;
+            seqData += seedMembers[i].seqLen;
+        }
+        memberDbr.openBatchReader();
+        std::vector<DBKeyType> memberIds;
+        for (size_t windowBegin = 0, windowEnd = 0; windowBegin < seedMemberCount; windowBegin = windowEnd) {
+            memberIds.clear();
+            for (size_t windowSize = 0; windowEnd < seedMemberCount && windowSize < BatchReader::MAX_INFLIGHT_READ_SIZE; windowEnd++) {
+                memberIds.push_back(seedMembers[windowEnd].memberId);
+                // an entry reads at most two pages more than itself
+                windowSize += seedMembers[windowEnd].seqLen + 2 + 2 * Util::getPageSize();
+            }
+            memberDbr.loadData(memberIds);
+#pragma omp parallel num_threads(par.threads)
+            {
+                unsigned int thread_idx = 0;
+#ifdef OPENMP
+                thread_idx = static_cast<unsigned int>(omp_get_thread_num());
+#endif
+#pragma omp for schedule(static)
+                for (size_t i = windowBegin; i < windowEnd; i++) {
+                    memcpy((char *) seedMembers[i].seqData, memberDbr.getData(seedMembers[i].memberId, thread_idx), seedMembers[i].seqLen);
+                }
+            }
+        }
+        memberDbr.close();
         Debug(Debug::INFO) << "Cluster members adding k-mers to their representative: " << seedMemberCount << "\n";
     }
 
@@ -2579,10 +2627,6 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
     }
 
     delete[] representativeBits;
-    if (memberDbr != NULL) {
-        memberDbr->close();
-        delete memberDbr;
-    }
     seqDbr.close();
     delete seqDbrPtr;
     indexMap.close();

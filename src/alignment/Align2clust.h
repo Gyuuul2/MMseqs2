@@ -48,8 +48,12 @@ typedef std::atomic<DBLocalId> ClusterAssignment;
 struct AlignmentScoring {
     BaseMatrix *subMat;
     SubstitutionMatrix::FastMatrix fastMatrix;
+    SwipeAligner::BiasTable biasTable;
     float scorePerColThreshold;
     EvalueComputation evaluer;
+    // aligner buffers above the thread share are reserved against it
+    size_t memoryLimit;
+    int threads;
 
     AlignmentScoring(const Parameters &par, size_t dbResidues);
 
@@ -90,9 +94,9 @@ struct SwipeBatch {
     std::vector<size_t> entries;
     std::vector<size_t> gapped;
 
-    SwipeBatch(const Parameters &par, BaseMatrix *subMat, EvalueComputation &evaluer, size_t maxSeqLen)
-        : aligner(subMat, maxSeqLen, par.compBiasCorrection, par.compBiasCorrectionScale, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid()),
-          evaluer(evaluer), isQueryInitialized(false) {}
+    SwipeBatch(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen)
+        : aligner(scoring.subMat, &scoring.biasTable, maxSeqLen, par.compBiasCorrection, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid()),
+          evaluer(scoring.evaluer), isQueryInitialized(false) {}
 
     void startRep() {
         isQueryInitialized = false;
@@ -175,7 +179,7 @@ struct SwipeTargets {
     AlignmentTrace firstTarget;
 
     SwipeTargets(const Parameters &par, BaseMatrix *subMat, EvalueComputation &evaluer)
-        : extender(subMat, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid()),
+        : extender(subMat, par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid(), Util::computeMemory(par.splitMemoryLimit), par.threads),
           evaluer(evaluer), repKey(0), isQueryInitialized(false), queryId(0), targetPairs(0) {}
 
     void addTarget(Sequence &query, const int16_t *queryBias, Sequence &target, DBKeyType targetKey, int seedQuery, int seedTarget) {

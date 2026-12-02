@@ -79,18 +79,11 @@ int createsubdb(int argc, const char **argv, const Command& command) {
                             }
                         }
                         // key order is length order
-                        size_t memberCount = std::min(members.size(), membersPerCluster);
-                        std::vector<DBKeyType>::iterator unranked = members.begin();
+                        size_t memberCount = Util::pickSeedMembers(members, membersPerCluster, std::less<DBKeyType>());
                         for (size_t m = 0; m < membersPerCluster; m++) {
                             ClusterPair &seedMember = seedMembers[(i - splitBegin) * membersPerCluster + m];
                             seedMember.repKey = repKey;
-                            seedMember.memberKey = DB_KEY_INVALID;
-                            if (m < memberCount) {
-                                std::vector<DBKeyType>::iterator rank = members.begin() + (m + 1) * members.size() / (memberCount + 1);
-                                std::nth_element(unranked, rank, members.end());
-                                seedMember.memberKey = *rank;
-                                unranked = rank + 1;
-                            }
+                            seedMember.memberKey = (m < memberCount) ? members[m] : DB_KEY_INVALID;
                         }
                     }
                 }

@@ -292,6 +292,10 @@ public:
     size_t getPrefetchBufferSize(size_t keyBegin, size_t keyEnd);
     // may free cached blocks below freeKeyEnd and the first key
     void loadData(const std::vector<DBKeyType> &keys, size_t freeKeyEnd = SIZE_MAX);
+    // the next loadData takes the same keys and waits for this read
+    void prefetchData(const std::vector<DBKeyType> &keys);
+    // getData of a standard reader returns the entries of loadData(keys) from then on
+    void openBatchReader();
     void setBlockCacheSize(size_t cacheSize);
     size_t getKeyBlock(size_t key) const;
     const std::vector<size_t> &getBlockKeyOffsets() const { return blockKeyOffsets; }

@@ -2,6 +2,7 @@
 #include "SubstitutionMatrix.h"
 #include "Sequence.h"
 #include "Debug.h"
+#include "Util.h"
 
 #include <algorithm>
 
@@ -72,7 +73,7 @@ static inline void setLaneValue(simd_int *v, int lane, T value) {
 // as SubstitutionMatrix::calcLocalAaBiasCorrection
 static const int BIAS_WINDOW_SIZE = 40;
 
-// float part of calcLocalAaBiasCorrection, noinline so the table and the window ends round the same
+// float part of calcLocalAaBiasCorrection
 __attribute__((noinline)) static int8_t computeLetterBias(const BaseMatrix *subMat, const short *subMatRow, int sumSubScores, int windowLength, float scale) {
     float deltaS_i = (float) sumSubScores;
     deltaS_i /= -1.0 * static_cast<float>(windowLength);
@@ -83,23 +84,26 @@ __attribute__((noinline)) static int8_t computeLetterBias(const BaseMatrix *subM
     return static_cast<int8_t>((compositionBias < 0.0) ? compositionBias - 0.5 : compositionBias + 0.5);
 }
 
-// full window bias for each score sum of the other letters
-void SwipeAligner::fillBiasTable(const BaseMatrix *subMat, float scale, std::vector<int8_t> &biasTable, std::vector<int> &biasTableOffsets) {
-    const int otherLetters = BIAS_WINDOW_SIZE - 1;
-    biasTableOffsets.resize(subMat->alphabetSize);
-    for (int r = 0; r < subMat->alphabetSize; r++) {
-        const short *subMatRow = subMat->subMatrix[r];
-        int minScore = *std::min_element(subMatRow, subMatRow + subMat->alphabetSize);
-        int maxScore = *std::max_element(subMatRow, subMatRow + subMat->alphabetSize);
-        biasTableOffsets[r] = static_cast<int>(biasTable.size()) - otherLetters * minScore;
-        for (int sum = otherLetters * minScore; sum <= otherLetters * maxScore; sum++) {
-            biasTable.push_back(computeLetterBias(subMat, subMatRow, sum, BIAS_WINDOW_SIZE, scale));
+// bias for each window length and score sum of the other letters
+SwipeAligner::BiasTable SwipeAligner::createBiasTable(const BaseMatrix *subMat, float scale) {
+    BiasTable biasTable;
+    biasTable.offsets.resize((BIAS_WINDOW_SIZE + 1) * subMat->alphabetSize);
+    for (int windowLength = 1; windowLength <= BIAS_WINDOW_SIZE; windowLength++) {
+        const int otherLetters = windowLength - 1;
+        for (int r = 0; r < subMat->alphabetSize; r++) {
+            const short *subMatRow = subMat->subMatrix[r];
+            int minScore = *std::min_element(subMatRow, subMatRow + subMat->alphabetSize);
+            int maxScore = *std::max_element(subMatRow, subMatRow + subMat->alphabetSize);
+            biasTable.offsets[windowLength * subMat->alphabetSize + r] = static_cast<int>(biasTable.bias.size()) - otherLetters * minScore;
+            for (int sum = otherLetters * minScore; sum <= otherLetters * maxScore; sum++) {
+                biasTable.bias.push_back(computeLetterBias(subMat, subMatRow, sum, windowLength, scale));
+            }
         }
     }
+    return biasTable;
 }
 
-void SwipeAligner::computeQueryBias(BaseMatrix *subMat, const Sequence *q, bool aaBiasCorrection, float aaBiasCorrectionScale,
-                                    const std::vector<int8_t> &biasTable, const std::vector<int> &biasTableOffsets, std::vector<int8_t> &bias) {
+void SwipeAligner::computeQueryBias(BaseMatrix *subMat, const Sequence *q, bool aaBiasCorrection, const BiasTable &biasTable, std::vector<int8_t> &bias) {
     bias.assign(q->L, 0);
     if (aaBiasCorrection) {
         const unsigned char *seq = q->numSequence;
@@ -119,8 +123,7 @@ void SwipeAligner::computeQueryBias(BaseMatrix *subMat, const Sequence *q, bool 
                 sumSubScores += letterCounts[a] * subMatRow[a];
             }
             int windowLength = maxPos - minPos;
-            bias[i] = (windowLength == BIAS_WINDOW_SIZE) ? biasTable[biasTableOffsets[seq[i]] + sumSubScores]
-                                                         : computeLetterBias(subMat, subMatRow, sumSubScores, windowLength, aaBiasCorrectionScale);
+            bias[i] = biasTable.bias[biasTable.offsets[windowLength * subMat->alphabetSize + seq[i]] + sumSubScores];
         }
     }
 }
@@ -133,8 +136,8 @@ static void reserveVectors(simd_int *&buffer, size_t &capacity, size_t size) {
     }
 }
 
-SwipeAligner::SwipeAligner(BaseMatrix *subMat, size_t maxSeqLen, bool aaBiasCorrection, float aaBiasCorrectionScale, int gapOpen, int gapExtend)
-    : subMat(subMat), alphabetSize(subMat->alphabetSize), aaBiasCorrection(aaBiasCorrection), aaBiasCorrectionScale(aaBiasCorrectionScale),
+SwipeAligner::SwipeAligner(BaseMatrix *subMat, const BiasTable *biasTable, size_t maxSeqLen, bool aaBiasCorrection, int gapOpen, int gapExtend)
+    : subMat(subMat), biasTable(biasTable), alphabetSize(subMat->alphabetSize), aaBiasCorrection(aaBiasCorrection),
       gapOpen(gapOpen), gapExtend(gapExtend), queryLength(0), matrixBias(0), byteBias(0), capacity(0), rowBias8(NULL), rowBias16(NULL), rowSub16(NULL), rowIndex(NULL),
       hColumn(NULL), eColumn(NULL), ring(NULL), ringCapacity(0), band(NULL), bandCapacity(0), trace(NULL), traceCapacity(0) {
     if (alphabetSize > 32) {
@@ -142,7 +145,6 @@ SwipeAligner::SwipeAligner(BaseMatrix *subMat, size_t maxSeqLen, bool aaBiasCorr
         EXIT(EXIT_FAILURE);
     }
     bias.reserve(maxSeqLen);
-    fillBiasTable(subMat, aaBiasCorrectionScale, biasTable, biasTableOffsets);
     columnScores = malloc_simd_int(2 * alphabetSize * sizeof(simd_int));
     scoreLo8 = malloc_simd_int(alphabetSize * sizeof(simd_int));
     scoreHi8 = malloc_simd_int(alphabetSize * sizeof(simd_int));
@@ -226,7 +228,7 @@ void SwipeAligner::initQuery(const Sequence *q) {
     queryLength = q->L;
     resize(static_cast<size_t>(queryLength) + 1);
     query.assign(q->numSequence, q->numSequence + queryLength);
-    computeQueryBias(subMat, q, aaBiasCorrection, aaBiasCorrectionScale, biasTable, biasTableOffsets, bias);
+    computeQueryBias(subMat, q, aaBiasCorrection, *biasTable, bias);
     int minBias = 0;
     for (int i = 0; i < queryLength; i++) {
         minBias = std::min(minBias, static_cast<int>(bias[i]));
@@ -1001,8 +1003,8 @@ inline void laneCellScores<uint8_t>(const unsigned char *const *letters, const i
 #undef SWIPE_LOAD_LANES
 #undef SWIPE_WIDEN
 
-SwipeExtender::SwipeExtender(BaseMatrix *subMat, int gapOpen, int gapExtend)
-    : subMat(subMat), gapOpen(gapOpen), gapExtend(gapExtend), matrixBias(0),
+SwipeExtender::SwipeExtender(BaseMatrix *subMat, int gapOpen, int gapExtend, size_t memoryLimit, int threads)
+    : subMat(subMat), gapOpen(gapOpen), gapExtend(gapExtend), matrixBias(0), memoryLimit(memoryLimit), threadMemory(memoryLimit / threads),
       band(NULL), bandCapacity(0), trace(NULL), traceCapacity(0), laneTargets(ExtendLanes<uint8_t>::COUNT), laneTraces(ExtendLanes<uint8_t>::COUNT) {
     int alphabetSize = subMat->alphabetSize;
     if (alphabetSize > 32) {
@@ -1077,6 +1079,15 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
     size_t traceSteps = (size_t) 4 * 1024 * 1024 / (codesPerLane * traceWidth);
     reserveVectors(trace, traceCapacity, traceSteps * traceWidth);
     reserveVectors(band, bandCapacity, 2 * (width + 1));
+    // lanes that may need more than the thread share reserve it, push_back doubles them
+    size_t laneBytes = 0;
+    for (size_t j = 0; j < jobCount; j++) {
+        size_t rows = queryLengths[jobs[j].query] - jobs[j].seedRow;
+        laneBytes += 2 * ((rows > traceSteps) ? (rows - traceSteps) * traceWidth * sizeof(uint16_t) : 0) + jobs[j].left + targetLengths[jobs[j].id] + paddedWidth;
+    }
+    if (laneBytes > threadMemory) {
+        Util::reserveMemory(laneBytes, memoryLimit);
+    }
     simd_int *hRow = band;
     simd_int *fRow = band + width + 1;
     simd_int vZero = simdi_setzero();
@@ -1463,6 +1474,20 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
             }
         }
         step++;
+    }
+    // the lanes together keep at most the thread share
+    size_t laneCapacity = 0;
+    for (size_t l = 0; l < laneTargets.size(); l++) {
+        laneCapacity += laneTargets[l].capacity() + laneTraces[l].capacity() * sizeof(uint16_t);
+    }
+    if (laneCapacity > threadMemory) {
+        for (size_t l = 0; l < laneTargets.size(); l++) {
+            std::vector<unsigned char>().swap(laneTargets[l]);
+            std::vector<uint16_t>().swap(laneTraces[l]);
+        }
+    }
+    if (laneBytes > threadMemory) {
+        Util::releaseMemory(laneBytes);
     }
 }
 
