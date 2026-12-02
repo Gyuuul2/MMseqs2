@@ -989,7 +989,6 @@ size_t MMseqsNode::WorkQueue::takeNextItem() {
         if (takeItem(getItem(node, itemsLeft[node]))) {
             return getItem(node, itemsLeft[node]);
         }
-        itemsLeft[node] = 0;
     }
     return itemCount;
 }
