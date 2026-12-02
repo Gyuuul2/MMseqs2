@@ -73,6 +73,7 @@ struct Upload {
     std::vector<size_t> coveredBytes;
     std::vector<size_t> holeBytes;
     std::vector<char> isUploaded;
+    size_t writtenEnd;
 };
 static std::map<int, Upload> uploads;
 static std::mutex uploadMutex;
@@ -319,7 +320,7 @@ static void releaseHandle(CURL *curl) {
 }
 
 struct Request {
-    Request(const char *method, const std::string &key) : method(method), key(key), upload(NULL), uploadFd(-1), uploadOffset(0), uploadSize(0), download(NULL), downloadSize(0) {}
+    Request(const char *method, const std::string &key) : method(method), key(key), upload(NULL), uploadFd(-1), uploadOffset(0), uploadSize(0), uploadDataSize(0), download(NULL), downloadSize(0) {}
     const char *method;
     std::string key;
     std::string query;
@@ -329,6 +330,8 @@ struct Request {
     int uploadFd;
     size_t uploadOffset;
     size_t uploadSize;
+    // the PUT bytes past it are holes, which may lie past the end of the file
+    size_t uploadDataSize;
     char *download;
     size_t downloadSize;
 };
@@ -369,6 +372,10 @@ static size_t onUpload(char *buffer, size_t size, size_t count, void *pointer) {
         ssize_t readSize = pread(request.uploadFd, buffer + done, bytes - done, request.uploadOffset + transfer.sent + done);
         if (readSize < 0 && errno == EINTR) {
             continue;
+        }
+        if (readSize == 0 && transfer.sent + done >= request.uploadDataSize) {
+            memset(buffer + done, 0, bytes - done);
+            break;
         }
         if (readSize <= 0) {
             return CURL_READFUNC_ABORT;
@@ -501,11 +508,12 @@ static long perform(const Request &request, std::string &body, bool mayFail) {
     }
 }
 
-static void putSegment(int fd, const std::string &objectPath, size_t segment, size_t size) {
+static void putSegment(int fd, const std::string &objectPath, size_t segment, size_t size, size_t dataSize) {
     Request request("PUT", getSegmentKey(objectPath, segment));
     request.uploadFd = fd;
     request.uploadOffset = segment * S3Client::SEGMENT_SIZE;
     request.uploadSize = size;
+    request.uploadDataSize = dataSize;
     std::string body;
     perform(request, body, false);
     __sync_fetch_and_add(&putBytes, size);
@@ -607,6 +615,7 @@ FILE *S3Client::createUpload(const std::string &fileName) {
     Upload &upload = uploads[fd];
     upload.objectPath = getObjectPath(fileName);
     upload.stagingName = stagingName;
+    upload.writtenEnd = 0;
     return file;
 }
 
@@ -631,6 +640,7 @@ static void addCovered(int fd, size_t offset, size_t size, bool isHole) {
     std::vector<size_t> fullSegments;
     std::string objectPath;
     std::string stagingName;
+    size_t writtenEnd;
     {
         std::lock_guard<std::mutex> lock(uploadMutex);
         std::map<int, Upload>::iterator it = uploads.find(fd);
@@ -638,6 +648,7 @@ static void addCovered(int fd, size_t offset, size_t size, bool isHole) {
             return;
         }
         Upload &upload = it->second;
+        upload.writtenEnd = isHole ? upload.writtenEnd : std::max(upload.writtenEnd, offset + size);
         size_t lastSegment = (offset + size - 1) / segmentSize;
         if (upload.coveredBytes.size() <= lastSegment) {
             upload.coveredBytes.resize(lastSegment + 1, 0);
@@ -659,9 +670,11 @@ static void addCovered(int fd, size_t offset, size_t size, bool isHole) {
         }
         objectPath = upload.objectPath;
         stagingName = upload.stagingName;
+        writtenEnd = upload.writtenEnd;
     }
     for (size_t i = 0; i < fullSegments.size(); i++) {
-        putSegment(fd, objectPath, fullSegments[i], segmentSize);
+        size_t segmentStart = fullSegments[i] * segmentSize;
+        putSegment(fd, objectPath, fullSegments[i], segmentSize, std::min(segmentSize, std::max(writtenEnd, segmentStart) - segmentStart));
         FileUtil::punchHole(fd, stagingName, fullSegments[i] * segmentSize, segmentSize);
     }
 }
@@ -702,7 +715,8 @@ void S3Client::finishUpload(FILE *file) {
     int threads = static_cast<int>(std::max((size_t) 1, std::min(segments.size(), maxHandles)));
 #pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
     for (size_t i = 0; i < segments.size(); i++) {
-        putSegment(fd, upload.objectPath, segments[i], std::min(SEGMENT_SIZE, fileSize - segments[i] * SEGMENT_SIZE));
+        size_t size = std::min(SEGMENT_SIZE, fileSize - segments[i] * SEGMENT_SIZE);
+        putSegment(fd, upload.objectPath, segments[i], size, size);
     }
     if (fclose(file) != 0) {
         int error = errno;
