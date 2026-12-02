@@ -39,12 +39,13 @@ BlockAligner::BlockAligner(
     
     if (Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_HMM_PROFILE) == false) {
         querySeqType = dbtype;
+        wildcard = Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_NUCLEOTIDES) ? subMat->aa2num[static_cast<int>('X')] : -1;
         matrix = block_new_simple_aamatrix(1, -1);
         for (int aa1 = 0; aa1 < subMat->alphabetSize; aa1++) {
 			for (int aa2 = 0; aa2 < subMat->alphabetSize; aa2++) {
 				// instead of num2aa, use aa directly
 				block_set_aamatrix_num(matrix, aa1, aa2,
-								subMat->subMatrix[aa1][aa2]);
+								(aa1 == wildcard || aa2 == wildcard) ? 0 : subMat->subMatrix[aa1][aa2]);
 			}
 		}
     } else {
@@ -929,7 +930,9 @@ BlockAligner::bandedalign(
     local_aln.identicalAACnt = local_aln_Forward.identicalAACnt + local_aln_Backward.identicalAACnt;
     if (backwardStitched) {
         // Seed cell is counted by both forward and backward extensions; subtract one copy.
-        const int seedScore = subMat->subMatrix[currentQuery->numSequence[qIdx]][currentTarget->numSequence[tIdx]]
+        const int seedQueryLetter = currentQuery->numSequence[qIdx];
+        const int seedTargetLetter = currentTarget->numSequence[tIdx];
+        const int seedScore = ((seedQueryLetter == wildcard || seedTargetLetter == wildcard) ? 0 : subMat->subMatrix[seedQueryLetter][seedTargetLetter])
                             + (compBiasCorrection ? queryCompBias[qIdx] : 0);
         rawScore -= seedScore;
         local_aln.identicalAACnt -= 1;

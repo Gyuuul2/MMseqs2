@@ -73,7 +73,7 @@ int main (int, const char**) {
         query.mapSequence(0, 0, longText.data(), longText.size());
         longTarget.mapSequence(1, 1, longText.data(), longText.size());
         shortTarget.mapSequence(2, 2, shortText.data(), shortText.size());
-        SwipeExtender extender(&subMat, 11, 1, Util::computeMemory(0), 1);
+        SwipeExtender extender(Parameters::DBTYPE_AMINO_ACIDS, &subMat, 11, 1, Util::computeMemory(0), 1);
         const std::vector<int16_t> queryBias(query.L, 0);
         const size_t queryId = extender.addQuery(&query, queryBias.data());
         const size_t ids[] = {queryId, queryId};

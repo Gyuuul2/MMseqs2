@@ -195,7 +195,7 @@ struct SwipeTargets {
     int bandSide;
 
     SwipeTargets(AlignmentScoring &scoring)
-        : extender(scoring.subMat, scoring.alignerGapOpen, scoring.gapExtend, scoring.memoryLimit, scoring.threads),
+        : extender(scoring.seqType, scoring.subMat, scoring.alignerGapOpen, scoring.gapExtend, scoring.memoryLimit, scoring.threads),
           evaluer(scoring.evaluer), repKey(0), isQueryInitialized(false), queryId(0), targetPairs(0), isReverseQueryInitialized(false), reverseQueryId(0),
           isReverse(false), xDrop(scoring.xDrop), bandSide(scoring.bandSide) {}
 

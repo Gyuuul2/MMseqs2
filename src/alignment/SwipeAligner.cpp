@@ -3,6 +3,7 @@
 #include "Sequence.h"
 #include "Debug.h"
 #include "Util.h"
+#include "Parameters.h"
 
 #include <algorithm>
 
@@ -1003,18 +1004,19 @@ inline void laneCellScores<uint8_t>(const unsigned char *const *letters, const i
 #undef SWIPE_LOAD_LANES
 #undef SWIPE_WIDEN
 
-SwipeExtender::SwipeExtender(BaseMatrix *subMat, int gapOpen, int gapExtend, size_t memoryLimit, int threads)
-    : subMat(subMat), gapOpen(gapOpen), gapExtend(gapExtend), matrixBias(0), memoryLimit(memoryLimit), threadMemory(memoryLimit / threads),
+SwipeExtender::SwipeExtender(int dbtype, BaseMatrix *subMat, int gapOpen, int gapExtend, size_t memoryLimit, int threads)
+    : gapOpen(gapOpen), gapExtend(gapExtend), matrixBias(0), memoryLimit(memoryLimit), threadMemory(memoryLimit / threads),
       band(NULL), bandCapacity(0), trace(NULL), traceCapacity(0), laneTargets(ExtendLanes<uint8_t>::COUNT), laneTraces(ExtendLanes<uint8_t>::COUNT) {
     int alphabetSize = subMat->alphabetSize;
     if (alphabetSize > 32) {
         Debug(Debug::ERROR) << "SWIPE supports alphabets of at most 32 letters\n";
         EXIT(EXIT_FAILURE);
     }
+    int wildcard = Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_NUCLEOTIDES) ? subMat->aa2num[static_cast<int>('X')] : -1;
     scoreRows = new int8_t[32 * 32];
     for (int a = 0; a < 32; a++) {
         for (int t = 0; t < 32; t++) {
-            scoreRows[a * 32 + t] = (a < alphabetSize && t < alphabetSize) ? static_cast<int8_t>(subMat->subMatrix[t][a]) : 0;
+            scoreRows[a * 32 + t] = (a < alphabetSize && t < alphabetSize && a != wildcard && t != wildcard) ? static_cast<int8_t>(subMat->subMatrix[t][a]) : 0;
             matrixBias = std::max(matrixBias, -static_cast<int>(scoreRows[a * 32 + t]));
         }
     }

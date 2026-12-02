@@ -129,6 +129,7 @@ private:
     PosBias* queryBias;
     PosBias* targetBias;
     AAMatrix* matrix;
+    int wildcard;
     BlockHandle blockTrace;
     BlockHandle blockNoTrace;
     Cigar* cigar;

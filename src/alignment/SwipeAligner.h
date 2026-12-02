@@ -103,7 +103,7 @@ class SwipeExtender {
 public:
     static const int LANES = VECSIZE_INT * 4;
 
-    SwipeExtender(BaseMatrix *subMat, int gapOpen, int gapExtend, size_t memoryLimit, int threads);
+    SwipeExtender(int dbtype, BaseMatrix *subMat, int gapOpen, int gapExtend, size_t memoryLimit, int threads);
     ~SwipeExtender();
 
     size_t addQuery(const Sequence *query, const int16_t *queryBias);
@@ -115,7 +115,7 @@ public:
 
     int getCellScore(size_t queryId, int queryPos, unsigned char targetLetter) const {
         size_t pos = queryOffsets[queryId] + queryPos;
-        return subMat->subMatrix[queries[pos]][targetLetter] + biases[pos];
+        return scoreRows[queries[pos] * 32 + targetLetter] + biases[pos];
     }
 
 private:
@@ -136,7 +136,6 @@ private:
     void extendBand(const ExtendJob *jobs, size_t jobCount, bool backward, int xDrop, const unsigned char *const *targets, const int *targetLengths,
                     s_align *aligns, std::string *backtraces);
 
-    BaseMatrix *subMat;
     int gapOpen;
     int gapExtend;
     int matrixBias;
