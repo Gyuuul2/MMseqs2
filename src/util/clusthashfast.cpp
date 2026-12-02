@@ -397,13 +397,16 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     size_t writeSeqBytes = 2 * (20 + 1 + 1 + 2 * sizeof(uint64_t));
     // a sixteenth of the memory limit for one large cluster
     size_t writeBufferBytes = std::min(localKeyCount, std::max(par.threads * WRITE_SEQS_PER_THREAD, memoryLimit / 16 / writeSeqBytes)) * writeSeqBytes;
-    if (bitWords * sizeof(uint64_t) + writeBufferBytes >= memoryLimit) {
+    // one write of all threads
+    size_t writeBehindBytes = isLinfinity ? std::min(localKeyCount, par.threads * WRITE_SEQS_PER_THREAD) * writeSeqBytes : 0;
+    if (bitWords * sizeof(uint64_t) + writeBufferBytes + writeBehindBytes >= memoryLimit) {
         Debug(Debug::ERROR) << "Not enough memory to run clusthashfast. Memory limit: " << memoryLimit
-                            << " bytes, the representative bits and write buffers need: " << bitWords * sizeof(uint64_t) + writeBufferBytes << " bytes.\n"
+                            << " bytes, the representative bits and write buffers need: " << bitWords * sizeof(uint64_t) + writeBufferBytes + writeBehindBytes << " bytes.\n"
                             << "Raise RAM size or --split-memory-limit.\n";
         EXIT(EXIT_FAILURE);
     }
-    size_t splitMemoryLimit = static_cast<size_t>(static_cast<double>(memoryLimit - bitWords * sizeof(uint64_t) - writeBufferBytes) * 0.95);
+    size_t splitMemoryLimit = static_cast<size_t>(static_cast<double>(memoryLimit - bitWords * sizeof(uint64_t) - writeBufferBytes - writeBehindBytes) * 0.95);
+    BatchWriter *batchWriter = isLinfinity ? new BatchWriter(writeBehindBytes, par.threads, fileno(resultDataFile)) : NULL;
 
     // group lengths that fit into splits
     size_t readChunkBytes = std::min(BatchReader::MAX_INFLIGHT_READ_SIZE, splitMemoryLimit / 4);
@@ -733,7 +736,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                     }
                 }
                 if (isLinfinity) {
-                    MMseqsNode::writeClusterThreadEntries(resultDataFile, resultDb, resultIndexFile, resultIndex, threadClusterText, threadEntries, resultDataBytes, resultIndexBytes);
+                    MMseqsNode::writeClusterThreadEntries(*batchWriter, resultDataFile, resultDb, resultIndexFile, resultIndex, threadClusterText, threadEntries, resultDataBytes, resultIndexBytes);
                     continue;
                 }
                 for (int thread = 0; thread < par.threads; thread++) {
@@ -787,7 +790,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                         data.push_back('\0');
                     }
                 }
-                MMseqsNode::writeClusterThreadEntries(resultDataFile, resultDb, resultIndexFile, resultIndex, threadClusterText, threadEntries, resultDataBytes, resultIndexBytes);
+                MMseqsNode::writeClusterThreadEntries(*batchWriter, resultDataFile, resultDb, resultIndexFile, resultIndex, threadClusterText, threadEntries, resultDataBytes, resultIndexBytes);
             }
             Util::releasePages(splitPairs, splitSeqCount * sizeof(ClusterPair));
             delete[] splitPairs;
@@ -808,6 +811,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
 
     if (isLinfinity) {
         std::string phaseValues;
+        delete batchWriter;
         MMseqsNode::addPhaseTime(phaseValues, "hashing sequences", timer);
         MMseqsNode::closeClusterFiles(resultDataFile, resultDb, resultIndexFile, resultIndex, resultDataBytes, resultIndexBytes);
         MMseqsNode::addPhaseTime(phaseValues, "closing cluster files", timer);
