@@ -556,9 +556,8 @@ void runFilterOnCpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
                     hit_t hit;
                     hit.seqId = targetKey;
                     hit.prefScore = score;
-                    // carry the diagonal through to the rescore (biased into unsigned short;
-                    // it is only ever read back by the aux rescore below)
-                    hit.diagonal = useAux ? (unsigned short)(short)bestPrimaryDiagonal : 0;
+                    // carry the diagonal through to the rescore (it is only ever read back by the aux rescore below)
+                    hit.diagonal = useAux ? bestPrimaryDiagonal : 0;
                     threadShortResults.emplace_back(hit);
                 }
             }
@@ -597,7 +596,7 @@ void runFilterOnCpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
                     if (tSeq.numSequenceAux == NULL || qSeq.numSequenceAux == NULL) {
                         continue;
                     }
-                    const int diagonal = (int)(short)shortResults[i].diagonal;
+                    const int diagonal = shortResults[i].diagonal;
                     shortResults[i].prefScore += scoreAuxOnDiagonal(
                             qSeq.numSequenceAux, qSeq.L,
                             tSeq.numSequenceAux, tSeq.L,
