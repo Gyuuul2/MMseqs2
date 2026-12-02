@@ -40,9 +40,11 @@ public:
             bitScore(bitScore), qcov(qcov), tcov(tcov), eval(eval), alnLen(alnLen), qStart(qStart), tStart(tStart), qEnd(qEnd), tEnd(tEnd), diagonalLen(diagonalLen), score(score), diagonal(diagonal) {}
     } UngappedAln_res;
 
+    // an exact diagonal is aligned alone, otherwise every diagonal equal to it modulo 2^16 is tried
     BlockAligner::UngappedAln_res ungappedAlign(
         Sequence* target,
-        const unsigned short diagonal
+        int diagonal,
+        bool isExactDiagonal = false
     );
     // heuristic best ungapped diagonal (queryPos - dbPos)
     unsigned short computeBestDiagonal(Sequence* target, int minDiag, int maxDiag);

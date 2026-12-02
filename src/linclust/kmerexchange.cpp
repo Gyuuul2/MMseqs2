@@ -164,6 +164,7 @@ struct KmerExchange {
     unsigned int strandBits;
     // with k-mer diagonals ids carry the k-mer position below the strands and pairs count their k-mer copies below the strand
     unsigned int posBits;
+    unsigned int diagonalBits;
     unsigned int countBits;
     unsigned int kmerLowBits;
     size_t maxRepSeqCount;
@@ -2999,7 +3000,7 @@ static size_t writeTaskPartitions(const KeySplitPref &pref, DBReader<DBKeyType> 
                                   const ClusterPair *pairs, size_t pairCount, PartitionWriter &writer) {
     const unsigned int strandBits = exchange.strandBits;
     const unsigned int countBits = exchange.countBits;
-    const unsigned int targetShift = strandBits + ((countBits > 0) ? DIAGONAL_BITS : 0);
+    const unsigned int targetShift = strandBits + exchange.diagonalBits;
     const unsigned int diagonalShift = strandBits + countBits;
     const DBKeyType countMask = (static_cast<DBKeyType>(1) << countBits) - 1;
     size_t taskTargetCount = 0;
@@ -3060,7 +3061,7 @@ static size_t writeTaskPartitions(const KeySplitPref &pref, DBReader<DBKeyType> 
                     }
                     if (diagonalScore >= bestDiagonalScore) {
                         bestDiagonalScore = diagonalScore;
-                        targetCode = ((targetDiagonal ^ (1u << (DIAGONAL_BITS - 1))) << strandBits) | ((2 * reverseScore > diagonalScore) ? REVERSE_STRAND : FORWARD_STRAND);
+                        targetCode = ((targetDiagonal ^ (static_cast<DBKeyType>(1) << (exchange.diagonalBits - 1))) << strandBits) | ((2 * reverseScore > diagonalScore) ? REVERSE_STRAND : FORWARD_STRAND);
                     }
                 }
             }
@@ -3504,8 +3505,8 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
                                                 diagonal = (repLength - 1 - repPos) - (memberLength - 1 - memberPos);
                                             }
                                             // sign bit flipped, pairs sort in signed diagonal order
-                                            DBKeyType diagonalCode = static_cast<unsigned short>(diagonal) ^ (1u << (DIAGONAL_BITS - 1));
-                                            pair.memberKey = ((((memberKey << DIAGONAL_BITS) | diagonalCode) << strandBits) | ((repStrand == memberStrand) ? FORWARD_STRAND : REVERSE_STRAND)) << countBits;
+                                            DBKeyType diagonalCode = static_cast<DBKeyType>(diagonal) + (static_cast<DBKeyType>(1) << (exchange.diagonalBits - 1));
+                                            pair.memberKey = ((((memberKey << exchange.diagonalBits) | diagonalCode) << strandBits) | ((repStrand == memberStrand) ? FORWARD_STRAND : REVERSE_STRAND)) << countBits;
                                         } else if (strandBits > 0) {
                                             pair.memberKey = (memberKey << strandBits)
                                                              | getStrandMask(reps[rep] & (FORWARD_STRAND | REVERSE_STRAND), members[member] & (FORWARD_STRAND | REVERSE_STRAND));
@@ -4409,22 +4410,22 @@ void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatr
     exchange.adjKeyCodeBits = includeAdjacency ? getBitWidth(MathUtil::ipow<size_t>(exchange.adjKeyBase, 6) - 1) : 0;
     exchange.kmerHashShift = 64 - getKmerBits(subMat, par.kmerSize);
     exchange.strandBits = Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES) ? STRAND_BITS : 0;
-    // the diagonal needs the positions only modulo its bits
-    exchange.posBits = (par.diagonalMode == Parameters::DIAGONAL_MODE_KMER) ? std::min(getBitWidth(seqDbr.getMaxSeqLen()), DIAGONAL_BITS) : 0;
+    exchange.posBits = (par.diagonalMode == Parameters::DIAGONAL_MODE_KMER) ? getBitWidth(seqDbr.getMaxSeqLen()) : 0;
+    exchange.diagonalBits = (exchange.posBits > 0) ? getDiagonalBits(seqDbr.getMaxSeqLen()) : 0;
     // the k-mer bits of the record make room for the position
     exchange.kmerLowBits = (exchange.posBits > 0) ? exchange.kmerHashShift : 0;
 
     exchange.globalIdBits = getBitWidth(seqDbr.getSize() - 1);
-    unsigned int pairMemberBits = exchange.globalIdBits + DIAGONAL_BITS + exchange.strandBits;
+    unsigned int pairMemberBits = exchange.globalIdBits + exchange.diagonalBits + exchange.strandBits;
     if (exchange.posBits > 0 && pairMemberBits >= 64) {
         Debug(Debug::ERROR) << "--diagonal-mode " << Parameters::DIAGONAL_MODE_KMER << " supports linfinity databases of at most "
-                            << (1ULL << (63 - DIAGONAL_BITS - exchange.strandBits)) << " sequences. Use --diagonal-mode " << Parameters::DIAGONAL_MODE_UNGAPPED << ".\n";
+                            << (1ULL << (63 - exchange.diagonalBits - exchange.strandBits)) << " sequences. Use --diagonal-mode " << Parameters::DIAGONAL_MODE_UNGAPPED << ".\n";
         EXIT(EXIT_FAILURE);
     }
     exchange.countBits = (exchange.posBits > 0) ? 64 - pairMemberBits : 0;
     exchange.maxRepSeqCount = 1 + (includeAdjacency ? par.adjIteration : 0);
     size_t receiverKmerSize = (2 * (exchange.globalIdBits + exchange.strandBits + exchange.posBits) + exchange.adjKeyCodeBits + CHAR_BIT - 1) / CHAR_BIT;
-    size_t pairTargetSize = (exchange.globalIdBits + exchange.strandBits + ((exchange.posBits > 0) ? DIAGONAL_BITS : 0) + CHAR_BIT - 1) / CHAR_BIT + sizeof(DBKeyType);
+    size_t pairTargetSize = (exchange.globalIdBits + exchange.strandBits + exchange.diagonalBits + CHAR_BIT - 1) / CHAR_BIT + sizeof(DBKeyType);
 
     MMseqsNode::WorkQueue sendQueue(par.db2 + ".send_splits", exchange.sendSplitCount);
     sendQueue.removeTakenItemFiles();

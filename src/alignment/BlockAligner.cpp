@@ -521,15 +521,28 @@ unsigned short BlockAligner::computeBestDiagonal(Sequence* currentTarget, int mi
 }
 
 BlockAligner::UngappedAln_res BlockAligner::ungappedAlign(
-    Sequence* target, const unsigned short diagonal)
+    Sequence* target, int diagonal, bool isExactDiagonal)
 {
     const char* targetSeq = target->getSeqData();
     computeQueryCompBias();
-    DistanceCalculator::LocalAlignment alignment = DistanceCalculator::computeUngappedAlignment(
-                                                        querySeq, queryLength, targetSeq, target->L,
-                                                        diagonal, fastMatrix->matrix, Parameters::RESCORE_MODE_ALIGNMENT,
-                                                        compBiasCorrection ? queryCompBias : NULL
-                                                    );
+    DistanceCalculator::LocalAlignment alignment;
+    if (isExactDiagonal) {
+        // the alias loop of computeUngappedAlignment with this diagonal only
+        DistanceCalculator::LocalAlignment onDiagonal = DistanceCalculator::ungappedAlignmentByDiagonal(
+                                                            querySeq, queryLength, targetSeq, target->L,
+                                                            diagonal, fastMatrix->matrix, Parameters::RESCORE_MODE_ALIGNMENT,
+                                                            compBiasCorrection ? queryCompBias : NULL
+                                                        );
+        if (onDiagonal.score > alignment.score) {
+            alignment = onDiagonal;
+        }
+    } else {
+        alignment = DistanceCalculator::computeUngappedAlignment(
+                        querySeq, queryLength, targetSeq, target->L,
+                        static_cast<unsigned short>(diagonal), fastMatrix->matrix, Parameters::RESCORE_MODE_ALIGNMENT,
+                        compBiasCorrection ? queryCompBias : NULL
+                    );
+    }
     unsigned int distanceToDiagonal = alignment.distToDiagonal;
     int ungappedDiagonal = alignment.diagonal;
     int distance = alignment.score;

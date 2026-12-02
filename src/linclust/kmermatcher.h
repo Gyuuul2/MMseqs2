@@ -89,7 +89,7 @@ struct __attribute__((__packed__)) AdjacentData<false> {
 static const unsigned int STRAND_BITS = 2;
 static const unsigned int FORWARD_STRAND = 1;
 static const unsigned int REVERSE_STRAND = 2;
-// linfinity nucleotide pairs with k-mer diagonals carry the diagonal above the strands
+// linfinity nucleotide pairs with k-mer diagonals carry the diagonal above the strands, in at least 16 bits
 static const unsigned int DIAGONAL_BITS = 16;
 
 // a pair aligns forward if rep and member share a strand, reverse if they have opposite ones
@@ -518,6 +518,10 @@ static inline bool isRepresentative(size_t id) {
 
 static inline unsigned int getBitWidth(uint64_t value) {
     return (value == 0) ? 0 : 64 - __builtin_clzll(value);
+}
+
+static inline unsigned int getDiagonalBits(size_t maxSeqLen) {
+    return std::max(DIAGONAL_BITS, getBitWidth(maxSeqLen) + 1);
 }
 
 static const unsigned int KMER_FILE_STEP_BITS = 64 - CHAR_BIT;

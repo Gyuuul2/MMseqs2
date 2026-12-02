@@ -599,7 +599,7 @@ bool alignNucleotideMember(const Parameters &par, BlockAligner &blockAligner, Nu
         }
         BlockAligner &aligner = isReverse ? nucleotideAligners.reverseBlockAligner : blockAligner;
         // members have no prefilter diagonal
-        unsigned short diagonal = 0;
+        int diagonal = 0;
         if (par.diagonalMode != Parameters::DIAGONAL_MODE_UNGAPPED) {
             diagonal = aligner.computeBestDiagonal(&element, minDiag, maxDiag);
         }
@@ -784,8 +784,8 @@ static bool isTargetAssigned(const ClusterAssignment *assignedCluster, size_t ta
 }
 
 bool alignTarget(const Parameters &par, BlockAligner &blockAligner, bool &blockAlignerInitialized, Sequence &query, Sequence &target,
-                 const AlignmentScoring &scoring, unsigned short &diagonal, const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result,
-                 SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds) {
+                 const AlignmentScoring &scoring, int &diagonal, const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result,
+                 SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds, bool isExactDiagonal) {
     const char *querySequence = query.getSeqData();
     const char *targetSequence = target.getSeqData();
     alignmentTrace = { AlignmentTrace::UNGAPPED, query.getDbKey(), query.L, target.getDbKey(), target.L };
@@ -800,7 +800,7 @@ bool alignTarget(const Parameters &par, BlockAligner &blockAligner, bool &blockA
         }
         diagonal = blockAligner.computeBestDiagonal(&target, minDiag, maxDiag);
     }
-    BlockAligner::UngappedAln_res ungappedAlignment = blockAligner.ungappedAlign(&target, diagonal);
+    BlockAligner::UngappedAln_res ungappedAlignment = blockAligner.ungappedAlign(&target, diagonal, isExactDiagonal);
 
     bool hasEvalue = (ungappedAlignment.eval <= par.evalThr);
     bool hasAlnLen = (ungappedAlignment.alnLen >= par.alnLenThr);
@@ -888,15 +888,16 @@ bool alignTarget(const Parameters &par, BlockAligner &blockAligner, bool &blockA
 }
 
 // a nucleotide target on the reverse complemented rep, its seeds have a negative query position
-bool alignReverseTarget(const Parameters &par, NucleotideAligners &nucleotideAligners, Sequence &query, Sequence &target, const AlignmentScoring &scoring, unsigned short &diagonal,
-                        const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result, SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds) {
+bool alignReverseTarget(const Parameters &par, NucleotideAligners &nucleotideAligners, Sequence &query, Sequence &target, const AlignmentScoring &scoring, int &diagonal,
+                        const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result, SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds,
+                        bool isExactDiagonal) {
     nucleotideAligners.mapReverseQuery(query);
     if (swipeTargets != NULL) {
         swipeTargets->swapStrand();
     }
     size_t seedCount = (swipeSeeds != NULL) ? swipeSeeds->size() : 0;
     bool isAccepted = alignTarget(par, nucleotideAligners.reverseBlockAligner, nucleotideAligners.reverseBlockAlignerInitialized, nucleotideAligners.reverseQuery, target,
-                                  scoring, diagonal, assignedCluster, targetId, result, swipeTargets, swipeSeeds);
+                                  scoring, diagonal, assignedCluster, targetId, result, swipeTargets, swipeSeeds, isExactDiagonal);
     if (swipeTargets != NULL) {
         swipeTargets->swapStrand();
     }
@@ -911,14 +912,14 @@ bool alignReverseTarget(const Parameters &par, NucleotideAligners &nucleotideAli
 
 // forward first, a target not accepted forward goes to the reverse complemented rep
 bool alignTargetStrands(const Parameters &par, BlockAligner &blockAligner, bool &blockAlignerInitialized, NucleotideAligners *nucleotideAligners, Sequence &query, Sequence &target,
-                        const AlignmentScoring &scoring, unsigned short &diagonal, bool alignForward, bool alignReverse, const ClusterAssignment *assignedCluster, size_t targetId,
-                        Matcher::result_t *result, SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds) {
+                        const AlignmentScoring &scoring, int &diagonal, bool alignForward, bool alignReverse, const ClusterAssignment *assignedCluster, size_t targetId,
+                        Matcher::result_t *result, SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds, bool isExactDiagonal) {
     bool isAccepted = false;
     if (alignForward) {
-        isAccepted = alignTarget(par, blockAligner, blockAlignerInitialized, query, target, scoring, diagonal, assignedCluster, targetId, result, swipeTargets, swipeSeeds);
+        isAccepted = alignTarget(par, blockAligner, blockAlignerInitialized, query, target, scoring, diagonal, assignedCluster, targetId, result, swipeTargets, swipeSeeds, isExactDiagonal);
     }
     if (isAccepted == false && alignReverse) {
-        isAccepted = alignReverseTarget(par, *nucleotideAligners, query, target, scoring, diagonal, assignedCluster, targetId, result, swipeTargets, swipeSeeds);
+        isAccepted = alignReverseTarget(par, *nucleotideAligners, query, target, scoring, diagonal, assignedCluster, targetId, result, swipeTargets, swipeSeeds, isExactDiagonal);
     }
     return isAccepted;
 }
@@ -1610,7 +1611,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
 
                     const char *targetSequence = seqDbr->getData(targetId, threadIdx);
                     size_t targetLength = seqDbr->getSeqLen(targetId);
-                    unsigned short diagonal = targetsWithDiagonal[targetIdx].second.diagonal;
+                    int diagonal = targetsWithDiagonal[targetIdx].second.diagonal;
                     // align the queued targets once they fill the lanes, within a rep unless member checks wait
                     if (memberChecks.isMemberCheckDeferred == false && swipeTargets.targetKeys.size() >= SwipeExtender::LANES * SwipeExtender::LANES) {
                         alignPendingResults(false);
