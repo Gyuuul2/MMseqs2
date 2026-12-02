@@ -1064,7 +1064,7 @@ size_t MMseqsNode::writeExchangeTable(int fd, const std::string &fileName, const
         }
     }
     table.insert(table.end(), tail.begin(), tail.end());
-    FileUtil::pwriteAll(fd, fileName.c_str(), (const char *) table.data(), table.size() * sizeof(size_t), tableOffset);
+    S3Client::write(fd, fileName.c_str(), (const char *) table.data(), table.size() * sizeof(size_t), tableOffset);
     return tableOffset + table.size() * sizeof(size_t);
 }
 

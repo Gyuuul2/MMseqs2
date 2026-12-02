@@ -18,12 +18,13 @@ public:
     }
     static void init(const std::string &uri, const std::string &stagingDirectory, int threads);
 
-    // a staging file in stagingDirectory, deleted at once; a segment goes up when its bytes are written or holes
+    // one staging file per segment in stagingDirectory, deleted at once; a segment goes up when its bytes are written or holes
     static FILE *createUpload(const std::string &fileName);
     static bool isUpload(int fd);
     // segment 0 and a partly written segment of each open upload
     static size_t getMaxStagingSize();
-    static void addWritten(int fd, size_t offset, size_t size);
+    // pwrite to fd, or to the staging files of an upload
+    static void write(int fd, const char *fileName, const char *data, size_t size, size_t offset);
     static void addHole(int fd, size_t offset, size_t size);
     // uploads the other segments and closes the file
     static void finishUpload(FILE *file);

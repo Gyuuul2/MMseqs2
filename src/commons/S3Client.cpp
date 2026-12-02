@@ -74,10 +74,18 @@ struct Upload {
     std::vector<size_t> coveredBytes;
     std::vector<size_t> holeBytes;
     std::vector<char> isUploaded;
-    size_t writtenEnd;
+    // -1 before the first write and after the PUT, segment 0 is in the staging file
+    std::vector<int> segmentFds;
+    std::vector<size_t> writtenEnds;
 };
 static std::map<int, Upload> uploads;
 static std::mutex uploadMutex;
+
+struct StagedSegment {
+    size_t segment;
+    int fd;
+    size_t dataSize;
+};
 
 static size_t putBytes = 0;
 static size_t putRequests = 0;
@@ -87,6 +95,7 @@ static size_t deletedObjects = 0;
 static size_t deleteRequests = 0;
 static size_t retries = 0;
 static size_t throttledRetries = 0;
+static std::string lastRetryError;
 static size_t credentialRefreshes = 0;
 
 static std::string toHex(const std::string &data) {
@@ -336,7 +345,7 @@ static void releaseHandle(CURL *curl) {
 }
 
 struct Request {
-    Request(const char *method, const std::string &key) : method(method), key(key), upload(NULL), uploadFd(-1), uploadOffset(0), uploadSize(0), uploadDataSize(0), download(NULL), downloadSize(0) {}
+    Request(const char *method, const std::string &key) : method(method), key(key), upload(NULL), uploadFd(-1), uploadSize(0), uploadDataSize(0), download(NULL), downloadSize(0) {}
     const char *method;
     std::string key;
     std::string query;
@@ -344,7 +353,6 @@ struct Request {
     // a POST body from memory or a PUT body from a file
     const char *upload;
     int uploadFd;
-    size_t uploadOffset;
     size_t uploadSize;
     // the PUT bytes past it are holes, which may lie past the end of the file
     size_t uploadDataSize;
@@ -388,17 +396,17 @@ static size_t onUpload(char *buffer, size_t size, size_t count, void *pointer) {
     const Request &request = *transfer.request;
     size_t bytes = std::min(size * count, request.uploadSize - transfer.sent);
     for (size_t done = 0; done < bytes;) {
-        ssize_t readSize = pread(request.uploadFd, buffer + done, bytes - done, request.uploadOffset + transfer.sent + done);
-        if (readSize < 0 && errno == EINTR) {
-            continue;
-        }
-        if (readSize == 0 && transfer.sent + done >= request.uploadDataSize) {
+        if (transfer.sent + done >= request.uploadDataSize) {
             memset(buffer + done, 0, bytes - done);
             break;
         }
+        ssize_t readSize = pread(request.uploadFd, buffer + done, bytes - done, transfer.sent + done);
+        if (readSize < 0 && errno == EINTR) {
+            continue;
+        }
         if (readSize <= 0) {
             transfer.readError = (readSize < 0) ? errno : -1;
-            transfer.readErrorOffset = request.uploadOffset + transfer.sent + done;
+            transfer.readErrorOffset = transfer.sent + done;
             return CURL_READFUNC_ABORT;
         }
         done += readSize;
@@ -527,6 +535,10 @@ static long perform(const Request &request, std::string &body, bool mayFail) {
         if (baseMilliseconds > 50) {
             __sync_fetch_and_add(&throttledRetries, 1);
         }
+        {
+            std::lock_guard<std::mutex> lock(handleMutex);
+            lastRetryError = std::string(request.method) + ": " + error;
+        }
         if (attempts == 10) {
             Debug(Debug::WARNING) << "Retrying " << request.method << " " << getObjectUri(request.key) << " after " << attempts << " attempts: " << error << "\n";
         }
@@ -539,7 +551,6 @@ static void putSegment(int fd, const std::string &stagingName, const std::string
     Request request("PUT", getSegmentKey(objectPath, segment));
     request.uploadFd = fd;
     request.uploadName = stagingName;
-    request.uploadOffset = segment * S3Client::SEGMENT_SIZE;
     request.uploadSize = size;
     request.uploadDataSize = dataSize;
     std::string body;
@@ -624,8 +635,11 @@ void S3Client::init(const std::string &uri, const std::string &directory, int th
     removeObjects(std::vector<std::string>(1, check.key));
 }
 
-FILE *S3Client::createUpload(const std::string &fileName) {
-    std::string stagingName = stagingDirectory + "/" + FileUtil::baseName(fileName) + ".upload";
+static std::string getSegmentStagingName(const std::string &stagingName, size_t segment) {
+    return (segment == 0) ? stagingName : stagingName + "." + SSTR(segment);
+}
+
+static int createStagingFile(const std::string &stagingName, const std::string &fileName) {
     // left by a killed run
     unlink(stagingName.c_str());
     int fd = open(stagingName.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
@@ -634,6 +648,22 @@ FILE *S3Client::createUpload(const std::string &fileName) {
         Debug(Debug::ERROR) << "Cannot create " << stagingName << " to upload " << fileName << ": " << strerror(error) << "\n";
         EXIT(EXIT_FAILURE);
     }
+    return fd;
+}
+
+static void resizeSegments(Upload &upload, size_t segmentCount) {
+    if (upload.coveredBytes.size() < segmentCount) {
+        upload.coveredBytes.resize(segmentCount, 0);
+        upload.holeBytes.resize(segmentCount, 0);
+        upload.isUploaded.resize(segmentCount, 0);
+        upload.segmentFds.resize(segmentCount, -1);
+        upload.writtenEnds.resize(segmentCount, 0);
+    }
+}
+
+FILE *S3Client::createUpload(const std::string &fileName) {
+    std::string stagingName = stagingDirectory + "/" + FileUtil::baseName(fileName) + ".upload";
+    int fd = createStagingFile(stagingName, fileName);
     FILE *file = fdopen(fd, "w+");
     if (file == NULL) {
         Debug(Debug::ERROR) << "Cannot open " << stagingName << "\n";
@@ -643,7 +673,8 @@ FILE *S3Client::createUpload(const std::string &fileName) {
     Upload &upload = uploads[fd];
     upload.objectPath = getObjectPath(fileName);
     upload.stagingName = stagingName;
-    upload.writtenEnd = 0;
+    resizeSegments(upload, 1);
+    upload.segmentFds[0] = fd;
     return file;
 }
 
@@ -665,10 +696,9 @@ static void addCovered(int fd, size_t offset, size_t size, bool isHole) {
         return;
     }
     const size_t segmentSize = S3Client::SEGMENT_SIZE;
-    std::vector<size_t> fullSegments;
+    std::vector<StagedSegment> fullSegments;
     std::string objectPath;
     std::string stagingName;
-    size_t writtenEnd;
     {
         std::lock_guard<std::mutex> lock(uploadMutex);
         std::map<int, Upload>::iterator it = uploads.find(fd);
@@ -676,21 +706,21 @@ static void addCovered(int fd, size_t offset, size_t size, bool isHole) {
             return;
         }
         Upload &upload = it->second;
-        upload.writtenEnd = isHole ? upload.writtenEnd : std::max(upload.writtenEnd, offset + size);
         size_t lastSegment = (offset + size - 1) / segmentSize;
-        if (upload.coveredBytes.size() <= lastSegment) {
-            upload.coveredBytes.resize(lastSegment + 1, 0);
-            upload.holeBytes.resize(lastSegment + 1, 0);
-            upload.isUploaded.resize(lastSegment + 1, 0);
-        }
+        resizeSegments(upload, lastSegment + 1);
         for (size_t segment = offset / segmentSize; segment <= lastSegment; segment++) {
-            size_t bytes = std::min(offset + size, (segment + 1) * segmentSize) - std::max(offset, segment * segmentSize);
+            size_t segmentStart = segment * segmentSize;
+            size_t end = std::min(offset + size, segmentStart + segmentSize) - segmentStart;
+            size_t bytes = end - (std::max(offset, segmentStart) - segmentStart);
             upload.coveredBytes[segment] += bytes;
             upload.holeBytes[segment] += isHole ? bytes : 0;
+            upload.writtenEnds[segment] = isHole ? upload.writtenEnds[segment] : std::max(upload.writtenEnds[segment], end);
             // segment 0 holds the header, which may be written again
             if (segment > 0 && upload.coveredBytes[segment] == segmentSize && upload.holeBytes[segment] < segmentSize && upload.isUploaded[segment] == 0) {
                 upload.isUploaded[segment] = 1;
-                fullSegments.push_back(segment);
+                StagedSegment full = { segment, upload.segmentFds[segment], upload.writtenEnds[segment] };
+                fullSegments.push_back(full);
+                upload.segmentFds[segment] = -1;
             }
         }
         if (fullSegments.empty()) {
@@ -698,16 +728,44 @@ static void addCovered(int fd, size_t offset, size_t size, bool isHole) {
         }
         objectPath = upload.objectPath;
         stagingName = upload.stagingName;
-        writtenEnd = upload.writtenEnd;
     }
     for (size_t i = 0; i < fullSegments.size(); i++) {
-        size_t segmentStart = fullSegments[i] * segmentSize;
-        putSegment(fd, stagingName, objectPath, fullSegments[i], segmentSize, std::min(segmentSize, std::max(writtenEnd, segmentStart) - segmentStart));
-        FileUtil::punchHole(fd, stagingName, fullSegments[i] * segmentSize, segmentSize);
+        std::string segmentStagingName = getSegmentStagingName(stagingName, fullSegments[i].segment);
+        putSegment(fullSegments[i].fd, segmentStagingName, objectPath, fullSegments[i].segment, segmentSize, fullSegments[i].dataSize);
+        close(fullSegments[i].fd);
     }
 }
 
-void S3Client::addWritten(int fd, size_t offset, size_t size) {
+void S3Client::write(int fd, const char *fileName, const char *data, size_t size, size_t offset) {
+    std::vector<int> segmentFds;
+    std::string stagingName;
+    if (enabled && size > 0) {
+        std::lock_guard<std::mutex> lock(uploadMutex);
+        std::map<int, Upload>::iterator it = uploads.find(fd);
+        if (it != uploads.end()) {
+            Upload &upload = it->second;
+            size_t lastSegment = (offset + size - 1) / SEGMENT_SIZE;
+            resizeSegments(upload, lastSegment + 1);
+            for (size_t segment = offset / SEGMENT_SIZE; segment <= lastSegment; segment++) {
+                if (upload.segmentFds[segment] < 0) {
+                    upload.segmentFds[segment] = createStagingFile(getSegmentStagingName(upload.stagingName, segment), fileName);
+                }
+                segmentFds.push_back(upload.segmentFds[segment]);
+            }
+            stagingName = upload.stagingName;
+        }
+    }
+    if (segmentFds.empty()) {
+        FileUtil::pwriteAll(fd, fileName, data, size, offset);
+        return;
+    }
+    for (size_t done = 0, i = 0; done < size; i++) {
+        size_t segment = (offset + done) / SEGMENT_SIZE;
+        size_t segmentOffset = offset + done - segment * SEGMENT_SIZE;
+        size_t bytes = std::min(size - done, SEGMENT_SIZE - segmentOffset);
+        FileUtil::pwriteAll(segmentFds[i], getSegmentStagingName(stagingName, segment).c_str(), data + done, bytes, segmentOffset);
+        done += bytes;
+    }
     addCovered(fd, offset, size, false);
 }
 
@@ -731,9 +789,15 @@ void S3Client::finishUpload(FILE *file) {
         EXIT(EXIT_FAILURE);
     }
     size_t fileSize = st.st_size;
+    for (size_t segment = 1; segment < upload.writtenEnds.size(); segment++) {
+        if (upload.writtenEnds[segment] > 0) {
+            fileSize = std::max(fileSize, segment * SEGMENT_SIZE + upload.writtenEnds[segment]);
+        }
+    }
     size_t segmentCount = (fileSize + SEGMENT_SIZE - 1) / SEGMENT_SIZE;
-    upload.holeBytes.resize(std::max(upload.holeBytes.size(), segmentCount), 0);
-    upload.isUploaded.resize(std::max(upload.isUploaded.size(), segmentCount), 0);
+    resizeSegments(upload, segmentCount);
+    // the header and the size set with ftruncate are only in the staging file
+    upload.writtenEnds[0] = st.st_size;
     std::vector<size_t> segments;
     for (size_t segment = 0; segment < segmentCount; segment++) {
         if (upload.isUploaded[segment] == 0 && upload.holeBytes[segment] < std::min(SEGMENT_SIZE, fileSize - segment * SEGMENT_SIZE)) {
@@ -744,7 +808,12 @@ void S3Client::finishUpload(FILE *file) {
 #pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
     for (size_t i = 0; i < segments.size(); i++) {
         size_t size = std::min(SEGMENT_SIZE, fileSize - segments[i] * SEGMENT_SIZE);
-        putSegment(fd, upload.stagingName, upload.objectPath, segments[i], size, size);
+        putSegment(upload.segmentFds[segments[i]], getSegmentStagingName(upload.stagingName, segments[i]), upload.objectPath, segments[i], size, upload.writtenEnds[segments[i]]);
+    }
+    for (size_t segment = 1; segment < upload.segmentFds.size(); segment++) {
+        if (upload.segmentFds[segment] >= 0) {
+            close(upload.segmentFds[segment]);
+        }
     }
     if (fclose(file) != 0) {
         int error = errno;
@@ -859,18 +928,21 @@ void S3Client::startPhase(const std::string &nextPhase) {
     static std::string phase;
     static Timer timer;
     size_t connections;
+    std::string retryError;
     {
         std::lock_guard<std::mutex> lock(handleMutex);
         connections = maxHandlesInUse;
         maxHandlesInUse = handlesInUse;
+        retryError = lastRetryError.empty() ? "" : ", last " + lastRetryError;
+        lastRetryError.clear();
     }
     char line[512];
-    snprintf(line, sizeof(line), "PUT %zu bytes in %zu requests, GET %zu bytes in %zu requests, deleted %zu objects in %zu requests, %zu retries (%zu throttled), "
+    snprintf(line, sizeof(line), "PUT %zu bytes in %zu requests, GET %zu bytes in %zu requests, deleted %zu objects in %zu requests, %zu retries (%zu throttled%s), "
              "%zu credential refreshes, at most %zu connections at once, %.3f s",
              __atomic_exchange_n(&putBytes, 0, __ATOMIC_RELAXED), __atomic_exchange_n(&putRequests, 0, __ATOMIC_RELAXED),
              __atomic_exchange_n(&getBytes, 0, __ATOMIC_RELAXED), __atomic_exchange_n(&getRequests, 0, __ATOMIC_RELAXED),
              __atomic_exchange_n(&deletedObjects, 0, __ATOMIC_RELAXED), __atomic_exchange_n(&deleteRequests, 0, __ATOMIC_RELAXED),
-             __atomic_exchange_n(&retries, 0, __ATOMIC_RELAXED), __atomic_exchange_n(&throttledRetries, 0, __ATOMIC_RELAXED),
+             __atomic_exchange_n(&retries, 0, __ATOMIC_RELAXED), __atomic_exchange_n(&throttledRetries, 0, __ATOMIC_RELAXED), retryError.c_str(),
              __atomic_exchange_n(&credentialRefreshes, 0, __ATOMIC_RELAXED), connections, timer.getTimediff());
     if (phase.empty() == false) {
         std::string values;
@@ -895,7 +967,9 @@ bool S3Client::isUpload(int) {
     return false;
 }
 
-void S3Client::addWritten(int, size_t, size_t) {}
+void S3Client::write(int fd, const char *fileName, const char *data, size_t size, size_t offset) {
+    FileUtil::pwriteAll(fd, fileName, data, size, offset);
+}
 
 void S3Client::addHole(int, size_t, size_t) {}
 

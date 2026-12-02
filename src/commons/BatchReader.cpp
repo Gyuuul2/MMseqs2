@@ -572,8 +572,7 @@ void BatchWriter::writeBuffers(char *joinedWrites) {
                 writeData = joined;
             }
             if (isDirect == false) {
-                FileUtil::pwriteAll(firstRequest.fd, firstRequest.fileName, writeData, joinedSize, firstRequest.fileOffset);
-                S3Client::addWritten(firstRequest.fd, firstRequest.fileOffset, joinedSize);
+                S3Client::write(firstRequest.fd, firstRequest.fileName, writeData, joinedSize, firstRequest.fileOffset);
                 continue;
             }
             // whole pages with O_DIRECT, through the page cache from the first failure on
@@ -595,7 +594,6 @@ void BatchWriter::writeBuffers(char *joinedWrites) {
             }
             FileUtil::pwriteAll(firstRequest.fd, firstRequest.fileName, writeData, directStart - firstRequest.fileOffset, firstRequest.fileOffset);
             FileUtil::pwriteAll(firstRequest.fd, firstRequest.fileName, writeData + (directEnd - firstRequest.fileOffset), end - directEnd, directEnd);
-            S3Client::addWritten(firstRequest.fd, firstRequest.fileOffset, joinedSize);
         }
         writeRequests.clear();
         lock.lock();
