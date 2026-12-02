@@ -2010,7 +2010,7 @@ static void kmermatcherWithoutDiagonalInner(Parameters &par, DBReader<DBKeyType>
     for (size_t split = 0; countTable.empty() == false && splits > 1 && split < hashRanges.size(); split++) {
         Debug(Debug::INFO) << "Fill count table for " << (split + 1) << " split\n";
         doComputationWithoutDiagonal<KmerPositionType, T, includeAdjacency, L>(totalKmersPerSplit, hashRanges[split].first, hashRanges[split].second,
-                                                                              "COUNT_TABLE", ComputationPhase::SetupCountTable, seqDbr, par, subMat, countTable.data(),
+                                                                              std::string(), ComputationPhase::SetupCountTable, seqDbr, par, subMat, countTable.data(),
                                                                               kmerCount, groupRepSeqs, groupRepSeqCount);
     }
     for (size_t split = 0; split < hashRanges.size(); split++) {

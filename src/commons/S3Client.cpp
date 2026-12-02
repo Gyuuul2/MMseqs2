@@ -3,6 +3,7 @@
 
 #include "S3Client.h"
 #include "Debug.h"
+#include "FastSort.h"
 #include "FileUtil.h"
 #include "MMseqsNode.h"
 #include "Timer.h"
@@ -11,14 +12,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <map>
 #include <mutex>
-#include <thread>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -124,7 +123,7 @@ static std::string md5Base64(const std::string &data) {
 // SigV4 with the headers sorted by name, which hold host, x-amz-date and x-amz-content-sha256
 static std::string getAuthorization(const std::string &method, const std::string &path, const std::string &query, std::vector<std::pair<std::string, std::string> > headers,
                                     const Credentials &used) {
-    std::sort(headers.begin(), headers.end());
+    SORT_SERIAL(headers.begin(), headers.end());
     std::string canonicalHeaders;
     std::string signedHeaders;
     std::string amzDate;
@@ -504,7 +503,7 @@ static long perform(const Request &request, std::string &body, bool mayFail) {
             Debug(Debug::WARNING) << "Retrying " << request.method << " " << getObjectUri(request.key) << " after " << attempts << " attempts: " << error << "\n";
         }
         unsigned long maxMilliseconds = std::min(20000UL, static_cast<unsigned long>(baseMilliseconds) << std::min(attempts - 1, 10u));
-        std::this_thread::sleep_for(std::chrono::milliseconds(rand_r(&seed) % (maxMilliseconds + 1)));
+        usleep((rand_r(&seed) % (maxMilliseconds + 1)) * 1000);
     }
 }
 

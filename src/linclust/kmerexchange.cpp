@@ -24,7 +24,6 @@
 #include <functional>
 #include <algorithm>
 #include <map>
-#include <memory>
 
 #ifdef OPENMP
 #include <omp.h>
@@ -73,7 +72,7 @@ static void addFinishedItems(const Parameters &par, std::string &progress, size_
     MMseqsNode::publishRunFile(par.db2 + ".progress." + SSTR(MMseqsNode::rank), progress);
 }
 
-static void releaseFileGroups(const Parameters &par, std::vector<std::string> prefixes, std::vector<std::vector<size_t> > groupItems) {
+static void releaseFileGroups(const Parameters &par, const std::vector<std::string> &prefixes, const std::vector<std::vector<size_t> > &groupItems) {
     std::vector<std::vector<char> > isReleased(prefixes.size());
     size_t groupsLeft = 0;
     for (size_t kind = 0; kind < prefixes.size(); kind++) {
@@ -164,7 +163,7 @@ struct KmerExchange {
     unsigned int globalIdBits;
     // nucleotide ids carry the strands below them
     unsigned int strandBits;
-    // with k-mer diagonals ids carry the k-mer position below the strands and pairs count their k-mer copies below the strand
+    // with k-mer diagonals: k-mer position of ids below the strands, k-mer count of pairs below the strand
     unsigned int posBits;
     unsigned int diagonalBits;
     unsigned int countBits;
@@ -334,8 +333,6 @@ static size_t addKeySplits(const Parameters &par, DBReader<DBKeyType> &seqDbr, c
     keySplitOffsets.push_back(to);
     return maxKmers;
 }
-
-enum { TASK_DONE, TASK_OUTPUT_FULL, TASK_GROUP_TOO_BIG };
 
 struct CoverCheck {
     float covThr;
@@ -616,6 +613,11 @@ struct BackgroundRemoval {
         }
     }
 
+    void addFinished(size_t kind, size_t group) {
+        std::lock_guard<std::mutex> lock(mutex);
+        finished.emplace_back(kind, group);
+    }
+
     std::vector<std::pair<size_t, size_t> > takeFinished() {
         std::lock_guard<std::mutex> lock(mutex);
         std::vector<std::pair<size_t, size_t> > taken;
@@ -629,6 +631,14 @@ struct BackgroundRemoval {
     std::mutex mutex;
     std::condition_variable condition;
     std::thread worker;
+};
+
+struct ComparePartitionBySize {
+    const size_t *sizes;
+    explicit ComparePartitionBySize(const size_t *sizes) : sizes(sizes) {}
+    bool operator()(size_t first, size_t second) const {
+        return sizes[first] > sizes[second] || (sizes[first] == sizes[second] && first < second);
+    }
 };
 
 struct PieceCount {
@@ -892,7 +902,7 @@ static std::vector<std::vector<PrefExchangeFile> > getPrefExchangeGroups(const s
 static bool hasLocalRoom(const KeySplitPref &pref, size_t size, size_t reservedSize) {
     const LocalExchange &local = pref.localExchange;
     const SequenceCopy &copy = pref.sequenceCopy;
-    size_t freeSize = FileUtil::getFreeSpace(local.directory.c_str());
+    size_t freeSize = FileUtil::getAvailableSpace(local.directory.c_str());
     size_t copyShare = 0;
     if (copy.isCopying) {
         copyShare = copy.fds.empty() ? freeSize / (2 * local.nodes) + local.heldSize / 2 : copy.maxSize - std::min(copy.maxSize, copy.size);
@@ -1062,8 +1072,7 @@ static void finishPrefExchangeGroup(BackgroundRemoval &punches, KeySplitPref &pr
     punches.run([&punches, closed, local, kind, group]() mutable {
         closePrefExchangeFiles(closed);
         local.close();
-        std::lock_guard<std::mutex> lock(punches.mutex);
-        punches.finished.emplace_back(kind, group);
+        punches.addFinished(kind, group);
     });
 }
 
@@ -1371,7 +1380,7 @@ static const KeySplitKmers &getKeySplitKmers(Parameters &par, DBReader<DBKeyType
     bool isWritingCopy = copyState == NOT_COPIED_YET && (keptCapacity > 0 || pref.isKeeping == false) && copy.isCopying;
     if (isWritingCopy && copy.fds.empty()) {
         std::string problem = MMseqsNode::getLocalTmpProblem(par);
-        size_t freeSize = FileUtil::getFreeSpace(par.localTmp.c_str());
+        size_t freeSize = FileUtil::getAvailableSpace(par.localTmp.c_str());
         if (problem.empty() && freeSize == SIZE_MAX) {
             problem = "its free space is unknown";
         }
@@ -2157,22 +2166,22 @@ static size_t getSpillReserve(const KmerExchange &exchange, const KeySplitPref &
 }
 
 static void storeNeededGroups(const Parameters &par, const KmerExchange &exchange, KeySplitPref &pref, NeededGroups &needed, const KeySplit &keySplit,
-                              const PackedKmerPosition *kmers, NeededGroupLists &groups, const std::vector<size_t> &neededBits, bool isPass3, BatchWriter &batchWriter) {
+                              const PackedKmerPosition *kmers, NeededGroupLists &groups, const std::vector<size_t> &neededBits, bool isWritingPairs, BatchWriter &batchWriter) {
     std::vector<size_t> rowOffsets(pref.hashRangeCount + 1, 0);
     for (size_t hashRange = 0; hashRange < pref.hashRangeCount; hashRange++) {
         rowOffsets[hashRange + 1] = rowOffsets[hashRange] + (neededBits[hashRange] + CHAR_BIT - 1) / CHAR_BIT;
     }
     size_t size = rowOffsets.back();
     NeededSpill &neededSpill = pref.spill;
-    if (isPass3 == false && pref.neededSize + size > pref.neededLimit && neededSpill.nodes > 0) {
-        size_t freeSize = FileUtil::getFreeSpace(neededSpill.directory.c_str());
+    if (isWritingPairs == false && pref.neededSize + size > pref.neededLimit && neededSpill.nodes > 0) {
+        size_t freeSize = FileUtil::getAvailableSpace(neededSpill.directory.c_str());
         if (freeSize == SIZE_MAX || 2 * size * neededSpill.nodes > freeSize) {
             MMseqsNode::reportUnusableLocalTmp("Cannot keep k-mer groups in --local-tmp " + neededSpill.directory + ": "
                                                + ((freeSize == SIZE_MAX) ? std::string("its free space is unknown") : "it has " + MMseqsNode::formatBytes(freeSize) + " free"));
             neededSpill.nodes = 0;
         }
     }
-    if (isPass3 == false && pref.neededSize + size > pref.neededLimit && neededSpill.nodes > 0) {
+    if (isWritingPairs == false && pref.neededSize + size > pref.neededLimit && neededSpill.nodes > 0) {
         bool isNewSpill = neededSpill.file == NULL;
         if (isNewSpill) {
             neededSpill.file = FileUtil::openAndDelete(neededSpill.name.c_str(), "w+");
@@ -2194,10 +2203,10 @@ static void storeNeededGroups(const Parameters &par, const KmerExchange &exchang
         });
         return;
     }
-    if (isPass3 == false && pref.neededSize + size > pref.neededLimit) {
+    if (isWritingPairs == false && pref.neededSize + size > pref.neededLimit) {
         return;
     }
-    pref.neededSize += isPass3 ? 0 : size;
+    pref.neededSize += isWritingPairs ? 0 : size;
     needed.rowOffsets.swap(rowOffsets);
     needed.dataSize = size + sizeof(uint64_t);
     needed.data = new(std::nothrow) char[needed.dataSize];
@@ -2219,13 +2228,13 @@ static std::string sendCandidates(Parameters &par, DBReader<DBKeyType> &seqDbr, 
     Debug::Progress progress(100);
     double sequenceWaitAtStart = seqDbr.getReadWaitSeconds();
     std::vector<PrefExchangeWriter> writers = createPrefExchangeWriters(par.db2 + ".candidates", pref.hashRangeGroups);
-    // a --local-tmp spill gets its own queue, the reserve is above 0 before the first spill only if one may come
+    // a --local-tmp spill, if one may come, gets its own write queue
     size_t spillWriterSize = (getSpillReserve(exchange, pref, 0, 0) > 0) ? exchange.writeBehindSize / 2 : 0;
     BatchWriter batchWriter(exchange.writeBehindSize - spillWriterSize, par.threads, fileno(writers[0].file));
-    std::unique_ptr<BatchWriter> spillWriter;
+    BatchWriter *spillWriter = NULL;
     if (spillWriterSize > 0) {
         int localTmpFd = open(pref.spill.directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        spillWriter.reset(new BatchWriter(spillWriterSize, par.threads, localTmpFd));
+        spillWriter = new BatchWriter(spillWriterSize, par.threads, localTmpFd);
         if (localTmpFd >= 0) {
             close(localTmpFd);
         }
@@ -2272,7 +2281,7 @@ static std::string sendCandidates(Parameters &par, DBReader<DBKeyType> &seqDbr, 
             writeKeySplitFlush(par, pref, writers, rowBits, pref.localExchange.nodes == 1, reservedSize, batchWriter, [&](size_t hashRange, KmerCodeWriter &writer) {
                 putCandidateRow(exchange, pref, keySplit, kmers, groups.get(hashRange), hashRange, &writer);
             });
-            storeNeededGroups(par, exchange, pref, pref.neededGroups[ownKeySplit], keySplit, kmers, groups, neededBits, false, spillWriter ? *spillWriter : batchWriter);
+            storeNeededGroups(par, exchange, pref, pref.neededGroups[ownKeySplit], keySplit, kmers, groups, neededBits, false, (spillWriter != NULL) ? *spillWriter : batchWriter);
             bool isExtractedAgain = pref.neededGroups[ownKeySplit].data == NULL && pref.neededGroups[ownKeySplit].spillOffset == SIZE_MAX;
             if (isExtractedAgain == false) {
                 punches.punch(markReads.requests);
@@ -2290,9 +2299,10 @@ static std::string sendCandidates(Parameters &par, DBReader<DBKeyType> &seqDbr, 
     seqDbr.releaseDataPages();
     batchWriter.waitWrites();
     double spillWaitSeconds = 0;
-    if (spillWriter) {
+    if (spillWriter != NULL) {
         spillWriter->waitWrites();
         spillWaitSeconds = spillWriter->getWaitSeconds();
+        delete spillWriter;
     }
     printPhaseSeconds("waiting for reads while sending shared k-mers", batchReader.getWaitSeconds() + seqDbr.getReadWaitSeconds() - sequenceWaitAtStart);
     printPhaseSeconds("waiting for writes while sending shared k-mers", batchWriter.getWaitSeconds() + spillWaitSeconds);
@@ -3139,8 +3149,7 @@ static void putPieceCounts(PartitionWriter &writer, size_t partition, size_t tar
     writer.pieces.insert(writer.pieces.end(), repCounts.begin(), repCounts.end());
 }
 
-// nucleotide targets carry the ORed strand masks of their pairs in the low bits of the gap,
-// with k-mer diagonals the diagonal and strand of most of their k-mers as in mergeKmerFilesAndOutput
+// low bits of the gap: ORed strand masks of nucleotide targets, or diagonal and strand of most k-mers as in mergeKmerFilesAndOutput
 template <typename Pair>
 static size_t writeTaskPartitions(const KeySplitPref &pref, DBReader<DBKeyType> &seqDbr, const KmerExchange &exchange, const KeySplit &keySplit,
                                   const PackedPairKeys &keys, const Pair *pairs, size_t pairCount, PartitionWriter &writer) {
@@ -3740,7 +3749,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
                         encodeEnd = findRepStart(pairs, encodeBegin, pairEnd, rep + 1, keys);
                     }
                 }
-                // tasks of about equal pairs start with a rep, std::unique moves pairs, so find all bounds first
+                // tasks start at a rep, find all bounds before std::unique moves pairs
                 std::vector<size_t> taskOffsets(1, encodeBegin);
                 std::vector<DBKeyType> taskEndReps;
                 for (size_t task = 1; task < TASKS_PER_THREAD * par.threads && encodeBegin < encodeEnd; task++) {
@@ -4020,7 +4029,7 @@ static std::string writeSizeClasses(const Parameters &par, const KmerExchange &e
         for (size_t partition = 0; partition < passPartitions; partition++) {
             partitionOrder[partition] = partition;
         }
-        std::stable_sort(partitionOrder.begin(), partitionOrder.end(), [&](size_t first, size_t second) { return partitionSizes[passFirst + first] > partitionSizes[passFirst + second]; });
+        SORT_SERIAL(partitionOrder.begin(), partitionOrder.end(), ComparePartitionBySize(partitionSizes.data() + passFirst));
         std::vector<size_t> partitionPrefSizes(passPartitions, 0);
         std::vector<size_t> partitionCosts(passPartitions, 0);
         std::vector<size_t> splitOffsets(passPartitions * (targetSplitCount + 1));
@@ -4141,7 +4150,7 @@ static void printStep(const KmerExchange &exchange, size_t step, const std::stri
 
 template <typename T, bool includeAdjacency, typename L>
 static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatrix *subMat, const KmerExchange &exchange, MMseqsNode::WorkQueue &sendQueue,
-                                  size_t totalKmerCount, size_t minPassLimit, size_t receiverKmerSize, size_t localNodes, std::string values) {
+                                  size_t totalKmerCount, size_t minPassLimit, size_t receiverKmerSize, size_t localNodes, std::string &values) {
     KeySplitPref pref;
     size_t nodeCount = MMseqsNode::count;
     size_t hashRangePasses = std::max((size_t) 1, (totalKmerCount * receiverKmerSize / nodeCount + minPassLimit - 1) / minPassLimit);

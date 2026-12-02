@@ -21,7 +21,6 @@
 #endif
 
 #ifdef HAVE_IO_URING
-#include <fcntl.h>
 #include <linux/io_uring.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>

@@ -301,7 +301,7 @@ public:
 
     SetCoverLargeSetFiles(const std::string &prefix, size_t memoryLimit)
         : prefix(prefix), memoryBudget(std::max(65 * sizeof(DBKeyType), getSetCoverReadSize(memoryLimit))),
-          nextFile(0), writtenSize(0) {}
+          nextFile(0), writtenSize(0), totalRunWords(0) {}
 
     template <typename Reps, typename IsFree, typename Word>
     void appendStep(const Reps &reps, const std::vector<size_t> &setReps, const std::vector<size_t> &setSizes, size_t paddedDbSize, IsFree isFree, Word word) {
@@ -437,12 +437,13 @@ public:
 
 private:
     struct Run {
+        Run() : words(0), position(0), bufferStart(0), reader(NULL) {}
         std::string path;
-        size_t words = 0;
-        size_t position = 0;
-        size_t bufferStart = 0;
+        size_t words;
+        size_t position;
+        size_t bufferStart;
         std::vector<DBKeyType> buffer;
-        FILE *reader = NULL;
+        FILE *reader;
         std::list<size_t>::iterator openPosition;
     };
     struct Head {
@@ -452,7 +453,7 @@ private:
     };
     struct HeadLess {
         bool operator()(const Head &first, const Head &second) const {
-            return first.count == second.count ? first.repKey < second.repKey : first.count < second.count;
+            return isLargerSet(second.count, second.repKey, first.count, first.repKey);
         }
     };
     static bool isLargerSet(size_t firstCount, DBKeyType firstRep, size_t secondCount, DBKeyType secondRep) {
@@ -554,7 +555,7 @@ private:
     const size_t memoryBudget;
     size_t nextFile;
     size_t writtenSize;
-    size_t totalRunWords = 0;
+    size_t totalRunWords;
     std::vector<Run> runs;
     std::vector<size_t> freeRuns;
     std::list<size_t> openRuns;
@@ -1517,96 +1518,6 @@ static uint64_t addClassSizes(const std::vector<RepTargetsRecord> &records, size
     return sizeClasses;
 }
 
-struct PrefPassReader {
-    PrefPassReader(size_t memoryLimit, size_t sizeClassCount)
-        : parseSeconds(0), maxPrefilterBufferSize(std::max((size_t) 1, memoryLimit / PREFILTER_BUFFER_MEMORY_DIVISOR)), prefReadPos(0), passClasses((sizeClassCount > 1) ? ~0ULL : 1), endClass(0),
-          classSize(sizeClassCount, 0), isLoaded(false), bufferFetchSize(0), bufferAlignmentCells(0), isFilling(false), fillMaxAlignmentCells(0) {}
-
-    virtual ~PrefPassReader() {}
-
-    bool isReadStepNext() const {
-        return parse.prefRead == SIZE_MAX && isLoaded == false;
-    }
-
-    bool fillPrefilterBuffer(std::vector<RepTargetsRecord> &records, std::vector<DBKeyType> &targets, size_t maxReadSize, size_t maxBufferAlignmentCells, bool isOneStep) {
-        if (isFilling == false) {
-            startBuffer(records, targets);
-            bufferFetchSize = 0;
-            bufferAlignmentCells = 0;
-            fillMaxAlignmentCells = maxBufferAlignmentCells;
-            isFilling = true;
-        }
-        do {
-            if (parse.prefRead != SIZE_MAX) {
-                Timer parseTimer;
-                parseStep(records, targets, isOneStep);
-                parseSeconds += parseTimer.getTimediff();
-            } else if (isLoaded == false) {
-                readStep(records, targets, maxReadSize);
-            } else {
-                // order is total, an ordered buffer needs no sort
-                if (std::is_sorted(records.begin(), records.end(), RepTargetsRecord::compareByRep) == false) {
-                    SORT_PARALLEL(records.begin(), records.end(), RepTargetsRecord::compareByRep);
-                }
-                isFilling = false;
-                isLoaded = false;
-            }
-        } while (isFilling && isOneStep == false && isReadStepNext() == false);
-        return isFilling == false;
-    }
-
-    double parseSeconds;
-
-protected:
-    const size_t maxPrefilterBufferSize;
-    std::vector<PrefRead> prefReads;
-    size_t prefReadPos;
-    uint64_t passClasses;
-    size_t endClass;
-    std::vector<size_t> classSize;
-    bool isLoaded;
-    PrefReadParse parse;
-    size_t bufferFetchSize;
-    size_t bufferAlignmentCells;
-    bool isFilling;
-    size_t fillMaxAlignmentCells;
-
-    virtual void startBuffer(std::vector<RepTargetsRecord> &records, std::vector<DBKeyType> &targets) = 0;
-    virtual bool parseStep(std::vector<RepTargetsRecord> &records, std::vector<DBKeyType> &targets, bool isOneStep) = 0;
-    virtual void readStep(std::vector<RepTargetsRecord> &records, std::vector<DBKeyType> &targets, size_t maxReadSize) = 0;
-
-    size_t findPassPrefRead(size_t prefRead) {
-        while (prefRead < prefReads.size() && (prefReads[prefRead].sizeClasses & passClasses) == 0) {
-            prefRead++;
-        }
-        return prefRead;
-    }
-
-    bool startPass() {
-        if (endClass == 0) {
-            return false;
-        }
-        endClass--;
-        passClasses = 1ULL << endClass;
-        for (size_t passSize = classSize[endClass]; endClass > 0 && passSize + classSize[endClass - 1] < maxPrefilterBufferSize; passSize += classSize[endClass]) {
-            endClass--;
-            passClasses |= 1ULL << endClass;
-        }
-        prefReadPos = findPassPrefRead(0);
-        return true;
-    }
-
-    PrefRead takePrefRead() {
-        const PrefRead prefRead = prefReads[prefReadPos];
-        parse = PrefReadParse();
-        parse.prefRead = prefReadPos;
-        parse.firstEntry = prefRead.firstEntry;
-        parse.entryCount = prefRead.endEntry - prefRead.firstEntry;
-        prefReadPos = findPassPrefRead(prefReadPos + 1);
-        return prefRead;
-    }
-};
-
 struct PrefFile {
     size_t number;
     DBKeyType firstKey;
@@ -1637,10 +1548,12 @@ struct TargetSplitPiece {
     }
 };
 
-struct TargetSplitReader : PrefPassReader {
-    TargetSplitReader(Parameters &par, DBReader<DBKeyType> &seqDbr, const std::vector<PrefWindow> &windows, size_t maxRecordSize, size_t memoryLimit,
-                      size_t paddedDbSize, size_t sizeClassCount)
-        : PrefPassReader(memoryLimit, sizeClassCount), maxRecordSize(maxRecordSize), par(par), seqDbr(seqDbr), windows(windows),
+struct TargetSplitReader {
+    TargetSplitReader(const std::string &prefDb, int threads, bool isKmerDiagonal, DBReader<DBKeyType> &seqDbr, const std::vector<PrefWindow> &windows, size_t maxRecordSize,
+                      size_t memoryLimit, size_t paddedDbSize, size_t sizeClassCount)
+        : parseSeconds(0), maxRecordSize(maxRecordSize), maxPrefilterBufferSize(std::max((size_t) 1, memoryLimit / PREFILTER_BUFFER_MEMORY_DIVISOR)), prefReadPos(0),
+          passClasses((sizeClassCount > 1) ? ~0ULL : 1), endClass(0), classSize(sizeClassCount, 0), isLoaded(false), bufferFetchSize(0), bufferAlignmentCells(0), isFilling(false),
+          fillMaxAlignmentCells(0), prefDb(prefDb), threads(threads), isKmerDiagonal(isKmerDiagonal), seqDbr(seqDbr), windows(windows),
           targetSplitCount(targetSplitBlockOffsets.size() - 1), paddedDbSize(paddedDbSize), sizeClassCount(sizeClassCount),
           maxRecordTargetCount(std::min((size_t) UINT_MAX, std::max((size_t) 1, maxRecordSize / std::max(seqDbr.getMaxSeqLen() + 2, Util::getPageSize())))),
           windowPos(0), prefNode(SIZE_MAX), prefetchedRead(SIZE_MAX), partSize(0) {
@@ -1650,6 +1563,38 @@ struct TargetSplitReader : PrefPassReader {
             }
         }
         prefOffsets.resize(keySplitFirstKeys.size() - 1 + MMseqsNode::count * targetSplitCount);
+    }
+
+    bool isReadStepNext() const {
+        return parse.prefRead == SIZE_MAX && isLoaded == false;
+    }
+
+    bool fillPrefilterBuffer(std::vector<RepTargetsRecord> &records, std::vector<DBKeyType> &targets, size_t maxReadSize, size_t maxBufferAlignmentCells, bool isOneStep) {
+        if (isFilling == false) {
+            records.clear();
+            targets.clear();
+            bufferFetchSize = 0;
+            bufferAlignmentCells = 0;
+            fillMaxAlignmentCells = maxBufferAlignmentCells;
+            isFilling = true;
+        }
+        do {
+            if (parse.prefRead != SIZE_MAX) {
+                Timer parseTimer;
+                parsePrefRead(records, targets, isOneStep);
+                parseSeconds += parseTimer.getTimediff();
+            } else if (isLoaded == false) {
+                readStep(records, targets, maxReadSize);
+            } else {
+                // order is total, an ordered buffer needs no sort
+                if (std::is_sorted(records.begin(), records.end(), RepTargetsRecord::compareByRep) == false) {
+                    SORT_PARALLEL(records.begin(), records.end(), RepTargetsRecord::compareByRep);
+                }
+                isFilling = false;
+                isLoaded = false;
+            }
+        } while (isFilling && isOneStep == false && isReadStepNext() == false);
+        return isFilling == false;
     }
 
     void countSizeClasses() {
@@ -1672,10 +1617,25 @@ struct TargetSplitReader : PrefPassReader {
         closePrefDbs();
     }
 
+    double parseSeconds;
     const size_t maxRecordSize;
 
 private:
-    Parameters &par;
+    const size_t maxPrefilterBufferSize;
+    std::vector<PrefRead> prefReads;
+    size_t prefReadPos;
+    uint64_t passClasses;
+    size_t endClass;
+    std::vector<size_t> classSize;
+    bool isLoaded;
+    PrefReadParse parse;
+    size_t bufferFetchSize;
+    size_t bufferAlignmentCells;
+    bool isFilling;
+    size_t fillMaxAlignmentCells;
+    const std::string prefDb;
+    const int threads;
+    const bool isKmerDiagonal;
     DBReader<DBKeyType> &seqDbr;
     const std::vector<PrefWindow> &windows;
     const size_t targetSplitCount;
@@ -1696,13 +1656,35 @@ private:
     std::vector<size_t> partRecordOffsets;
     std::vector<TargetSplitPiece> partPieces;
 
-    void startBuffer(std::vector<RepTargetsRecord> &records, std::vector<DBKeyType> &targets) {
-        records.clear();
-        targets.clear();
+    size_t findPassPrefRead(size_t prefRead) {
+        while (prefRead < prefReads.size() && (prefReads[prefRead].sizeClasses & passClasses) == 0) {
+            prefRead++;
+        }
+        return prefRead;
     }
 
-    bool parseStep(std::vector<RepTargetsRecord> &records, std::vector<DBKeyType> &targets, bool isOneStep) {
-        return parsePrefRead(records, targets, isOneStep);
+    bool startPass() {
+        if (endClass == 0) {
+            return false;
+        }
+        endClass--;
+        passClasses = 1ULL << endClass;
+        for (size_t passSize = classSize[endClass]; endClass > 0 && passSize + classSize[endClass - 1] < maxPrefilterBufferSize; passSize += classSize[endClass]) {
+            endClass--;
+            passClasses |= 1ULL << endClass;
+        }
+        prefReadPos = findPassPrefRead(0);
+        return true;
+    }
+
+    PrefRead takePrefRead() {
+        const PrefRead prefRead = prefReads[prefReadPos];
+        parse = PrefReadParse();
+        parse.prefRead = prefReadPos;
+        parse.firstEntry = prefRead.firstEntry;
+        parse.entryCount = prefRead.endEntry - prefRead.firstEntry;
+        prefReadPos = findPassPrefRead(prefReadPos + 1);
+        return prefRead;
     }
 
     void readStep(std::vector<RepTargetsRecord> &records, std::vector<DBKeyType> &targets, size_t maxReadSize) {
@@ -1761,7 +1743,7 @@ private:
                 delete prefDbs[i];
             }
             std::string file = SSTR(prefFiles[i].number);
-            prefDbs[i] = new DBReader<DBKeyType>((par.db2 + "." + file).c_str(), (par.db2 + ".index." + file).c_str(), par.threads,
+            prefDbs[i] = new DBReader<DBKeyType>((prefDb + "." + file).c_str(), (prefDb + ".index." + file).c_str(), threads,
                                                  DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_LINFINITY
                                                  | (S3Client::isEnabled() ? DBReader<DBKeyType>::USE_S3 : 0));
             prefDbs[i]->open(DBReader<DBKeyType>::NOSORT);
@@ -1789,7 +1771,7 @@ private:
             for (size_t i = 0; i < files.size(); i++) {
                 std::vector<uint64_t> &fileOffsets = prefOffsets[files[i].number];
                 if (fileOffsets.empty()) {
-                    std::string index = FileUtil::readFile(par.db2 + ".index." + SSTR(files[i].number));
+                    std::string index = FileUtil::readFile(prefDb + ".index." + SSTR(files[i].number));
                     fileOffsets.resize(index.size() / (2 * sizeof(uint64_t)));
                     for (size_t entry = 0; entry < fileOffsets.size(); entry++) {
                         memcpy(&fileOffsets[entry], index.data() + (2 * entry + 1) * sizeof(uint64_t), sizeof(uint64_t));
@@ -1872,7 +1854,7 @@ private:
             entryPartOffsets[entry - parse.firstEntry + 1] = entrySize;
         }
         // parts of about 1 / threads of the read
-        partSize = std::max((size_t) 1, parse.size / par.threads);
+        partSize = std::max((size_t) 1, parse.size / threads);
         for (size_t entry = 0; entry < parse.entryCount; entry++) {
             entryPartOffsets[entry + 1] = entryPartOffsets[entry] + entryPartOffsets[entry + 1] / partSize + 1;
         }
@@ -1935,8 +1917,8 @@ private:
         }
         size_t partCount = entryPartOffsets[entryCount];
         if (parse.nextEntry == 0) {
-            sumOffsets(partTargetOffsets.data(), partCount, par.threads);
-            sumOffsets(partRecordOffsets.data(), partCount, par.threads);
+            sumOffsets(partTargetOffsets.data(), partCount, threads);
+            sumOffsets(partRecordOffsets.data(), partCount, threads);
             parse.firstRecord = records.size();
             parse.firstTarget = targets.size();
             records.resize(parse.firstRecord + partRecordOffsets[partCount]);
@@ -1946,7 +1928,7 @@ private:
         size_t firstTarget = parse.firstTarget;
         // nucleotide targets carry the strand mask in the low bits, with k-mer diagonals the diagonal above it
         const bool isNucleotide = Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES);
-        const unsigned int targetShift = isNucleotide ? STRAND_BITS + ((par.diagonalMode == Parameters::DIAGONAL_MODE_KMER) ? getDiagonalBits(seqDbr.getMaxSeqLen()) : 0) : 0;
+        const unsigned int targetShift = isNucleotide ? STRAND_BITS + (isKmerDiagonal ? getDiagonalBits(seqDbr.getMaxSeqLen()) : 0) : 0;
         parse.nextEntry = forEachEntryChunk(parse.nextEntry, partCount, 1, isOneStep, [&](size_t begin, size_t end) {
             std::vector<TargetSplitPiece> pieces(prefDbs.size());
             size_t fetchSize = 0;
@@ -2065,7 +2047,7 @@ struct MemberAligners {
     }
 };
 
-// lane outsiders are among the first and last 3 by (-length difference, position)
+// members outside the SWIPE lanes are among the first and last 3 by (-length difference, position)
 struct ScalarMembers {
     size_t memberCount;
     std::vector<std::pair<int, size_t> > first;
@@ -2148,10 +2130,10 @@ struct AcceptedPairClustering {
     static const int STEP_WORKED = 1;
     static const int STEP_IDLE = 2;
 
-    AcceptedPairClustering(int threads, size_t dbSize, size_t memoryLimit, const DBReader<DBKeyType> &seqDbr, const std::vector<unsigned int> &pageAlignNodes, int mode,
+    AcceptedPairClustering(int threads, size_t dbSize, size_t memoryLimit, const DBReader<DBKeyType> &seqDbr, const std::vector<unsigned int> &pageAlignNodes, int clusteringMode,
                            size_t paddedDbSize, size_t sizeClassCount, const std::string &accepted, const std::string &assignedKeysLog, const std::string &clusteredLogPrefix,
                            const std::string &setCoverPrefix, const std::string &assignedBits, bool hasWriterThread)
-        : idleMicroseconds(10000), isDone(false), threads(threads), dbSize(dbSize), seqDbr(seqDbr), pageAlignNodes(pageAlignNodes), mode(mode), paddedDbSize(paddedDbSize),
+        : idleMicroseconds(10000), isDone(false), threads(threads), dbSize(dbSize), seqDbr(seqDbr), pageAlignNodes(pageAlignNodes), clusteringMode(clusteringMode), paddedDbSize(paddedDbSize),
           sizeClassCount(sizeClassCount), accepted(accepted), clusteredLogPrefix(clusteredLogPrefix), assignedBits(assignedBits),
           hasWriterThread(hasWriterThread), assignedWords((dbSize + 63) / 64), orderKeyEnd((sizeClassCount - 1) * paddedDbSize + dbSize),
           assigned(static_cast<uint64_t *>(mem_align(2 * 1024 * 1024, assignedWords * sizeof(uint64_t)))), threadAssignedKeys(threads),
@@ -2381,7 +2363,7 @@ struct AcceptedPairClustering {
         sumOffsets(repKeyOffsets.data(), repCount, threads);
         freePairSeconds += partTimer.getTimediff();
         partTimer.reset();
-        if (mode == Parameters::SET_COVER) {
+        if (clusteringMode == Parameters::SET_COVER) {
             // pieces of a rep from several align nodes form one set
             setReps.clear();
             setSizes.clear();
@@ -2869,9 +2851,10 @@ private:
     void addClusterPair(DBKeyType repKey, DBKeyType memberKey) {
         const ClusterPair pair = { repKey, memberKey };
         unsigned int pageNode = pageAlignNodes[repKey / ASSIGNED_PAGE_KEYS];
-        ClusteredLog &nodeFile = nodeClusteredLogs[(pageNode != UINT_MAX) ? pageNode : getKeyAlignNode(seqDbr, repKey)];
+        size_t node = (pageNode != UINT_MAX) ? pageNode : getKeyAlignNode(seqDbr, repKey);
+        ClusteredLog &nodeFile = nodeClusteredLogs[node];
         if (fwrite(&pair, sizeof(ClusterPair), 1, nodeFile.file) != 1) {
-            Debug(Debug::ERROR) << "Cannot write " << clusteredLogPrefix << "\n";
+            Debug(Debug::ERROR) << "Cannot write " << clusteredLogPrefix << "." << node << "\n";
             EXIT(EXIT_FAILURE);
         }
         nodeFile.bytes += sizeof(ClusterPair);
@@ -2882,7 +2865,7 @@ private:
     const size_t dbSize;
     const DBReader<DBKeyType> &seqDbr;
     const std::vector<unsigned int> &pageAlignNodes;
-    const int mode;
+    const int clusteringMode;
     const size_t paddedDbSize;
     const size_t sizeClassCount;
     const std::string accepted;
@@ -3198,7 +3181,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     blockCopyBufferSize = (isCopying && ioThreadCount > 0) ? maxServedBlockSize : 0;
     if (getReservedMemory(maxFetchSize) > memoryLimit) {
         Debug(Debug::ERROR) << "Not enough memory to align. Memory limit: " << memoryLimit << " bytes, the buffers besides the block cache need: " << getReservedMemory(maxFetchSize)
-                            << " bytes. Increase --split-memory-limit\n";
+                            << " bytes.\nRaise RAM size or --split-memory-limit.\n";
         EXIT(EXIT_FAILURE);
     }
     const size_t blockCacheSize = memoryLimit - getReservedMemory(maxFetchSize);
@@ -3287,10 +3270,10 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     }
     if (isAligningNode && blockCacheSize + localBlockSize < servedSequenceSize) {
         size_t cacheCapacity = std::max((size_t) 1, blockCacheSize + servedBlockCopy.maxBytes);
-        Debug(Debug::WARNING) << "Node " << rank << " holds " << MMseqsNode::formatBytes(servedSequenceSize) << " (" << servedSequenceSize << " bytes) of sequences, its block cache in memory has "
-                              << MMseqsNode::formatBytes(blockCacheSize) << " (" << blockCacheSize << " bytes) and --local-tmp holds " << MMseqsNode::formatBytes(localBlockSize) << " ("
-                              << localBlockSize << " bytes) of them, so the other sequences are read one at a time, which is slower. About "
-                              << (alignNodeCount * servedSequenceSize + cacheCapacity - 1) / cacheCapacity << " align nodes would hold them all; use more nodes or increase --split-memory-limit\n";
+        Debug(Debug::WARNING) << "Node " << rank << " holds " << MMseqsNode::formatBytes(servedSequenceSize) << " of sequences, its block cache in memory has "
+                              << MMseqsNode::formatBytes(blockCacheSize) << " and --local-tmp holds " << MMseqsNode::formatBytes(localBlockSize)
+                              << " of them, so the other sequences are read one at a time, which is slower. About "
+                              << (alignNodeCount * servedSequenceSize + cacheCapacity - 1) / cacheCapacity << " align nodes would hold them all; use more nodes or increase --split-memory-limit.\n";
     }
 
     // small first fetch, then doubling
@@ -3836,7 +3819,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     double fastReadEnd = 0;
     double nextRequestListing = 0;
     double nextServedListing = 0;
-    double nextGateRead = 0;
+    double nextAssignedKeysRead = 0;
     std::vector<std::string> requestNames;
     std::vector<std::string> servedNames;
     std::vector<size_t> listedServedFileCounts(nodes, 0);
@@ -3904,10 +3887,10 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         return served + "/" + SSTR(alignNode) + "." + SSTR(file);
     };
     MMseqsNode::WaitWarning waitWarning;
-    std::atomic<size_t> exportPassCount(0);
-    size_t seenExportPassCount = 0;
+    std::atomic<size_t> servePassCount(0);
+    size_t seenServePassCount = 0;
     time_t assignedKeysReadTime = 0;
-    bool isImportUrgent = false;
+    bool isReceiveUrgent = false;
     // under serviceMutex
     bool isReceiveDone = false;
     bool isServeDone = false;
@@ -4060,10 +4043,10 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
 
         bool isRequestProgressChanged = false;
         // request handed-off fetches while the master is close behind
-        bool isGated = false;
-        size_t gateRepKey = 0;
+        bool mustWaitForMaster = false;
+        size_t waitRepKey = 0;
         size_t nextAcceptedSize = 0;
-        while (isGated == false) {
+        while (mustWaitForMaster == false) {
             FetchedSequences *nextRequest = NULL;
             {
                 std::lock_guard<std::mutex> lock(serviceMutex);
@@ -4078,30 +4061,30 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             bool isLast = nextRequest->isLast;
             // fetch without records and pending pairs logs nothing, never waits
             bool canWait = isLast == false && (nextRequest->end > nextRequest->begin || nextRequest->pendingPairCount > 0);
-            // both values only grow, an old one gates longer
-            gateRepKey = std::min(nextRequest->firstPendingRepKey, getFirstRepKey(*nextRequest));
+            // both values only grow, an old one waits longer
+            waitRepKey = std::min(nextRequest->firstPendingRepKey, getFirstRepKey(*nextRequest));
             const auto isMasterBehind = [&]() {
-                return gateRepKey > __atomic_load_n(&clusteredOrderKey, __ATOMIC_RELAXED) && nextAcceptedSize >= __atomic_load_n(&clusteredAcceptedSize, __ATOMIC_RELAXED) + maxAheadSize;
+                return waitRepKey > __atomic_load_n(&clusteredOrderKey, __ATOMIC_RELAXED) && nextAcceptedSize >= __atomic_load_n(&clusteredAcceptedSize, __ATOMIC_RELAXED) + maxAheadSize;
             };
-            isGated = canWait && isMasterBehind();
-            if (isGated && serviceTimer.getTimediff() >= nextGateRead) {
+            mustWaitForMaster = canWait && isMasterBehind();
+            if (mustWaitForMaster && serviceTimer.getTimediff() >= nextAssignedKeysRead) {
                 std::unique_lock<std::mutex> assignedKeysLock(assignedKeysMutex, std::try_to_lock);
                 if (assignedKeysLock.owns_lock()) {
-                    nextGateRead = serviceTimer.getTimediff() + BATCH_READ_SECONDS / 2;
+                    nextAssignedKeysRead = serviceTimer.getTimediff() + BATCH_READ_SECONDS / 2;
                     readAssignedKeys();
-                    isGated = isMasterBehind();
+                    mustWaitForMaster = isMasterBehind();
                 } else {
                     busyGateReadCount++;
                 }
             }
             {
                 std::lock_guard<std::mutex> lock(serviceMutex);
-                isWaitingForMaster = isGated;
-                if (isGated == false) {
+                isWaitingForMaster = mustWaitForMaster;
+                if (mustWaitForMaster == false) {
                     handedOffFetches.pop_front();
                 }
             }
-            if (isGated == false) {
+            if (mustWaitForMaster == false) {
                 // keys of a node ascend, a request holds their gaps
                 SequenceRequest request;
                 request.sequences = nextRequest;
@@ -4342,14 +4325,14 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         {
             std::lock_guard<std::mutex> lock(serviceMutex);
             isReceiveDone = isLastRequested && ownRequests.empty() && requestedFetches.empty();
-            isImportUrgent = requestedFetches.empty() == false || isGated;
+            isReceiveUrgent = requestedFetches.empty() == false || mustWaitForMaster;
             isExchangeDone = isReceiveDone && isServeDone;
         }
         printStatus();
-        size_t exportPasses = exportPassCount;
-        if (hasWorked || isExchangeDone || exportPasses != seenExportPassCount || (requestedFetches.empty() && isGated == false && isLastRequested == false)) {
+        size_t servePasses = servePassCount;
+        if (hasWorked || isExchangeDone || servePasses != seenServePassCount || (requestedFetches.empty() && mustWaitForMaster == false && isLastRequested == false)) {
             waitWarning.reset();
-        } else if (requestedFetches.empty() && isGated) {
+        } else if (requestedFetches.empty() && mustWaitForMaster) {
             if (waitWarning.isDue()) {
                 std::unique_lock<std::mutex> assignedKeysLock(assignedKeysMutex, std::try_to_lock);
                 std::string inFlight = MMseqsNode::IoCall::describeOldest();
@@ -4359,13 +4342,13 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                     read = "read " + MMseqsNode::describeLog(assignedKeysInput) + ", ";
                     ahead = ", " + MMseqsNode::formatBytes(nextAcceptedSize - std::min(nextAcceptedSize, clusteredAcceptedSize)) + " ahead of the master";
                 }
-                waitWarning.check(assignedKeysLog + " (" + read + "this node is at order key " + SSTR(gateRepKey) + ahead + ", limit " + MMseqsNode::formatBytes(maxAheadSize)
+                waitWarning.check(assignedKeysLog + " (" + read + "this node is at order key " + SSTR(waitRepKey) + ahead + ", limit " + MMseqsNode::formatBytes(maxAheadSize)
                                   + (inFlight.empty() ? std::string() : "; slow file call: " + inFlight) + ")");
             }
         } else {
             waitWarning.check(requestedFetches.empty() == false ? served + " of other nodes" : requests + " of other nodes");
         }
-        seenExportPassCount = exportPasses;
+        seenServePassCount = servePasses;
         return hasWorked;
     };
 
@@ -4639,7 +4622,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             isServedProgressChanged = false;
         }
         if (hasWorked) {
-            exportPassCount++;
+            servePassCount++;
         }
         {
             std::lock_guard<std::mutex> lock(serviceMutex);
@@ -4770,9 +4753,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 polls = 0;
                 continue;
             }
-            // sleep 10 ms doubling to 20 ms if others may wait, 160 ms if a fetch waits, else 1.28 s
             std::unique_lock<std::mutex> lock(serviceMutex);
-            unsigned int maxShift = (alignNodeCount > 1 || (memberExchange != NULL && memberExchange->isServed() == false)) ? 1 : (isImportUrgent ? 4 : 7);
+            unsigned int maxShift = (alignNodeCount > 1 || (memberExchange != NULL && memberExchange->isServed() == false)) ? 1 : (isReceiveUrgent ? 4 : 7);
             unsigned int clusterSleep = (clustering != NULL && clustering->isDone == false) ? clustering->idleMicroseconds.load() : UINT_MAX;
             serviceCondition.wait_for(lock, std::chrono::microseconds(std::min(10000u << std::min(polls++, maxShift), clusterSleep)), [&]() { return ioWork != seenWork || (isPrefilterReader && isPrefilterWaited.load()); });
         }
@@ -4795,7 +4777,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         double masterWaited = 0;
         lock.lock();
         for (unsigned int polls = 0; fetched.isReady == false;) {
-            // later fetch at the gate is no wait for the master
+            // only the first handed-off fetch waits for the master
             bool waitsForMaster = isWaitingForMaster && handedOffFetches.empty() == false && handedOffFetches.front() == &fetched;
             double pollStart = waitTimer.getTimediff();
             uint64_t seenWork = ioWork;
@@ -5465,7 +5447,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 slicedConsumedBytes = 0;
                 slicedMemberPosition = 0;
                 slicedRepSeqLen = seqDbr.getSeqLen(acceptedPairs[0].repKey % paddedDbSize);
-                // first read finds the lane outsiders, failed pairs stop early
+                // first read finds the members outside the SWIPE lanes, failed pairs stop early
                 ScalarMembers scalarMembers;
                 bool needsCheck = isAssigned(acceptedPairs[0].repKey) == false && isAssigned(acceptedPairs[0].memberKey) == false;
                 lookupKeys.assign(1, acceptedPairs[0].memberKey);
@@ -5536,6 +5518,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 publishThread.join();
             }
             publishThread = std::thread(publishAccepted, getFirstUndoneRepKey(nextRepKey), std::move(acceptedWords));
+            acceptedWords.clear();
             publishedSize = acceptedSize;
             publishTime = startTimer.getTimediff();
             if (nextRepKey < orderKeyEnd) {
@@ -5619,7 +5602,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         }
         const int sourceClosed = close(blockSourceFds[i]);
         if (close(blockCopyFds[i]) != 0 || sourceClosed != 0) {
-            Debug(Debug::ERROR) << "Cannot copy " << servedBlockCopy.dataFiles[i] << " to " << (*servedBlockCopy.copies)[firstBlockCopy + i] << "\n";
+            Debug(Debug::ERROR) << "Cannot close " << servedBlockCopy.dataFiles[i] << " or its copy " << (*servedBlockCopy.copies)[firstBlockCopy + i] << "\n";
             EXIT(EXIT_FAILURE);
         }
     }
@@ -5684,23 +5667,18 @@ int align2clustLinfinity(Parameters &par) {
     // .partitions: key_splits line, target split blocks, key split first keys, first class file entries
     std::string partitionsData = FileUtil::readFile(par.db2 + ".partitions");
     char *partitionLine = Util::skipLine((char *) partitionsData.c_str());
-    for (; *partitionLine != '\n'; partitionLine += Util::skipWhitespace(partitionLine)) {
-        targetSplitBlockOffsets.push_back(Util::fast_atoi<size_t>(partitionLine));
-        partitionLine += Util::skipNoneWhitespace(partitionLine);
-    }
-    for (partitionLine++; *partitionLine != '\n'; partitionLine += Util::skipWhitespace(partitionLine)) {
-        keySplitFirstKeys.push_back(Util::fast_atoi<size_t>(partitionLine));
-        partitionLine += Util::skipNoneWhitespace(partitionLine);
-    }
-    for (partitionLine++; *partitionLine != '\n'; partitionLine += Util::skipWhitespace(partitionLine)) {
-        classFileFirstEntries.push_back(Util::fast_atoi<size_t>(partitionLine));
-        partitionLine += Util::skipNoneWhitespace(partitionLine);
+    std::vector<size_t> *partitionLists[] = { &targetSplitBlockOffsets, &keySplitFirstKeys, &classFileFirstEntries };
+    for (size_t list = 0; list < ARRAY_SIZE(partitionLists); list++, partitionLine++) {
+        for (; *partitionLine != '\n'; partitionLine += Util::skipWhitespace(partitionLine)) {
+            partitionLists[list]->push_back(Util::fast_atoi<size_t>(partitionLine));
+            partitionLine += Util::skipNoneWhitespace(partitionLine);
+        }
     }
 
     std::vector<PrefWindow> windows;
     uint128 totalAlignmentCells = 0;
     size_t totalPrefSize = 0;
-    for (char *line = partitionLine + 1; *line != '\0'; line = Util::skipLine(line)) {
+    for (char *line = partitionLine; *line != '\0'; line = Util::skipLine(line)) {
         const char *columns[5];
         Util::getWordsOfLine(line, columns, 5);
         size_t prefSize = Util::fast_atoi<size_t>(columns[2]);
@@ -5805,7 +5783,7 @@ int align2clustLinfinity(Parameters &par) {
             }
             size_t cluSize = cluFileRanges.empty() ? 0 : cluFileRanges[MMseqsNode::rank][0].second;
             // SIZE_MAX if statvfs failed
-            size_t freeSize = FileUtil::getFreeSpace(par.localTmp.c_str());
+            size_t freeSize = FileUtil::getAvailableSpace(par.localTmp.c_str());
             size_t localTmpSize = (freeSize == SIZE_MAX) ? 0 : freeSize;
             // master open sets and run files need what the copies leave
             struct stat localTmpStat, tmpStat;
@@ -5993,7 +5971,7 @@ int align2clustLinfinity(Parameters &par) {
     windows.resize(std::min(windows.size(), window + 1));
     MMseqsNode::addPhaseValue(phaseValues, "Candidate pair entries", SSTR(prefEntryCount) + ", read in " + SSTR(windows.size()) + " windows");
 
-    TargetSplitReader targetSplitReader(par, seqDbr, windows, maxRecordSize, memoryLimit, paddedDbSize, sizeClassCount);
+    TargetSplitReader targetSplitReader(par.db2, par.threads, par.diagonalMode == Parameters::DIAGONAL_MODE_KMER, seqDbr, windows, maxRecordSize, memoryLimit, paddedDbSize, sizeClassCount);
     if (sizeClassCount > 1) {
         targetSplitReader.countSizeClasses();
     }

@@ -6,18 +6,15 @@ fail() {
     exit 1
 }
 
-# true if none of the files exists
 notExists() {
-    for FILE in "$@"; do
-        [ -f "$FILE" ] && return 1
-    done
-    return 0
+    [ ! -f "$1" ]
 }
 
 notExistsBeforeRefinement() {
-    notExists "$@" || return 1
+    notExists "$1" || return 1
     [ "$LINCLUST_ITERATIONS" -ge 2 ] || return 0
-    notExists "${TMP_PATH}/clu_merged.dbtype" "${TMP_PATH}/input_rep.dbtype" "${TMP_PATH}/pref_rep.dbtype" "${TMP_PATH}/clu_rep.dbtype"
+    notExists "${TMP_PATH}/clu_merged.dbtype" && notExists "${TMP_PATH}/input_rep.dbtype" \
+        && notExists "${TMP_PATH}/pref_rep.dbtype" && notExists "${TMP_PATH}/clu_rep.dbtype"
 }
 
 # printf is a builtin and does not hit ARG_MAX
@@ -27,6 +24,11 @@ removeFiles() {
 
 removeClusterDb() {
     removeFiles "$1" "$1.dbtype" "$1.index" "$1.index."[0-9] "$1.index."[0-9][0-9] "$1.index."[0-9][0-9][0-9] "$1."[0-9] "$1."[0-9][0-9] "$1."[0-9][0-9][0-9]
+}
+
+removeMergedClusterDb() {
+    removeClusterDb "$1"
+    removeFiles "$1.cluster_key_offsets" "$1.cluster_key_offsets."[0-9]* "$1.cluster_key_offsets.read."[0-9]* "$1.merged" "$1.merged."[0-9]* "$1.merged.read."[0-9]* "$1_by_member."[0-9]* "$1_by_member.index" "$1_by_member.index."[0-9]* "$1_by_rep."[0-9]* "$1_by_rep.index" "$1_by_rep.index."[0-9]* "$1_by_rep.bins" "$1_by_rep.bins."[0-9]* "$1_by_rep.bins.read."[0-9]* "$1_by_rep.bits."[0-9]*
 }
 
 # end all tasks of a srun step if one fails
@@ -108,8 +110,7 @@ if [ -n "$CLUSTHASH" ]; then
     STEP=$((STEP + 1))
     if notExistsBeforeRefinement "${MERGED}.dbtype"; then
         echo "Clustering step $STEP of $STEPS: add the nearly identical sequences to the clusters (mergeclusters)"
-        removeClusterDb "${MERGED}"
-        removeFiles "${MERGED}.cluster_key_offsets" "${MERGED}.cluster_key_offsets."[0-9]* "${MERGED}.cluster_key_offsets.read."[0-9]* "${MERGED}.merged" "${MERGED}.merged."[0-9]* "${MERGED}.merged.read."[0-9]* "${MERGED}_by_member."[0-9]* "${MERGED}_by_member.index" "${MERGED}_by_member.index."[0-9]* "${MERGED}_by_rep."[0-9]* "${MERGED}_by_rep.index" "${MERGED}_by_rep.index."[0-9]* "${MERGED}_by_rep.bins" "${MERGED}_by_rep.bins."[0-9]* "${MERGED}_by_rep.bins.read."[0-9]* "${MERGED}_by_rep.bits."[0-9]*
+        removeMergedClusterDb "${MERGED}"
         # shellcheck disable=SC2086
         $RUNNER "$MMSEQS" mergeclusters "$SOURCE" "$MERGED" \
             "${TMP_PATH}/input_clusthash_clust" "$CLUDB" ${MERGECLU_PAR} \
@@ -133,8 +134,8 @@ fi
 if [ "$LINCLUST_ITERATIONS" -ge 2 ]; then
     STEP=$((STEP + 1))
     # a rerun kmermatcher needs the seed member requests again
-    if notExists "${TMP_PATH}/input_rep.dbtype" "${TMP_PATH}/pref_rep.dbtype" "${TMP_PATH}/clu_rep.dbtype" \
-        || notExists "${TMP_PATH}/pref_rep.partitions" "${TMP_PATH}/clu_rep.dbtype" "${TMP_PATH}/input_rep.seed_member_requests.0"; then
+    if { notExists "${TMP_PATH}/input_rep.dbtype" && notExists "${TMP_PATH}/pref_rep.dbtype" && notExists "${TMP_PATH}/clu_rep.dbtype"; } \
+        || { notExists "${TMP_PATH}/pref_rep.partitions" && notExists "${TMP_PATH}/clu_rep.dbtype" && notExists "${TMP_PATH}/input_rep.seed_member_requests.0"; }; then
         echo "Clustering step $STEP of $STEPS: collect the representative sequences for a second round (createsubdb)"
         removeFiles "${TMP_PATH}/input_rep" "${TMP_PATH}/input_rep."* "${TMP_PATH}/input_rep_h"*
         # shellcheck disable=SC2086
@@ -180,8 +181,7 @@ if [ "$LINCLUST_ITERATIONS" -ge 2 ]; then
     STEP=$((STEP + 1))
     if notExists "$2.dbtype"; then
         echo "Clustering step $STEP of $STEPS: merge both rounds into the final clusters (mergeclusters)"
-        removeClusterDb "$2"
-        removeFiles "${2}.cluster_key_offsets" "${2}.cluster_key_offsets."[0-9]* "${2}.cluster_key_offsets.read."[0-9]* "${2}.merged" "${2}.merged."[0-9]* "${2}.merged.read."[0-9]* "${2}_by_member."[0-9]* "${2}_by_member.index" "${2}_by_member.index."[0-9]* "${2}_by_rep."[0-9]* "${2}_by_rep.index" "${2}_by_rep.index."[0-9]* "${2}_by_rep.bins" "${2}_by_rep.bins."[0-9]* "${2}_by_rep.bins.read."[0-9]* "${2}_by_rep.bits."[0-9]*
+        removeMergedClusterDb "$2"
         # shellcheck disable=SC2086
         $RUNNER "$MMSEQS" mergeclusters "$SOURCE" "$2" \
             "$CLUDB" "${TMP_PATH}/clu_rep" ${MERGECLU_PAR} \

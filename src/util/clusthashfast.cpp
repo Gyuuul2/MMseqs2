@@ -65,6 +65,8 @@ static size_t findRepresentative(const std::vector<std::string> &repSeqs, const 
 }
 
 static const size_t WRITE_SEQS_PER_THREAD = 1024 * 1024;
+static const size_t LARGE_HASH_GROUP_SIZE = 4096;
+static const size_t LARGE_HASH_GROUP_CANDIDATES = 64;
 
 static size_t findHashStart(const HashEntry *hashIdPairs, size_t pos, size_t end) {
     if (pos == 0) {
@@ -177,7 +179,7 @@ static size_t loadReadChunk(DBReader<DBKeyType> &reader, size_t firstKey, size_t
 static std::vector<std::pair<size_t, size_t>> setupHashRanges(DBReader<DBKeyType> &reader, const BaseMatrix *subMat, size_t maxSeqLen,
                                                               size_t firstKey, size_t seqCount, size_t readChunkSeqCount, size_t maxRangeSeqCount) {
     size_t *hashDist = new(std::nothrow) size_t[USHRT_MAX + 1];
-    Util::checkAllocation(hashDist, "Can not allocate hashDist memory");
+    Util::checkAllocation(hashDist, "Can not allocate hashDist memory in clusthashfast");
     memset(hashDist, 0, sizeof(size_t) * (USHRT_MAX + 1));
     for (size_t readChunkBegin = 0; readChunkBegin < seqCount; readChunkBegin += readChunkSeqCount) {
         size_t readChunkEnd = loadReadChunk(reader, firstKey, seqCount, readChunkSeqCount, readChunkBegin);
@@ -331,7 +333,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     reader.open(DBReader<DBKeyType>::NOSORT);
     const bool isNucleotide = Parameters::isEqualDbtype(reader.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES);
     if (isNucleotide == false && Parameters::isEqualDbtype(reader.getDbtype(), Parameters::DBTYPE_AMINO_ACIDS) == false) {
-        Debug(Debug::ERROR) << "clusthashfast only supports amino acid and nucleotide databases\n";
+        Debug(Debug::ERROR) << "Only amino acid and nucleotide databases are supported\n";
         EXIT(EXIT_FAILURE);
     }
 
@@ -392,7 +394,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
     size_t bitWords = isLinfinity ? (localKeyCount + 63) / 64 : 0;
     uint64_t *representativeBits = new(std::nothrow) uint64_t[bitWords]();
-    Util::checkAllocation(representativeBits, "Can not allocate representative bit memory");
+    Util::checkAllocation(representativeBits, "Can not allocate representative bit memory in clusthashfast");
     // key, newline, entry end and index entry, doubled for growth
     size_t writeSeqBytes = 2 * (20 + 1 + 1 + 2 * sizeof(uint64_t));
     // a sixteenth of the memory limit for one large cluster
@@ -488,7 +490,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
             Util::releasePages(hashIdPairs, allocatedHashEntryCount * sizeof(HashEntry));
             delete[] hashIdPairs;
             hashIdPairs = new(std::nothrow) HashEntry[hashedSeqCapacity];
-            Util::checkAllocation(hashIdPairs, "Can not allocate hash entry memory");
+            Util::checkAllocation(hashIdPairs, "Can not allocate hash entry memory in clusthashfast");
             allocatedHashEntryCount = hashedSeqCapacity;
         }
 
@@ -498,7 +500,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
         char *batchSeqs = NULL;
         if (isLargeLength) {
             memberBits = new(std::nothrow) MemberBits[splitSeqCount / 64 + 1];
-            Util::checkAllocation(memberBits, "Can not allocate member bit memory");
+            Util::checkAllocation(memberBits, "Can not allocate member bit memory in clusthashfast");
         }
 
         if (isCopyingSeqs && canStoreHashIdPairs) {
@@ -598,7 +600,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                     while (hashGroupEnd < taskEnd && rangeHashIdPairs[hashGroupEnd].hash == rangeHashIdPairs[hashGroupBegin].hash) {
                         hashGroupEnd++;
                     }
-                    if (hashGroupEnd - hashGroupBegin > 4096) {
+                    if (hashGroupEnd - hashGroupBegin > LARGE_HASH_GROUP_SIZE) {
 #pragma omp critical
                         {
                             largeGroups.emplace_back(hashGroupBegin, hashGroupEnd);
@@ -651,7 +653,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                 for (size_t i = begin; i < end;) {
                     reps.clear();
                     repSeqs.clear();
-                    for (size_t candidates = 0; i < end && candidates < 64; i++) {
+                    for (size_t candidates = 0; i < end && candidates < LARGE_HASH_GROUP_CANDIDATES; i++) {
                         if (assigned[i - begin]) {
                             continue;
                         }

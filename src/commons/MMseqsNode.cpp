@@ -1558,15 +1558,15 @@ void MMseqsNode::encodeExchangeRecords(const char *records, std::vector<size_t> 
         size_t encodedSize = 0;
         size_t cut = std::upper_bound(cuts.begin(), cuts.end(), sliceOffsets[slice]) - cuts.begin();
         ClusterPair previous = { 0, 0 };
-        bool isRunStart = true;
+        bool isDeltaReset = true;
         for (size_t pos = sliceOffsets[slice]; pos < sliceOffsets[slice + 1];) {
             for (; cut < cuts.size() && cuts[cut] <= pos; cut++) {
                 cutSliceOffsets[cut] = encodedSize;
-                isRunStart = true;
+                isDeltaReset = true;
             }
             if (pos >= skipBegin && pos < skipEnd) {
                 pos = skipEnd;
-                isRunStart = true;
+                isDeltaReset = true;
                 continue;
             }
             ClusterPair pair;
@@ -1581,11 +1581,11 @@ void MMseqsNode::encodeExchangeRecords(const char *records, std::vector<size_t> 
                 encoded.resize(std::max(2 * encoded.size(), encodedSize + maxSize));
             }
             char *data = encoded.data() + encodedSize;
-            if (isRunStart) {
+            if (isDeltaReset) {
                 previous.repKey = 0;
                 previous.memberKey = 0;
                 *data++ = 0;
-                isRunStart = false;
+                isDeltaReset = false;
             }
             DBKeyType key = byMember ? pair.memberKey : pair.repKey;
             DBKeyType otherKey = byMember ? pair.repKey : pair.memberKey;

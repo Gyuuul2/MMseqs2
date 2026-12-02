@@ -517,7 +517,7 @@ static void flushBufferToExchange(char *buffer, size_t bufferPos, char *sortedBu
             lengthSortedOffsets[lengthIndex] = sortedPos;
             for (size_t compressionUnit = 0; compressionUnit * MAX_UNIT_SIZE < lengthBytes[lengthIndex]; compressionUnit++) {
                 size_t unitOffset = compressionUnit * MAX_UNIT_SIZE;
-                uint64_t compressionUnitHeader[4] = { flush.rows[i].length, unitOffset, std::min(MAX_UNIT_SIZE, lengthBytes[lengthIndex] - unitOffset) };
+                uint64_t compressionUnitHeader[UNIT_HEADER_SIZE / sizeof(uint64_t)] = { flush.rows[i].length, unitOffset, std::min(MAX_UNIT_SIZE, lengthBytes[lengthIndex] - unitOffset) };
                 memcpy(sortedBuffer + sortedPos, compressionUnitHeader, UNIT_HEADER_SIZE);
                 sortedPos += UNIT_HEADER_SIZE + compressionUnitHeader[2];
             }
@@ -547,7 +547,7 @@ static void flushBufferToExchange(char *buffer, size_t bufferPos, char *sortedBu
             flush.rows[i].starts[fileType] = compressedPos;
             size_t lengthIndex = fileType * rowCount + i;
             for (size_t compressionUnit = 0; compressionUnit * MAX_UNIT_SIZE < lengthBytes[lengthIndex]; compressionUnit++) {
-                uint64_t compressionUnitHeader[4];
+                uint64_t compressionUnitHeader[UNIT_HEADER_SIZE / sizeof(uint64_t)];
                 memcpy(compressionUnitHeader, sortedBuffer + pos, UNIT_HEADER_SIZE);
                 const char *data = sortedBuffer + pos + UNIT_HEADER_SIZE;
                 char *compressed = buffer + compressedPos + UNIT_HEADER_SIZE;
@@ -723,7 +723,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     std::vector<SentFlush> sentFlushes;
     size_t exchangeBytes = 0;
     size_t emptySequenceCount = 0;
-    size_t threadCnt = std::max((size_t) 1, std::min((size_t) par.threads, nodeInputSplits.size()));
+    size_t localThreads = std::max((size_t) 1, std::min((size_t) par.threads, nodeInputSplits.size()));
     size_t inputBytes = 0;
     size_t spoolSize = 0;
     for (size_t i = 0; i < nodeInputSplits.size(); i++) {
@@ -805,9 +805,9 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     if (nodeReason.empty()) {
         Debug(Debug::INFO) << "Keeping the read sequences in --local-tmp " << par.localTmp << " instead of the shared temporary folder\n";
         // one spool per thread, writes to one ext4 inode serialize
-        FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + 2 * threadCnt);
-        spoolFiles.assign(threadCnt, par.localTmp + "/" + FileUtil::baseName(dataFile) + "_sent_sequences." + SSTR(MMseqsNode::rank) + ".XXXXXX");
-        spoolHandles.assign(threadCnt, NULL);
+        FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + 2 * localThreads);
+        spoolFiles.assign(localThreads, par.localTmp + "/" + FileUtil::baseName(dataFile) + "_sent_sequences." + SSTR(MMseqsNode::rank) + ".XXXXXX");
+        spoolHandles.assign(localThreads, NULL);
         for (size_t i = 0; i < spoolFiles.size(); i++) {
             int fd = mkstemp(&spoolFiles[i][0]);
             if (fd < 0 || unlink(spoolFiles[i].c_str()) != 0 || (spoolHandles[i] = fdopen(fd, "r+")) == NULL) {
@@ -825,9 +825,9 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     std::vector<size_t> spoolBytes(spoolHandles.size(), 0);
     size_t readBytes = 0;
     size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
-    size_t entryBufferBytes = static_cast<size_t>(memoryLimit * 0.95) / (2 * threadCnt);
+    size_t entryBufferBytes = static_cast<size_t>(memoryLimit * 0.95) / (2 * localThreads);
     Debug::Progress progress(100);
-#pragma omp parallel num_threads(threadCnt) reduction(+:emptySequenceCount)
+#pragma omp parallel num_threads(localThreads) reduction(+:emptySequenceCount)
     {
         char *buffer = new(std::nothrow) char[entryBufferBytes];
         Util::checkAllocation(buffer, "Can not allocate buffer memory in createdb");
@@ -1061,9 +1061,9 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
             fileKeysText += SSTR(fileFirstKey) + "\t" + SSTR(fileKeyCount) + "\n";
             fileFirstKey += fileKeyCount;
         }
-        size_t freeSpace = FileUtil::getFreeSpace(FileUtil::dirName(dataFile).c_str());
+        size_t freeSpace = FileUtil::getAvailableSpace(FileUtil::dirName(dataFile).c_str());
         if (freeSpace < dataSize) {
-            Debug(Debug::ERROR) << FileUtil::dirName(dataFile) << " needs at least " << dataSize << " free bytes for the sequences of " << dataFile << ", but has " << freeSpace << " free bytes\n";
+            Debug(Debug::ERROR) << "Not enough free space in " << FileUtil::dirName(dataFile) << " for the sequences of " << dataFile << ": need " << dataSize << " bytes, have " << freeSpace << " bytes\n";
             EXIT(EXIT_FAILURE);
         }
         FileUtil::publishFile(dataFile + ".index", indexData);
@@ -1255,7 +1255,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         size_t rowSize = sizeof(SentLengthRow) + (DATA_FILE_TYPE_COUNT + 1) * sizeof(std::pair<size_t, size_t>);
         size_t usableMemory = static_cast<size_t>(memoryLimit * 0.95);
         if (receivedRowCount * rowSize >= usableMemory) {
-            Debug(Debug::ERROR) << "createdb needs more than " << receivedRowCount * rowSize << " bytes of memory for the " << receivedRowCount << " received length rows, but has " << usableMemory << " bytes. Run on more nodes or with more memory\n";
+            Debug(Debug::ERROR) << "Not enough memory for the " << receivedRowCount << " received length rows: need more than " << receivedRowCount * rowSize << " bytes, have " << usableMemory << " bytes. Run on more nodes or with more memory\n";
             EXIT(EXIT_FAILURE);
         }
         size_t receiveMemory = usableMemory - receivedRowCount * rowSize;
@@ -1356,7 +1356,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                                 char *compressedFrame = compressedFrames + task * framesPerTask * maxCompressedSize + frameTaskOffsets[task + 1];
                                 size_t compressedSize = ZSTD_compressCCtx(cctx, compressedFrame, maxCompressedSize, writeBuffer + frame * frameSize, size, 3);
                                 if (ZSTD_isError(compressedSize)) {
-                                    Debug(Debug::ERROR) << "ZSTD_compress " << ZSTD_getErrorName(compressedSize) << "\n";
+                                    Debug(Debug::ERROR) << "Cannot compress headers: " << ZSTD_getErrorName(compressedSize) << "\n";
                                     EXIT(EXIT_FAILURE);
                                 }
                                 seekTable[2 * (firstFrame + frame)] = compressedSize;

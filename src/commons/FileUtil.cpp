@@ -564,6 +564,14 @@ size_t FileUtil::getFreeSpace(const char *path) {
     }
 
     // the available size is f_bsize * f_bavail
+    return stat.f_bfree * stat.f_frsize;
+}
+
+size_t FileUtil::getAvailableSpace(const char *path) {
+    struct statvfs stat;
+    if (statvfs(path, &stat) != 0) {
+        return SIZE_MAX;
+    }
     return stat.f_bavail * stat.f_frsize;
 }
 
