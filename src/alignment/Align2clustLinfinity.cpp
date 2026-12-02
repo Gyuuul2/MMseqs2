@@ -3462,6 +3462,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     double batchReadPeriod = MIN_READ_SECONDS;
 
     std::mutex acceptedMutex;
+    std::mutex logMutex;
     std::mutex publishMutex;
     std::mutex assignedKeysMutex;
     std::vector<size_t> batchOffsets;
@@ -4694,7 +4695,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         size_t batchCount = batchOffsets.size() - 1;
         batchDone.assign(batchCount, 0);
         batchPairs.assign(batchCount, std::vector<ClusterPair>());
-        size_t firstUnfinishedBatch = 0;
+        size_t firstUnloggedBatch = 0;
 #pragma omp parallel
         {
             unsigned int thread_idx = 0;
@@ -4801,47 +4802,60 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 if (scoring.isNucleotide) {
                     pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
                 }
-                // log the pairs in batch order
-                bool needsKeyRead = false;
-                size_t doneRepOrderKey = 0;
-                std::vector<uint64_t> doneWords;
-                std::unique_lock<std::mutex> publishLock(publishMutex, std::defer_lock);
                 {
                     std::lock_guard<std::mutex> lock(acceptedMutex);
                     batchPairs[batch].swap(pairs);
                     batchDone[batch] = 1;
-                    if (memberDbr == NULL) {
-                        for (; firstUnfinishedBatch < batchCount && batchDone[firstUnfinishedBatch]; firstUnfinishedBatch++) {
-                            logAcceptedPairs(batchPairs[firstUnfinishedBatch].data(), batchPairs[firstUnfinishedBatch].size());
-                            std::vector<ClusterPair>().swap(batchPairs[firstUnfinishedBatch]);
-                        }
-                        double now = startTimer.getTimediff();
-                        if ((acceptedSize - publishedSize >= 4 * 1024 * 1024 || now - publishTime >= publishPeriod.load()) && publishLock.try_lock()) {
-                            doneRepOrderKey = (firstUnfinishedBatch < batchCount) ? static_cast<size_t>(records[batchOffsets[firstUnfinishedBatch]].repOrderKeyFirstTarget.repKey) : nextRepKey;
-                            doneWords.swap(acceptedWords);
-                            publishedSize = acceptedSize;
-                            publishTime = now;
-                            needsKeyRead = doneRepOrderKey < orderKeyEnd;
-                        }
-                        if (needsKeyRead || now - assignedKeysTime >= READ_SECONDS) {
-                            needsKeyRead = true;
-                            assignedKeysTime = now;
+                }
+                // one thread logs the finished batches in batch order, the others align on
+                bool hasFinishedBatch = true;
+                std::unique_lock<std::mutex> logLock(logMutex, std::defer_lock);
+                while (memberDbr == NULL && hasFinishedBatch && logLock.try_lock()) {
+                    size_t logEnd = firstUnloggedBatch;
+                    {
+                        std::lock_guard<std::mutex> lock(acceptedMutex);
+                        while (logEnd < batchCount && batchDone[logEnd]) {
+                            logEnd++;
                         }
                     }
-                }
-                if (publishLock.owns_lock()) {
-                    publishAccepted(doneRepOrderKey, doneWords);
-                    publishLock.unlock();
-                }
-                if (needsKeyRead) {
-                    std::unique_lock<std::mutex> assignedKeysLock(assignedKeysMutex, std::try_to_lock);
-                    if (assignedKeysLock.owns_lock()) {
-                        readAssignedKeys();
-                        lastBatchReadTime = assignedKeysTimer.getTimediff();
+                    for (; firstUnloggedBatch < logEnd; firstUnloggedBatch++) {
+                        logAcceptedPairs(batchPairs[firstUnloggedBatch].data(), batchPairs[firstUnloggedBatch].size());
+                        std::vector<ClusterPair>().swap(batchPairs[firstUnloggedBatch]);
                     }
+                    bool needsKeyRead = false;
+                    size_t doneRepOrderKey = 0;
+                    std::vector<uint64_t> doneWords;
+                    std::unique_lock<std::mutex> publishLock(publishMutex, std::defer_lock);
+                    double now = startTimer.getTimediff();
+                    if ((acceptedSize - publishedSize >= 4 * 1024 * 1024 || now - publishTime >= publishPeriod.load()) && publishLock.try_lock()) {
+                        doneRepOrderKey = (firstUnloggedBatch < batchCount) ? static_cast<size_t>(records[batchOffsets[firstUnloggedBatch]].repOrderKeyFirstTarget.repKey) : nextRepKey;
+                        doneWords.swap(acceptedWords);
+                        publishedSize = acceptedSize;
+                        publishTime = now;
+                        needsKeyRead = doneRepOrderKey < orderKeyEnd;
+                    }
+                    if (needsKeyRead || now - assignedKeysTime >= READ_SECONDS) {
+                        needsKeyRead = true;
+                        assignedKeysTime = now;
+                    }
+                    logLock.unlock();
+                    if (publishLock.owns_lock()) {
+                        publishAccepted(doneRepOrderKey, doneWords);
+                        publishLock.unlock();
+                    }
+                    if (needsKeyRead) {
+                        std::unique_lock<std::mutex> assignedKeysLock(assignedKeysMutex, std::try_to_lock);
+                        if (assignedKeysLock.owns_lock()) {
+                            readAssignedKeys();
+                            lastBatchReadTime = assignedKeysTimer.getTimediff();
+                        }
+                    }
+                    // a batch finished after the scan may have missed the lock
+                    std::lock_guard<std::mutex> lock(acceptedMutex);
+                    hasFinishedBatch = logEnd < batchCount && batchDone[logEnd];
                 }
             }
-            if (threadTargetAligners[thread_idx] != NULL) {
+            if (memberDbr != NULL && threadTargetAligners[thread_idx] != NULL) {
                 threadTargetAligners[thread_idx]->swipeTargets.release();
             }
         }
