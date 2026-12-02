@@ -53,6 +53,8 @@ struct Credentials {
 };
 static Credentials credentials;
 static bool isInstanceRole = false;
+static bool isRefreshing = false;
+static time_t nextRefreshTime = 0;
 static std::string metadataToken;
 static time_t metadataTokenExpiration = 0;
 static CURL *metadataCurl = NULL;
@@ -221,8 +223,13 @@ static long requestMetadata(const char *method, const std::string &path, const s
     }
     body.clear();
     struct curl_slist *list = curl_slist_append(NULL, header.c_str());
+    const char *metadataEndpoint = getenv("AWS_EC2_METADATA_SERVICE_ENDPOINT");
+    std::string url = (metadataEndpoint != NULL && *metadataEndpoint != '\0') ? metadataEndpoint : "http://169.254.169.254";
+    while (url.empty() == false && url[url.size() - 1] == '/') {
+        url.erase(url.size() - 1);
+    }
     curl_easy_reset(metadataCurl);
-    curl_easy_setopt(metadataCurl, CURLOPT_URL, ("http://169.254.169.254/latest/" + path).c_str());
+    curl_easy_setopt(metadataCurl, CURLOPT_URL, (url + "/latest/" + path).c_str());
     curl_easy_setopt(metadataCurl, CURLOPT_CUSTOMREQUEST, method);
     curl_easy_setopt(metadataCurl, CURLOPT_HTTPHEADER, list);
     curl_easy_setopt(metadataCurl, CURLOPT_NOSIGNAL, 1L);
@@ -237,7 +244,7 @@ static long requestMetadata(const char *method, const std::string &path, const s
     return (code == CURLE_OK) ? status : 0;
 }
 
-// IMDSv2, the caller holds credentialsMutex
+// IMDSv2, called by init and by the one thread that renews the credentials
 static bool getInstanceMetadata(const std::string &path, std::string &value) {
     for (int attempt = 0; attempt < 3; attempt++) {
         time_t now = time(NULL);
@@ -259,7 +266,7 @@ static bool getInstanceMetadata(const std::string &path, std::string &value) {
     return false;
 }
 
-static bool loadInstanceCredentials() {
+static bool loadInstanceCredentials(Credentials &loaded) {
     std::string roles;
     std::string json;
     if (getInstanceMetadata("iam/security-credentials/", roles) == false) {
@@ -269,7 +276,6 @@ static bool loadInstanceCredentials() {
     if (role.empty() || getInstanceMetadata("iam/security-credentials/" + role, json) == false) {
         return false;
     }
-    Credentials loaded;
     loaded.accessKey = getJsonValue(json, "AccessKeyId");
     loaded.secretKey = getJsonValue(json, "SecretAccessKey");
     loaded.sessionToken = getJsonValue(json, "Token");
@@ -280,15 +286,26 @@ static bool loadInstanceCredentials() {
         return false;
     }
     loaded.expiration = timegm(&expiration);
-    credentials = loaded;
     return true;
 }
 
-// new role credentials are there at least five minutes before the old ones expire
+// one thread renews the role credentials from 15 min before they expire, at most every 10 s; the others go on with the current ones
 static Credentials getCredentials(const Credentials *expired) {
-    std::lock_guard<std::mutex> lock(credentialsMutex);
+    std::unique_lock<std::mutex> lock(credentialsMutex);
+    time_t now = time(NULL);
     bool isExpired = expired != NULL && expired->accessKey == credentials.accessKey && expired->sessionToken == credentials.sessionToken;
-    if (isInstanceRole && (isExpired || time(NULL) + 300 >= credentials.expiration) && loadInstanceCredentials()) {
+    if (isInstanceRole == false || isRefreshing || now < nextRefreshTime || (isExpired == false && now + 900 < credentials.expiration)) {
+        return credentials;
+    }
+    isRefreshing = true;
+    nextRefreshTime = now + 10;
+    lock.unlock();
+    Credentials loaded;
+    bool isLoaded = loadInstanceCredentials(loaded);
+    lock.lock();
+    isRefreshing = false;
+    if (isLoaded) {
+        credentials = loaded;
         __sync_fetch_and_add(&credentialRefreshes, 1);
     }
     return credentials;
@@ -331,6 +348,7 @@ struct Request {
     size_t uploadSize;
     // the PUT bytes past it are holes, which may lie past the end of the file
     size_t uploadDataSize;
+    std::string uploadName;
     char *download;
     size_t downloadSize;
 };
@@ -342,6 +360,8 @@ struct Transfer {
     size_t sent;
     size_t received;
     bool isTooLong;
+    int readError;
+    size_t readErrorOffset;
 };
 
 static size_t onBody(char *data, size_t size, size_t count, void *pointer) {
@@ -377,6 +397,8 @@ static size_t onUpload(char *buffer, size_t size, size_t count, void *pointer) {
             break;
         }
         if (readSize <= 0) {
+            transfer.readError = (readSize < 0) ? errno : -1;
+            transfer.readErrorOffset = request.uploadOffset + transfer.sent + done;
             return CURL_READFUNC_ABORT;
         }
         done += readSize;
@@ -397,7 +419,7 @@ static std::string getObjectUri(const std::string &key) {
     return "s3://" + bucket + "/" + key;
 }
 
-// AWS SDK standard retries: full jitter, base 50 ms or 1 s for throttling, at most 20 s; 0 for a failed request that mayFail
+// AWS SDK standard retries: full jitter, base 50 ms or 1 s for throttling, at most 20 s; 0 for a request that mayFail after 5 failed attempts
 static long perform(const Request &request, std::string &body, bool mayFail) {
     const std::string path = uriEncode(isPathStyle ? "/" + bucket + (request.key.empty() ? "" : "/" + request.key) : "/" + request.key, false);
     const std::string url = endpoint + path + (request.query.empty() ? "" : "?" + request.query);
@@ -428,7 +450,7 @@ static long perform(const Request &request, std::string &body, bool mayFail) {
         list = curl_slist_append(list, ("Authorization: " + getAuthorization(request.method, path, request.query, headers, used)).c_str());
         list = curl_slist_append(list, "Expect:");
 
-        Transfer transfer = { curl, &request, std::string(), 0, 0, false };
+        Transfer transfer = { curl, &request, std::string(), 0, 0, false, 0, 0 };
         curl_easy_reset(curl);
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
@@ -459,20 +481,26 @@ static long perform(const Request &request, std::string &body, bool mayFail) {
         std::string error;
         unsigned int baseMilliseconds = 50;
         isExpired = false;
-        if (transfer.isTooLong) {
+        bool isFatal = false;
+        if (transfer.readError != 0) {
+            error = "cannot read " + request.uploadName + " at " + SSTR(transfer.readErrorOffset) + ": " + (transfer.readError > 0 ? strerror(transfer.readError) : "unexpected end of file");
+            isFatal = true;
+        } else if (transfer.isTooLong) {
             error = "received more than " + SSTR(request.downloadSize) + " bytes";
+            isFatal = true;
         } else if (code != CURLE_OK) {
             error = curl_easy_strerror(code);
         } else if (status == 503 || status == 429 || errorCode == "SlowDown") {
             error = "HTTP " + SSTR(status) + " " + errorCode;
             baseMilliseconds = 1000;
-        } else if (status >= 500 || errorCode == "RequestTimeout" || errorCode == "InternalError") {
+        } else if (status == 500 || status == 502 || status == 504 || errorCode == "RequestTimeout" || errorCode == "InternalError") {
             error = "HTTP " + SSTR(status) + " " + errorCode;
         } else if ((status == 400 || status == 403) && (errorCode == "ExpiredToken" || errorCode == "TokenRefreshRequired")) {
             error = "HTTP " + SSTR(status) + " " + errorCode;
             isExpired = true;
         } else if (status / 100 == 2 && request.download != NULL && transfer.received != request.downloadSize) {
             error = "received " + SSTR(transfer.received) + " of " + SSTR(request.downloadSize) + " bytes";
+            isFatal = true;
         }
         if (error.empty()) {
             releaseHandle(curl);
@@ -485,14 +513,14 @@ static long perform(const Request &request, std::string &body, bool mayFail) {
             body.swap(transfer.body);
             return status;
         }
-        if (FileUtil::hasFailedTooLong(failedSince, attempts)) {
+        if (isFatal || FileUtil::hasFailedTooLong(failedSince, attempts) || (mayFail && attempts >= 5)) {
             releaseHandle(curl);
             if (mayFail) {
                 body = error;
                 return 0;
             }
             Debug(Debug::ERROR) << "Cannot " << request.method << " " << getObjectUri(request.key) << ": " << error << "\n"
-                                << "Run the same command again\n";
+                                << (isFatal ? "" : "Run the same command again\n");
             EXIT(EXIT_FAILURE);
         }
         __sync_fetch_and_add(&retries, 1);
@@ -507,9 +535,10 @@ static long perform(const Request &request, std::string &body, bool mayFail) {
     }
 }
 
-static void putSegment(int fd, const std::string &objectPath, size_t segment, size_t size, size_t dataSize) {
+static void putSegment(int fd, const std::string &stagingName, const std::string &objectPath, size_t segment, size_t size, size_t dataSize) {
     Request request("PUT", getSegmentKey(objectPath, segment));
     request.uploadFd = fd;
+    request.uploadName = stagingName;
     request.uploadOffset = segment * S3Client::SEGMENT_SIZE;
     request.uploadSize = size;
     request.uploadDataSize = dataSize;
@@ -551,7 +580,7 @@ void S3Client::init(const std::string &uri, const std::string &directory, int th
         credentials.sessionToken = (sessionToken != NULL) ? sessionToken : "";
         credentials.expiration = 0;
     } else {
-        isInstanceRole = loadInstanceCredentials();
+        isInstanceRole = loadInstanceCredentials(credentials);
         if (isInstanceRole == false) {
             Debug(Debug::ERROR) << "--s3-tmp needs credentials in AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY or an instance role\n";
             EXIT(EXIT_FAILURE);
@@ -673,7 +702,7 @@ static void addCovered(int fd, size_t offset, size_t size, bool isHole) {
     }
     for (size_t i = 0; i < fullSegments.size(); i++) {
         size_t segmentStart = fullSegments[i] * segmentSize;
-        putSegment(fd, objectPath, fullSegments[i], segmentSize, std::min(segmentSize, std::max(writtenEnd, segmentStart) - segmentStart));
+        putSegment(fd, stagingName, objectPath, fullSegments[i], segmentSize, std::min(segmentSize, std::max(writtenEnd, segmentStart) - segmentStart));
         FileUtil::punchHole(fd, stagingName, fullSegments[i] * segmentSize, segmentSize);
     }
 }
@@ -715,7 +744,7 @@ void S3Client::finishUpload(FILE *file) {
 #pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
     for (size_t i = 0; i < segments.size(); i++) {
         size_t size = std::min(SEGMENT_SIZE, fileSize - segments[i] * SEGMENT_SIZE);
-        putSegment(fd, upload.objectPath, segments[i], size, size);
+        putSegment(fd, upload.stagingName, upload.objectPath, segments[i], size, size);
     }
     if (fclose(file) != 0) {
         int error = errno;
