@@ -687,8 +687,11 @@ bool S3Client::isUpload(int fd) {
 }
 
 size_t S3Client::getMaxStagingSize() {
+    if (enabled == false) {
+        return 0;
+    }
     std::lock_guard<std::mutex> lock(uploadMutex);
-    return uploads.size() * 2 * SEGMENT_SIZE;
+    return (2 * uploads.size() + 3 * maxHandles) * SEGMENT_SIZE;
 }
 
 static void addCovered(int fd, size_t offset, size_t size, bool isHole) {

@@ -21,7 +21,7 @@ public:
     // one staging file per segment in stagingDirectory, deleted at once; a segment goes up when its bytes are written or holes
     static FILE *createUpload(const std::string &fileName);
     static bool isUpload(int fd);
-    // segment 0 and a partly written segment of each open upload
+    // segment 0 and a partly written segment of each open upload, and three segments per writing thread
     static size_t getMaxStagingSize();
     // pwrite to fd, or to the staging files of an upload
     static void write(int fd, const char *fileName, const char *data, size_t size, size_t offset);
