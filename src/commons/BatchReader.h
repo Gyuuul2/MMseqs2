@@ -6,6 +6,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -106,6 +107,8 @@ public:
     ~BatchWriter();
 
     void write(int fd, const char *fileName, const char *data, size_t size, size_t fileOffset);
+    // whole pages of later writes to fd go through fileName opened again with O_DIRECT, if fd is on a local device
+    void setDirectFile(int fd, const std::string &fileName);
     // no caller may be in write
     void waitWrites();
     // waiting callers or write threads call report about every reportSeconds, waitWrites at the end
@@ -117,6 +120,8 @@ public:
 
 private:
     static const size_t BUFFER_SIZE = 64 * 1024 * 1024;
+    // buffers end at a multiple of a common Lustre stripe size where they can
+    static const size_t STRIPE_SIZE = 4 * 1024 * 1024;
     struct WriteRequest {
         int fd;
         const char *fileName;
@@ -141,6 +146,7 @@ private:
 
     const size_t bufferSize;
     char *memory;
+    size_t allocatedSize;
     std::vector<Buffer> buffers;
     std::vector<Buffer *> freeBuffers;
     std::deque<Buffer *> fullBuffers;
@@ -159,6 +165,8 @@ private:
     size_t waitingCount;
     double waitSeconds;
     Timer waitTimer;
+    int bufferedFd;
+    int directFd;
 };
 
 #endif
