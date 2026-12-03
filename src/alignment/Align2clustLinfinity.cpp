@@ -3188,6 +3188,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     size_t filledPrefilterBufferCount = 0;
     size_t usedPrefilterBufferCount = 0;
     double prefilterWaitSeconds = 0;
+    double selectSerialSeconds = 0;
     std::vector<std::vector<DBKeyType> > threadKeys(par.threads);
     // key and its record entry, SIZE_MAX for members
     std::vector<std::vector<std::pair<DBKeyType, size_t> > > threadRecordKeys(par.threads);
@@ -3604,6 +3605,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         size_t acceptablePairCount = acceptedPairs.size() + aheadTargets;
         sequences.targetCount = 0;
         size_t pendingFetchSize = fetchSize;
+        Timer serialTimer;
         for (; sequences.end < prefilterBuffers[prefilterBuffer].recordCount; sequences.end++) {
             const RepTargetsRecord &record = prefilterBuffers[prefilterBuffer].records[sequences.end];
             size_t recordSize = isAssigned(record.repOrderKeyFirstTarget.repKey) ? 0 : record.readSize;
@@ -3615,6 +3617,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             acceptablePairCount += record.targetCount;
             sequences.targetCount += record.targetCount;
         }
+        selectSerialSeconds += serialTimer.getTimediff();
         sequences.plannedSize = fetchSize;
         prefilterRecordPos[prefilterBuffer] = sequences.end;
         // fetches ahead may still add pending pairs
@@ -3673,10 +3676,12 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             }
 #pragma omp single
             {
+                Timer resizeTimer;
                 for (size_t thread = 0; thread < threadRecordKeys.size(); thread++) {
                     threadRecordKeyOffsets[thread + 1] = threadRecordKeyOffsets[thread] + threadRecordKeys[thread].size();
                 }
                 recordKeys.resize(threadRecordKeyOffsets.back());
+                selectSerialSeconds += resizeTimer.getTimediff();
             }
 #pragma omp for schedule(static) nowait
             for (size_t thread = 0; thread < threadRecordKeys.size(); thread++) {
@@ -5734,6 +5739,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         MMseqsNode::addPhaseSeconds(phaseValues, "copying the sequences of this node left at the end of a fetch", ownKeyCopySeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "loading the sequences of this node left at the end of a fetch", ownKeyLoadSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "selecting the sequences of a fetch", selectSeconds);
+        MMseqsNode::addPhaseSeconds(phaseValues, "the serial loops of selecting the sequences", selectSerialSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "planning the alignment batches", planSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "waiting for the last alignment batch of a fetch", batchTailSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "waiting for the candidate pairs", prefilterWaitSeconds);
