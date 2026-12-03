@@ -177,8 +177,13 @@ public:
     // kept for writeNodeLog
     static void printPhaseValues(const std::string &values);
     static void writeNodeLog(const std::string &file);
-    // for a Debug::Progress(100)
-    static void printProgress(Debug::Progress &progress, size_t before, size_t after, size_t total);
+    struct Progress {
+        Progress() : printedPercent(0), printedSeconds(0) {}
+        Timer timer;
+        size_t printedPercent;
+        double printedSeconds;
+    };
+    static void printProgress(Progress &progress, size_t before, size_t after, size_t total);
     static std::string formatBytes(size_t bytes);
 
     class WorkQueue {

@@ -1606,7 +1606,7 @@ static std::string sendFingerprints(Parameters &par, DBReader<DBKeyType> &seqDbr
     std::vector<size_t> rowBits(pref.hashRangeCount);
     pref.sendSplitKeySplitOffsets.assign(1, 0);
     std::vector<KeySplit> ownKeySplits;
-    Debug::Progress progress(100);
+    MMseqsNode::Progress progress;
     size_t ownSendSplits = sendQueue.getItemCount(MMseqsNode::rank);
     double extractSeconds = 0;
     double rowSeconds = 0;
@@ -2231,7 +2231,7 @@ static void storeNeededGroups(const Parameters &par, const KmerExchange &exchang
 template <typename T, bool includeAdjacency, typename L>
 static std::string sendCandidates(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatrix *subMat, const KmerExchange &exchange, KeySplitPref &pref,
                                   const std::vector<std::vector<PrefExchangeFile> > &markGroups, size_t &sentSize) {
-    Debug::Progress progress(100);
+    MMseqsNode::Progress progress;
     double sequenceWaitAtStart = seqDbr.getReadWaitSeconds();
     std::vector<PrefExchangeWriter> writers = createPrefExchangeWriters(par.db2 + ".candidates", pref.hashRangeGroups);
     // a --local-tmp spill, if one may come, gets its own write queue
@@ -2581,7 +2581,7 @@ static std::string answerHashRanges(const Parameters &par, const KmerExchange &e
                                     size_t &passCount) {
     Timer firstReadTimer;
     const std::string phase = isPickingReps ? "picking representatives" : "marking shared k-mer hashes";
-    Debug::Progress progress(100);
+    MMseqsNode::Progress progress;
     size_t memoryLimit = exchange.keySplitMemoryLimit - std::min(exchange.keySplitMemoryLimit, getHeldMemory(pref));
     size_t firstHashRange = pref.hashRangeNodeOffsets[MMseqsNode::rank];
     size_t ownHashRanges = pref.hashRangeNodeOffsets[MMseqsNode::rank + 1] - firstHashRange;
@@ -3335,7 +3335,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
     double sortSeconds = 0;
     double encodeSeconds = 0;
     double keySplitSeconds[3] = {0, 0, 0};
-    Debug::Progress progress(100);
+    MMseqsNode::Progress progress;
     PrefExchangeWriter countWriter(getPrefExchangeName(par.db2 + ".piece_counts", MMseqsNode::rank, 0));
     AnswerGroupParts repParts(par.db2 + ".reps", REP_FILES, repGroups);
     countKeySplitAnswers(par, pref, repParts);
@@ -3964,7 +3964,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
 
 static std::string writeSizeClasses(const Parameters &par, const KmerExchange &exchange, KeySplitPref &pref, const std::vector<PrefExchangeFile> &countFiles, size_t &classSize) {
     Timer firstReadTimer;
-    Debug::Progress progress(100);
+    MMseqsNode::Progress progress;
     std::string prefix = par.db2 + ".piece_counts";
     size_t firstPartition = pref.partitionNodeOffsets[MMseqsNode::rank];
     size_t ownPartitions = pref.partitionNodeOffsets[MMseqsNode::rank + 1] - firstPartition;
@@ -4581,7 +4581,7 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
 
 static void serveSeedMembers(const Parameters &par, DBReader<DBKeyType> &seqDbr, const KmerExchange &exchange, std::string &values) {
     Timer timer;
-    Debug::Progress progress(100);
+    MMseqsNode::Progress progress;
     std::vector<int> requestFds(MMseqsNode::count);
     std::vector<size_t> flushCounts(MMseqsNode::count);
     std::vector<std::vector<size_t> > columns(MMseqsNode::count);

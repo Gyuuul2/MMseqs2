@@ -2150,7 +2150,7 @@ struct AcceptedPairClustering {
           smallSetFiles(setCoverPrefix + "_clustered_sets", memoryLimit, assigned), largeSetFiles(setCoverPrefix + "_clustered_large", memoryLimit), waitSeconds(0), logReadSeconds(0), assignedKeysWriteSeconds(0),
           mergeSeconds(0), freePairSeconds(0), firstRepSeconds(0), sharingRepSeconds(0), keyCodeSeconds(0), serialSeconds(0), serialWords(0), roundCount(0),
           writerWaitSeconds(0), repFindSeconds(0), stepCopySeconds(0), setCoverSeconds(0), bitsWriteSeconds(0), pollCount(0), stepCount(0), stepWordTotal(0), maxStepWords(0),
-          stepRepTotal(0), stepKeyTotal(0), maxStepKeys(0), clusteredOrderKey(0), isIdle(false), progress(100) {
+          stepRepTotal(0), stepKeyTotal(0), maxStepKeys(0), clusteredOrderKey(0), isIdle(false) {
 #ifdef MADV_HUGEPAGE
         // random probes of a bitmap larger than the TLB reach
         madvise(assigned, assignedWords * sizeof(uint64_t), MADV_HUGEPAGE);
@@ -3024,7 +3024,7 @@ private:
     size_t clusteredOrderKey;
     bool isIdle;
     Timer gapTimer;
-    Debug::Progress progress;
+    MMseqsNode::Progress progress;
 };
 
 static void reportServedCopyProblem(const Parameters &par, const std::string &problem, std::string &phaseValues) {

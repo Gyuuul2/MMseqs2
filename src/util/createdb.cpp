@@ -943,7 +943,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     size_t readBytes = 0;
     size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
     size_t entryBufferBytes = static_cast<size_t>(memoryLimit * 0.95) / (2 * localThreads);
-    Debug::Progress progress(100);
+    MMseqsNode::Progress progress;
 #pragma omp parallel num_threads(localThreads) reduction(+:emptySequenceCount)
     {
         char *buffer = new(std::nothrow) char[entryBufferBytes];
@@ -1421,7 +1421,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         for (size_t fileType = 0; fileType < DATA_FILE_TYPE_COUNT; fileType++) {
             outputBytes += (isSpooled && fileType == SEQUENCE_DATA) ? sentSequenceSize : dataFileBytes[fileType * MMseqsNode::count + MMseqsNode::rank];
         }
-        Debug::Progress writeProgress(100);
+        MMseqsNode::Progress writeProgress;
         size_t writtenPercent = 0;
         std::atomic<size_t> writeTotal(outputBytes);
         batchWriter.setReport([&](size_t writtenBytes) {
