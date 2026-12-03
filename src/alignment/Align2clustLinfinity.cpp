@@ -11,6 +11,7 @@
 #include <climits>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <cstring>
@@ -3826,7 +3827,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     bool isWaitingForMaster = false;
     // one load of seqDbr at a time
     std::mutex sourceMutex;
-    // shared by copies from cached blocks outside sourceMutex, exclusive by a load
+    // shared by copies outside sourceMutex, exclusive by a load
     std::shared_timed_mutex cachedBlockMutex;
     std::vector<DBKeyType> loadKeys;
     size_t servedFileCount = 0;
@@ -3884,11 +3885,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 }
             }
             // cached keys need no load, cached blocks are freed only by a load
-            std::shared_lock<std::shared_timed_mutex> cachedCopyLock(cachedBlockMutex, std::defer_lock);
-            if (isCached) {
-                cachedCopyLock.lock();
-                sourceLock.unlock();
-            } else {
+            if (isCached == false) {
                 // keys still to load ascend in each copy and fetch
                 size_t freeKeyEnd = *std::min_element(copyKeyBegins.begin(), copyKeyBegins.end());
                 {
@@ -3904,6 +3901,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 std::lock_guard<std::shared_timed_mutex> loadLock(cachedBlockMutex);
                 seqDbr.loadData(loadKeys, freeKeyEnd);
             }
+            std::shared_lock<std::shared_timed_mutex> cachedCopyLock(cachedBlockMutex);
+            sourceLock.unlock();
             if (loadSeconds != NULL) {
                 *loadSeconds += loadTimer.getTimediff();
             }
@@ -4907,8 +4906,9 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                         blockCopyError = writeError;
                     }
                     if (blockCopyError == 0) {
-                        // load plans and reads its blocks under sourceMutex
+                        // load plans and reads its blocks under sourceMutex, a copy reads them under cachedBlockMutex
                         std::lock_guard<std::mutex> sourceLock(sourceMutex);
+                        std::lock_guard<std::shared_timed_mutex> loadLock(cachedBlockMutex);
                         seqDbr.setLocalBlock(servedBlockCopy.blocks[copiedBlockCount]);
                         copiedBlockCount++;
                     } else {
@@ -5097,6 +5097,15 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     std::thread selectThread([&]() {
 #ifdef OPENMP
         omp_set_num_threads(selectThreadCount);
+#endif
+#ifdef SCHED_IDLE
+        // the selector team runs on cores the align team leaves idle
+#pragma omp parallel
+        {
+            struct sched_param param;
+            param.sched_priority = 0;
+            sched_setscheduler(0, SCHED_IDLE, &param);
+        }
 #endif
         std::unique_lock<std::mutex> lock(selectMutex);
         for (;;) {
