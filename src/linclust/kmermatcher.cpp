@@ -1125,6 +1125,22 @@ static void sortSeqPairsByRepSequence(PackedSeqPair<T, Upper> *writeSeqPair, siz
     SORT_PARALLEL(writeSeqPair, writeSeqPair + pairCount);
 }
 
+// first rep key of each thread so that the threads get the same amount of sequence data
+static std::vector<size_t> getThreadKeyOffsets(DBReader<DBKeyType> &seqDbr, int threads) {
+    std::vector<size_t> threadKeyOffsets(threads, static_cast<size_t>(seqDbr.getLastKey()) + 1);
+    threadKeyOffsets[0] = 0;
+    const DBReader<DBKeyType>::Index *index = seqDbr.getIndex();
+    size_t dataSize = 0;
+    for (size_t id = 0, thread = 1; id < seqDbr.getSize() && thread < static_cast<size_t>(threads); id++) {
+        while (thread < static_cast<size_t>(threads) && dataSize * threads >= thread * seqDbr.getDataSize()) {
+            threadKeyOffsets[thread] = std::max(threadKeyOffsets[thread - 1], static_cast<size_t>(index[id].id));
+            thread++;
+        }
+        dataSize += index[id].length;
+    }
+    return threadKeyOffsets;
+}
+
 template <typename T, bool includeAdjacency, typename L, typename KmerPositionType, typename SeqPairType>
 static void runIteration(
     AssignGroupMask mask, int &iteration, size_t &writePos,
@@ -1134,7 +1150,7 @@ static void runIteration(
     DBReader<DBKeyType> &seqDbr, Parameters &par,
     unsigned char *countTable,
     SequenceWeights *sequenceWeights,
-    std::vector<size_t> &threadOffsets, Timer &timer) {
+    std::vector<size_t> &threadOffsets, const std::vector<size_t> &threadKeyOffsets, Timer &timer) {
 
     timer.reset();
     if (Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)) {
@@ -1161,16 +1177,14 @@ static void runIteration(
 
     if (hashEndRange != SIZE_T_MAX || par.needWriteBuffer) {
         std::vector<size_t> threadQueryOffsets(par.threads + 1);
-        size_t qSplitSize = seqDbr.getSize() / par.threads;
         threadQueryOffsets[0] = 0;
 
         const bool isNucleotide =
             Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES);
 #pragma omp parallel for schedule(dynamic, 1) num_threads(par.threads)
         for (int thread = 1; thread < par.threads; thread++) {
-            size_t startqid = qSplitSize * thread;
             SeqPairType *it = std::lower_bound(
-                writeSeqPair, writeSeqPair + writePos, startqid,
+                writeSeqPair, writeSeqPair + writePos, threadKeyOffsets[thread],
                 [isNucleotide](const SeqPairType &elem, size_t k) {
                     return (isNucleotide ? BIT_CLEAR(elem.getKmer(), 63) : elem.getKmer()) < k;
                 });
@@ -1358,12 +1372,16 @@ SeqPairType *doComputation(
 
     int iteration = 0;
     size_t writePos = 0;
+    std::vector<size_t> threadKeyOffsets;
+    if (hashEndRange != SIZE_T_MAX || par.needWriteBuffer) {
+        threadKeyOffsets = getThreadKeyOffsets(seqDbr, par.threads);
+    }
 
     runIteration<T, includeAdjacency, L>(
         AssignGroupFeature::Default, iteration, writePos,
         hashEndRange, splitFile, hashSeqPair, writeSeqPair,
         seqDbr, par, countTable,
-        sequenceWeights, threadOffsets, timer);
+        sequenceWeights, threadOffsets, threadKeyOffsets, timer);
 
     if (hasFeature(assignGroupMask, AssignGroupFeature::AdjacentSeq)) {
         for (int iter = 0; iter < par.adjIteration; iter++) {
@@ -1371,7 +1389,7 @@ SeqPairType *doComputation(
                 AssignGroupFeature::AdjacentSeq, iteration, writePos,
                 hashEndRange, splitFile, hashSeqPair, writeSeqPair,
                 seqDbr, par, countTable,
-                sequenceWeights, threadOffsets, timer);
+                sequenceWeights, threadOffsets, threadKeyOffsets, timer);
         }
     }
 
@@ -1381,7 +1399,7 @@ SeqPairType *doComputation(
                 AssignGroupFeature::CountTable, iteration, writePos,
                 hashEndRange, splitFile, hashSeqPair, writeSeqPair,
                 seqDbr, par, countTable,
-                sequenceWeights, threadOffsets, timer);
+                sequenceWeights, threadOffsets, threadKeyOffsets, timer);
         }
     }
 
@@ -1744,12 +1762,12 @@ static KmerPositionType *doComputationWithoutDiagonal(size_t totalKmers, size_t 
     Debug(Debug::INFO) << timer.lap() << "\n";
 
     if (hashEndRange != SIZE_T_MAX) {
+        std::vector<size_t> threadKeyOffsets = getThreadKeyOffsets(seqDbr, par.threads);
         std::vector<size_t> threadQueryOffsets(par.threads + 1);
-        size_t qSplitSize = seqDbr.getSize() / par.threads;
         threadQueryOffsets[0] = 0;
         for (int thread = 1; thread < par.threads; thread++) {
             KmerGroupRepSeq *it = std::lower_bound(
-                groupRepSeqs, groupRepSeqs + groupRepSeqCount, qSplitSize * thread,
+                groupRepSeqs, groupRepSeqs + groupRepSeqCount, threadKeyOffsets[thread],
                 [](const KmerGroupRepSeq &elem, size_t k) { return elem.repSeqId < k; });
             threadQueryOffsets[thread] = it - groupRepSeqs;
         }
