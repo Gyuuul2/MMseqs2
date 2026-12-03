@@ -3485,7 +3485,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     std::atomic<bool> isPrefilterWaited(false);
     std::condition_variable prefilterReadCondition;
     // prefilter reader issues and waits for every pref read
-    const auto fillNextPrefilterBuffer = [&](bool isWaiting, bool isPrefilterReader) {
+    const auto fillNextPrefilterBuffer = [&](bool isWaiting, bool isPrefilterReader, bool isOneStep) {
         std::unique_lock<std::mutex> taskLock(prefilterFillMutex, std::defer_lock);
         if (isWaiting) {
             isPrefilterWaited = true;
@@ -3521,7 +3521,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 prefilterReadCondition.wait(taskLock, [&]() { return prefilterReader.isReadStepNext() == false; });
                 isPrefilterWaited = false;
             }
-            isFilled = prefilterReader.fillPrefilterBuffer(prefilterRecords[next % 3], prefilterTargets[next % 3], maxFetchSize, static_cast<size_t>(2.0 * fetchAheadSeconds.load() * alignedCellsPerSecond.load()), isWaiting == false);
+            isFilled = prefilterReader.fillPrefilterBuffer(prefilterRecords[next % 3], prefilterTargets[next % 3], maxFetchSize, static_cast<size_t>(2.0 * fetchAheadSeconds.load() * alignedCellsPerSecond.load()), isOneStep);
         } while (isWaiting && isFilled == false);
         prefilterReadCondition.notify_all();
         bool isHanded = isPrefilterReader == false && prefilterReader.isReadStepNext();
@@ -3549,7 +3549,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         // empty prefilter buffer is the last one
         if (prefilterRecordPos[prefilterBuffer] == prefilterRecords[prefilterBuffer].size() && prefilterRecords[prefilterBuffer].empty() == false) {
             Timer waitTimer;
-            fillNextPrefilterBuffer(true, ioThreadCount == 0);
+            fillNextPrefilterBuffer(true, ioThreadCount == 0, false);
             std::unique_lock<std::mutex> lock(prefilterBufferMutex);
             prefilterBufferCondition.wait(lock, [&]() { return filledPrefilterBufferCount > usedPrefilterBufferCount; });
             prefilterBuffer = usedPrefilterBufferCount++ % 3;
@@ -4791,9 +4791,10 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         std::unique_lock<std::mutex> taskLock(clusterMutex, std::try_to_lock);
         return taskLock.owns_lock() && clustering != NULL && clustering->step() == AcceptedPairClustering::STEP_WORKED;
     };
-    // work the waiting main thread needs, else work other nodes need
+    // work the waiting main thread needs, else work other nodes need, else decode the next prefilter buffer with its team
     const auto runWaitTasks = [&]() {
-        return receiveSequences() || joinSharedLoop() || copyOwnKeysAhead() || (memberExchange != NULL && memberExchange->serveRequests()) || serveSequences() || clusterStep();
+        return receiveSequences() || joinSharedLoop() || copyOwnKeysAhead() || (memberExchange != NULL && memberExchange->serveRequests()) || serveSequences() || clusterStep()
+               || fillNextPrefilterBuffer(false, ioThreadCount == 0, false);
     };
     const auto runIoLoop = [&](bool isPrefilterReader) {
         for (unsigned int polls = 0;;) {
@@ -4814,7 +4815,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             hasWorked |= joinSharedLoop();
             hasWorked |= copyOwnKeysAhead();
             hasWorked |= memberExchange != NULL && memberExchange->preloadNextRange();
-            hasWorked |= fillNextPrefilterBuffer(false, isPrefilterReader);
+            hasWorked |= fillNextPrefilterBuffer(false, isPrefilterReader, true);
             if (hasWorked == false) {
                 std::unique_lock<std::mutex> copyLock(blockCopyMutex, std::try_to_lock);
                 if (copyLock.owns_lock() && copiedBlockCount != reservedBlockCount && blockCopyError == 0) {
