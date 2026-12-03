@@ -315,6 +315,123 @@ int mergeSequentialByJointIndex(
     return 0;
 }
 
+static bool compareByLengthDescending(const std::pair<size_t, size_t> &x, const std::pair<size_t, size_t> &y) {
+    return (x.first != y.first) ? x.first > y.first : x.second < y.second;
+}
+
+// rewrites a database written in key order so that key identifierOffset + i holds the entry lengthOrder[i].second
+static void writeInLengthOrder(DBReader<DBKeyType> &reader, const std::string &dataFile, const std::vector<std::pair<size_t, size_t>> &lengthOrder,
+                               size_t identifierOffset, size_t threads, size_t memoryLimit) {
+    const DBReader<DBKeyType>::Index *index = reader.getIndex();
+    const size_t entries = reader.getSize();
+    std::vector<size_t> outOffsets(entries);
+    std::vector<size_t> dataOffsets(threads + 1, 0);
+    std::vector<size_t> indexOffsets(threads + 1, 0);
+
+    size_t arrayMemory = entries * (sizeof(std::pair<size_t, size_t>) + sizeof(size_t));
+    size_t chunkSize = (memoryLimit > arrayMemory) ? (memoryLimit - arrayMemory) / (2 * threads) : 0;
+    chunkSize = std::min(chunkSize, std::min((reader.getDataSize() + threads - 1) / threads, static_cast<size_t>(64 * 1024 * 1024)));
+    std::vector<size_t> chunkStarts;
+    size_t maxChunkSize = 0;
+    for (size_t i = 0, currentSize = 0; i < entries; i++) {
+        if (i == 0 || currentSize + index[i].length > chunkSize) {
+            chunkStarts.push_back(i);
+            currentSize = 0;
+        }
+        currentSize += index[i].length;
+        maxChunkSize = std::max(maxChunkSize, currentSize);
+    }
+    chunkStarts.push_back(entries);
+
+    std::string dataFileTmp = dataFile + ".tmp";
+    std::string indexFile = dataFile + ".index";
+    std::string indexFileTmp = indexFile + ".tmp";
+    FILE *dataIn = FileUtil::openFileOrDie(dataFile.c_str(), "r", true);
+    FILE *dataOut = FileUtil::openAndDelete(dataFileTmp.c_str(), "w");
+    FILE *indexOut = FileUtil::openAndDelete(indexFileTmp.c_str(), "w");
+#pragma omp parallel num_threads(threads)
+    {
+        std::vector<char> indexBuffer(1024 * 1024);
+#pragma omp for schedule(static)
+        for (size_t block = 0; block < threads; block++) {
+            for (size_t i = entries * block / threads; i < entries * (block + 1) / threads; i++) {
+                dataOffsets[block + 1] += index[lengthOrder[i].second].length;
+            }
+        }
+#pragma omp single
+        for (size_t block = 0; block < threads; block++) {
+            dataOffsets[block + 1] += dataOffsets[block];
+        }
+#pragma omp for schedule(static)
+        for (size_t block = 0; block < threads; block++) {
+            size_t offset = dataOffsets[block];
+            for (size_t i = entries * block / threads; i < entries * (block + 1) / threads; i++) {
+                size_t id = lengthOrder[i].second;
+                outOffsets[id] = offset;
+                indexOffsets[block + 1] += DBWriter::indexToBuffer(indexBuffer.data(), identifierOffset + i, offset, index[id].length);
+                offset += index[id].length;
+            }
+        }
+#pragma omp single
+        for (size_t block = 0; block < threads; block++) {
+            indexOffsets[block + 1] += indexOffsets[block];
+        }
+#pragma omp for schedule(static)
+        for (size_t block = 0; block < threads; block++) {
+            size_t writeOffset = indexOffsets[block];
+            size_t bufferPos = 0;
+            for (size_t i = entries * block / threads; i < entries * (block + 1) / threads; i++) {
+                if (bufferPos + 1024 > indexBuffer.size()) {
+                    FileUtil::pwriteAll(fileno(indexOut), indexFileTmp.c_str(), indexBuffer.data(), bufferPos, writeOffset);
+                    writeOffset += bufferPos;
+                    bufferPos = 0;
+                }
+                size_t id = lengthOrder[i].second;
+                bufferPos += DBWriter::indexToBuffer(indexBuffer.data() + bufferPos, identifierOffset + i, outOffsets[id], index[id].length);
+            }
+            FileUtil::pwriteAll(fileno(indexOut), indexFileTmp.c_str(), indexBuffer.data(), bufferPos, writeOffset);
+        }
+
+        std::vector<char> readBuffer(maxChunkSize);
+        std::vector<char> writeBuffer(maxChunkSize);
+        std::vector<size_t> chunkOrder;
+#pragma omp for schedule(dynamic, 1)
+        for (size_t chunk = 0; chunk < chunkStarts.size() - 1; chunk++) {
+            size_t first = chunkStarts[chunk];
+            size_t last = chunkStarts[chunk + 1];
+            size_t readOffset = index[first].offset;
+            FileUtil::preadAll(fileno(dataIn), dataFile.c_str(), readBuffer.data(), index[last - 1].offset + index[last - 1].length - readOffset, readOffset);
+            chunkOrder.resize(last - first);
+            for (size_t i = first; i < last; i++) {
+                chunkOrder[i - first] = i;
+            }
+            SORT_SERIAL(chunkOrder.begin(), chunkOrder.end(), [&outOffsets](size_t x, size_t y) {
+                return outOffsets[x] < outOffsets[y];
+            });
+            size_t runStart = 0;
+            size_t runOffset = outOffsets[chunkOrder[0]];
+            size_t writePos = 0;
+            for (size_t i = 0; i < chunkOrder.size(); i++) {
+                size_t id = chunkOrder[i];
+                if (outOffsets[id] != runOffset + writePos - runStart) {
+                    FileUtil::pwriteAll(fileno(dataOut), dataFileTmp.c_str(), writeBuffer.data() + runStart, writePos - runStart, runOffset);
+                    runStart = writePos;
+                    runOffset = outOffsets[id];
+                }
+                memcpy(writeBuffer.data() + writePos, readBuffer.data() + index[id].offset - readOffset, index[id].length);
+                writePos += index[id].length;
+            }
+            FileUtil::pwriteAll(fileno(dataOut), dataFileTmp.c_str(), writeBuffer.data() + runStart, writePos - runStart, runOffset);
+        }
+    }
+    if (fclose(dataIn) != 0 || fclose(dataOut) != 0 || fclose(indexOut) != 0) {
+        Debug(Debug::ERROR) << "Cannot close database " << dataFile << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    FileUtil::move(dataFileTmp.c_str(), dataFile.c_str());
+    FileUtil::move(indexFileTmp.c_str(), indexFile.c_str());
+}
+
 void processSeqBatch(Parameters & par, DBWriter &seqWriter, DBWriter &hdrWriter, BaseMatrix *subMat, int querySeqType,
                      Masker ** masker, Sequence ** seqs, size_t currId,
                      std::vector<std::pair<std::vector<char>, std::string>> &entries, const size_t entriesSize,
@@ -1574,7 +1691,9 @@ int createdb(int argc, const char **argv, const Command& command) {
             EXIT(EXIT_FAILURE);
         }
         dbInput = true;
-        par.createdbMode = Parameters::SEQUENCE_SPLIT_MODE_HARD;
+        if (par.createdbMode != Parameters::SEQUENCE_SPLIT_MODE_LENGTH_DESCENDING) {
+            par.createdbMode = Parameters::SEQUENCE_SPLIT_MODE_HARD;
+        }
     }
 
     int dbType = -1;
@@ -1591,6 +1710,14 @@ int createdb(int argc, const char **argv, const Command& command) {
     if (par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_SOFT && par.shuffleDatabase) {
         Debug(Debug::WARNING) << "Shuffle database cannot be combined with --createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_SOFT << "\n";
         Debug(Debug::WARNING) << "We recompute with --shuffle 0\n";
+        par.shuffleDatabase = false;
+    }
+
+    if (par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_LENGTH_DESCENDING && par.shuffleDatabase) {
+        if (par.PARAM_SHUFFLE.wasSet) {
+            Debug(Debug::WARNING) << "Shuffle database cannot be combined with --createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LENGTH_DESCENDING << "\n";
+            Debug(Debug::WARNING) << "We recompute with --shuffle 0\n";
+        }
         par.shuffleDatabase = false;
     }
 
@@ -1621,8 +1748,8 @@ int createdb(int argc, const char **argv, const Command& command) {
     }
 
     const unsigned int shuffleSplits = par.shuffleDatabase ? 32 : 1;
-    if ((par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_SOFT || par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH)
-        && par.compressed) {
+    if ((par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_SOFT || par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH
+         || par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_LENGTH_DESCENDING) && par.compressed) {
         if (MMseqsNode::isMaster()) {
             Debug(Debug::WARNING) << "Compressed database cannot be combined with --createdb-mode " << par.createdbMode << "\n";
             Debug(Debug::WARNING) << "We recompute with --compressed 0\n";
@@ -1857,7 +1984,7 @@ int createdb(int argc, const char **argv, const Command& command) {
                 // +2 to emulate the \n\0
                 hdrWriter.writeIndexEntry(id, headerFileOffset + e.headerOffset, (e.sequenceOffset-e.headerOffset)+1, 0);
                 seqWriter.writeIndexEntry(id, seqFileOffset + e.sequenceOffset, e.sequence.l+2, 0);
-            } else if (par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_HARD) {
+            } else if (par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_HARD || par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_LENGTH_DESCENDING) {
                 hdrWriter.writeData(header.c_str(), header.length(), id, splitIdx);
                 seqWriter.writeStart(splitIdx);
                 seqWriter.writeAdd(e.sequence.s, e.sequence.l, splitIdx);
@@ -1957,6 +2084,30 @@ int createdb(int argc, const char **argv, const Command& command) {
         if (par.shuffleDatabase == true) {
             DBWriter::createRenumberedDB(dataFile, indexFile, "", "", DBReader<DBKeyType>::LINEAR_ACCCESS);
             DBWriter::createRenumberedDB(hdrDataFile, hdrIndexFile, "", "", DBReader<DBKeyType>::LINEAR_ACCCESS);
+        }
+        if (par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_LENGTH_DESCENDING) {
+            DBReader<DBKeyType> seqReader(dataFile.c_str(), indexFile.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX);
+            seqReader.open(DBReader<DBKeyType>::NOSORT);
+            std::vector<std::pair<size_t, size_t>> lengthOrder(seqReader.getSize());
+#pragma omp parallel for schedule(static) num_threads(par.threads)
+            for (size_t i = 0; i < lengthOrder.size(); i++) {
+                lengthOrder[i] = std::make_pair(seqReader.getEntryLen(i), i);
+            }
+            SORT_PARALLEL(lengthOrder.begin(), lengthOrder.end(), compareByLengthDescending);
+            std::vector<unsigned int> sortedLookup(lengthOrder.size());
+#pragma omp parallel for schedule(static) num_threads(par.threads)
+            for (size_t i = 0; i < lengthOrder.size(); i++) {
+                sortedLookup[i] = sourceLookup[0][lengthOrder[i].second];
+            }
+            sourceLookup[0].swap(sortedLookup);
+            size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
+            writeInLengthOrder(seqReader, dataFile, lengthOrder, par.identifierOffset, par.threads, memoryLimit);
+            seqReader.close();
+            DBReader<DBKeyType> hdrReader(hdrDataFile.c_str(), hdrIndexFile.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX);
+            hdrReader.open(DBReader<DBKeyType>::NOSORT);
+            writeInLengthOrder(hdrReader, hdrDataFile, lengthOrder, par.identifierOffset, par.threads, memoryLimit);
+            hdrReader.close();
+            Debug(Debug::INFO) << "Sort by length in " << timer.lap() << "\n";
         }
         if (par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_SOFT) {
             if (filenames.size() == 1) {
