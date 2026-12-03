@@ -3854,11 +3854,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     const auto copyEntries = [&](const DBKeyType *keys, size_t keyCount, const size_t *offsets, char *data, std::vector<DBKeyType> *rawKeys, size_t maxLoadSize, double *loadSeconds) {
         size_t loadRange = SIZE_MAX;
         size_t copyKeyBegin = SIZE_MAX;
-        int copyThreads = 1;
-#ifdef OPENMP
-        copyThreads = omp_get_max_threads();
-#endif
-        std::vector<std::vector<size_t> > threadRawEntries(copyThreads);
+        std::vector<std::vector<size_t> > chunkRawEntries(par.threads - ioThreadCount);
         for (size_t first = 0; first < keyCount;) {
             const size_t loadFirst = first;
             // with the block cache a small load reads one block
@@ -3914,20 +3910,16 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             if (loadSeconds != NULL) {
                 *loadSeconds += loadTimer.getTimediff();
             }
-            for (size_t thread = 0; thread < threadRawEntries.size(); thread++) {
-                threadRawEntries[thread].clear();
+            for (size_t chunk = 0; chunk < chunkRawEntries.size(); chunk++) {
+                chunkRawEntries[chunk].clear();
             }
-#pragma omp parallel num_threads(copyThreads)
-            {
-                unsigned int thread_idx = 0;
-#ifdef OPENMP
-                thread_idx = static_cast<unsigned int>(omp_get_thread_num());
-#endif
-                // static chunks give a thread ascending keys
+            // chunks in key order keep the raw keys ascending
+            const size_t loadKeyCount = first - loadFirst;
+            runSharedLoop(chunkRawEntries.size(), [&](size_t chunk) {
                 size_t packRange = SIZE_MAX;
                 DBReader<DBKeyType>::LoadedBufferCursor cursor;
-#pragma omp for schedule(static)
-                for (size_t i = loadFirst; i < first; i++) {
+                const size_t chunkEnd = loadFirst + loadKeyCount * (chunk + 1) / chunkRawEntries.size();
+                for (size_t i = loadFirst + loadKeyCount * chunk / chunkRawEntries.size(); i < chunkEnd; i++) {
                     // bits are never cleared
                     if (isAssigned(keys[i])) {
                         memset(data + offsets[i], 0, offsets[i + 1] - offsets[i]);
@@ -3938,14 +3930,13 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                         memcpy(data + offsets[i], entry, offsets[i + 1] - offsets[i]);
                     } else if (packEntry(entry, seqDbr.getSeqLenFromRange(packRange, keys[i]) + 2, data + offsets[i]) == false) {
                         data[offsets[i]] = PACKED_RAW_CODE;
-                        threadRawEntries[thread_idx].push_back(i);
+                        chunkRawEntries[chunk].push_back(i);
                     }
                 }
-            }
-            // static parts of the threads follow in key order
-            for (size_t thread = 0; rawKeys != NULL && thread < threadRawEntries.size(); thread++) {
-                for (size_t j = 0; j < threadRawEntries[thread].size(); j++) {
-                    rawKeys->push_back(keys[threadRawEntries[thread][j]]);
+            });
+            for (size_t chunk = 0; rawKeys != NULL && chunk < chunkRawEntries.size(); chunk++) {
+                for (size_t j = 0; j < chunkRawEntries[chunk].size(); j++) {
+                    rawKeys->push_back(keys[chunkRawEntries[chunk][j]]);
                 }
             }
         }
