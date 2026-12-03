@@ -3900,22 +3900,22 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 *std::find(copyKeyBegins.begin(), copyKeyBegins.end(), copyKeyBegin) = keys[loadFirst];
             }
             copyKeyBegin = keys[loadFirst];
-            loadKeys.clear();
-            for (size_t i = loadFirst; i < first; i++) {
-                if (isAssigned(keys[i]) == false) {
-                    loadKeys.push_back(keys[i]);
-                }
-            }
             size_t block = SIZE_MAX;
             bool isCached = true;
-            for (size_t i = 0; i < loadKeys.size(); i++) {
-                if (block == SIZE_MAX || loadKeys[i] < blockKeyOffsets[block] || loadKeys[i] >= blockKeyOffsets[block + 1]) {
-                    block = seqDbr.getKeyBlock(loadKeys[i]);
-                    isCached = isCached && seqDbr.isCachedBlock(block);
+            for (size_t i = loadFirst; i < first && isCached; i++) {
+                if (isAssigned(keys[i]) == false && (block == SIZE_MAX || keys[i] < blockKeyOffsets[block] || keys[i] >= blockKeyOffsets[block + 1])) {
+                    block = seqDbr.getKeyBlock(keys[i]);
+                    isCached = seqDbr.isCachedBlock(block);
                 }
             }
             // cached keys need no load, cached blocks are freed only by a load
             if (isCached == false) {
+                loadKeys.clear();
+                for (size_t i = loadFirst; i < first; i++) {
+                    if (isAssigned(keys[i]) == false) {
+                        loadKeys.push_back(keys[i]);
+                    }
+                }
                 // keys still to load ascend in each copy and fetch
                 size_t freeKeyEnd = *std::min_element(copyKeyBegins.begin(), copyKeyBegins.end());
                 {
@@ -4614,6 +4614,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                     codesEnd--;
                 }
                 servedKeys.clear();
+                requestOffsets.resize(1);
                 const char *code = requesterCodes.data();
                 size_t keyRange = SIZE_MAX;
                 while (passKeyCount + servedKeys.size() < maxServedKeys && code < codesEnd) {
@@ -4624,26 +4625,18 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                         break;
                     }
                     servedKeys.push_back(key);
+                    requestOffsets.push_back((keySize == 0) ? 0 : getPackedEntrySize(keySize));
                     requester.lastKey = key;
                     code = nextCode;
                     passEntrySize += keySize;
+                    servedEntrySize += keySize;
                 }
                 requester.codePos += code - requesterCodes.data();
                 const DBKeyType *keys = servedKeys.data();
                 size_t keyCount = servedKeys.size();
                 // bitmap of a piece takes whole bytes
                 passKeyCount += (keyCount + 7) / 8 * 8;
-                requestOffsets.resize(keyCount + 1);
                 requestOffsets[0] = (keyCount + 7) / 8;
-#pragma omp parallel
-                {
-                    size_t servedKeyRange = SIZE_MAX;
-#pragma omp for schedule(static)
-                    for (size_t j = 0; j < keyCount; j++) {
-                        size_t packedSize = getPackedEntrySize(seqDbr.getSeqLenFromRange(servedKeyRange, keys[j]) + 2);
-                        requestOffsets[j + 1] = isAssigned(keys[j]) ? 0 : packedSize;
-                    }
-                }
                 for (size_t j = 0; j < keyCount; j++) {
                     requestOffsets[j + 1] += requestOffsets[j];
                 }
@@ -4675,10 +4668,6 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 servedFileData.resize(pieceOffset + pieceSize + requestOffsets[rawKeys.size()]);
                 copyEntries(rawKeys.data(), rawKeys.size(), requestOffsets.data(), servedFileData.data() + pieceOffset + pieceSize, NULL, BatchReader::MAX_READ_REQUEST_SIZE, NULL);
                 pieceSize += requestOffsets[rawKeys.size()];
-                size_t entryRange = SIZE_MAX;
-                for (size_t j = 0; j < keyCount; j++) {
-                    servedEntrySize += isAssigned(keys[j]) ? 0 : seqDbr.getSeqLenFromRange(entryRange, keys[j]) + 2;
-                }
                 ServedPiece piece = { requester.servedCount, requester.piece, servedFileCount, 0, pieceOffset, pieceSize, keyCount };
                 passPieces.push_back(std::make_pair(node, piece));
                 servedSize += pieceSize;
