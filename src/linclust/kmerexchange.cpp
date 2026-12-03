@@ -3004,6 +3004,22 @@ static size_t getRepPartition(const KeySplitPref &pref, DBKeyType key) {
     return std::upper_bound(pref.partitionFirstKeys.begin(), pref.partitionFirstKeys.end() - 1, key) - pref.partitionFirstKeys.begin() - 1;
 }
 
+// a 12 byte packed pair is the 96 bit number high * 2^64 + low
+struct WidePackedPair {
+    uint32_t high;
+    uint32_t low[2];
+};
+
+static inline uint64_t getPairLow(const WidePackedPair &pair) {
+    uint64_t low;
+    memcpy(&low, pair.low, sizeof(low));
+    return low;
+}
+
+static inline void setPairLow(WidePackedPair &pair, uint64_t low) {
+    memcpy(pair.low, &low, sizeof(low));
+}
+
 // with countBits the copies of a pair compare equal, their counts add up in any order
 struct compareClusterPairs {
     unsigned int countBits;
@@ -3013,6 +3029,9 @@ struct compareClusterPairs {
     }
     bool operator()(uint64_t first, uint64_t second) const {
         return (first >> countBits) < (second >> countBits);
+    }
+    bool operator()(const WidePackedPair &first, const WidePackedPair &second) const {
+        return first.high < second.high || (first.high == second.high && (getPairLow(first) >> countBits) < (getPairLow(second) >> countBits));
     }
 };
 
@@ -3024,6 +3043,9 @@ struct isSameClusterPair {
     }
     bool operator()(uint64_t first, uint64_t second) const {
         return (first >> countBits) == (second >> countBits);
+    }
+    bool operator()(const WidePackedPair &first, const WidePackedPair &second) const {
+        return first.high == second.high && (getPairLow(first) >> countBits) == (getPairLow(second) >> countBits);
     }
 };
 
@@ -3043,12 +3065,22 @@ static inline void setPair(uint64_t &pair, DBKeyType rep, DBKeyType member, cons
     pair = (static_cast<uint64_t>(rep - keys.firstRep) << keys.memberBits) | (member - keys.firstMember);
 }
 
+static inline void setPair(WidePackedPair &pair, DBKeyType rep, DBKeyType member, const PackedPairKeys &keys) {
+    PackedKmerPosition::uint128 value = (static_cast<PackedKmerPosition::uint128>(rep - keys.firstRep) << keys.memberBits) | (member - keys.firstMember);
+    pair.high = static_cast<uint32_t>(value >> 64);
+    setPairLow(pair, static_cast<uint64_t>(value));
+}
+
 static inline DBKeyType getPairRep(const ClusterPair &pair, const PackedPairKeys &) {
     return pair.repKey;
 }
 
 static inline DBKeyType getPairRep(uint64_t pair, const PackedPairKeys &keys) {
     return keys.firstRep + (pair >> keys.memberBits);
+}
+
+static inline DBKeyType getPairRep(const WidePackedPair &pair, const PackedPairKeys &keys) {
+    return keys.firstRep + static_cast<DBKeyType>(((static_cast<PackedKmerPosition::uint128>(pair.high) << 64) | getPairLow(pair)) >> keys.memberBits);
 }
 
 static inline DBKeyType getPairMember(const ClusterPair &pair, const PackedPairKeys &) {
@@ -3059,6 +3091,11 @@ static inline DBKeyType getPairMember(uint64_t pair, const PackedPairKeys &keys)
     return keys.firstMember + (pair & ((static_cast<uint64_t>(1) << keys.memberBits) - 1));
 }
 
+static inline DBKeyType getPairMember(const WidePackedPair &pair, const PackedPairKeys &keys) {
+    PackedKmerPosition::uint128 value = (static_cast<PackedKmerPosition::uint128>(pair.high) << 64) | getPairLow(pair);
+    return keys.firstMember + static_cast<DBKeyType>(value & ((static_cast<PackedKmerPosition::uint128>(1) << keys.memberBits) - 1));
+}
+
 // the copy count is in the low bits of both pair types
 static inline DBKeyType &getPairCountWord(ClusterPair &pair) {
     return pair.memberKey;
@@ -3066,6 +3103,25 @@ static inline DBKeyType &getPairCountWord(ClusterPair &pair) {
 
 static inline uint64_t &getPairCountWord(uint64_t &pair) {
     return pair;
+}
+
+// the low 64 bits of a 12 byte pair are not aligned, so they are counted through a copy
+struct WidePairCountWord {
+    WidePackedPair &pair;
+    operator uint64_t() const {
+        return getPairLow(pair);
+    }
+    void operator+=(uint64_t copies) {
+        setPairLow(pair, getPairLow(pair) + copies);
+    }
+    void operator++(int) {
+        setPairLow(pair, getPairLow(pair) + 1);
+    }
+};
+
+static inline WidePairCountWord getPairCountWord(WidePackedPair &pair) {
+    WidePairCountWord word = { pair };
+    return word;
 }
 
 // first pair of rep, or of the next rep with pairs
@@ -4415,16 +4471,22 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
     size_t repSplitCount = 0;
     size_t regionCount = 0;
     FileUtil::checkRlimitNoFile(fixedOpenFiles + getPartCount(markGroups) + getPartCount(repGroups) + countLocalExchangeFiles(pref) + pref.sendSplitKeySplitOffsets.back() + 2);
-    // 8 byte pairs if the rep and member offsets of every own key split fit below the sentinel
-    bool isPacked = true;
+    // 8 or 12 byte pairs if the rep and member offsets of every own key split fit below the sentinel
+    unsigned int pairBits = 0;
     for (size_t ownKeySplit = 0; ownKeySplit < pref.sendSplitKeySplitOffsets.back(); ownKeySplit++) {
         size_t keySplit = getKeySplitIndex(pref, ownKeySplit);
-        isPacked &= getBitWidth(pref.keySplitRepKeys[keySplit].second - pref.keySplitRepKeys[keySplit].first) + pref.keySplits[keySplit].idBits
-                    + exchange.strandBits + exchange.diagonalBits + exchange.countBits <= 63;
+        pairBits = std::max(pairBits, getBitWidth(pref.keySplitRepKeys[keySplit].second - pref.keySplitRepKeys[keySplit].first) + pref.keySplits[keySplit].idBits
+                                      + exchange.strandBits + exchange.diagonalBits + exchange.countBits);
     }
-    if (isPacked) {
+    size_t pairSize;
+    if (pairBits <= 63) {
+        pairSize = sizeof(uint64_t);
         sent = writeKeySplitPrefs<T, includeAdjacency, L, uint64_t>(par, seqDbr, subMat, exchange, pref, markGroups, repGroups, prefSize, pairCount, sortedPairCount, visitedPairCount, repSplitCount, regionCount);
+    } else if (pairBits <= 95) {
+        pairSize = sizeof(WidePackedPair);
+        sent = writeKeySplitPrefs<T, includeAdjacency, L, WidePackedPair>(par, seqDbr, subMat, exchange, pref, markGroups, repGroups, prefSize, pairCount, sortedPairCount, visitedPairCount, repSplitCount, regionCount);
     } else {
+        pairSize = sizeof(ClusterPair);
         sent = writeKeySplitPrefs<T, includeAdjacency, L, ClusterPair>(par, seqDbr, subMat, exchange, pref, markGroups, repGroups, prefSize, pairCount, sortedPairCount, visitedPairCount, repSplitCount, regionCount);
     }
     std::vector<int> copyFds;
@@ -4450,8 +4512,8 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
     Util::releasePages(pref.writeBuffers, par.threads * KMER_FILE_BUFFER_SIZE);
     delete[] pref.writeBuffers;
     MMseqsNode::addPhaseTime(values, "writing candidate pairs", phaseTimer);
-    MMseqsNode::addPhaseValue(values, "Candidate pairs", SSTR(pairCount) + " written in " + SSTR(repSplitCount) + " write batches in " + SSTR(regionCount) + " parallel regions, " + SSTR(sortedPairCount) + " sorted"
-                                                         + (isPacked ? " as 8 byte records, " : " as 16 byte records, ") + SSTR(visitedPairCount) + " visited");
+    MMseqsNode::addPhaseValue(values, "Candidate pairs", SSTR(pairCount) + " written in " + SSTR(repSplitCount) + " write batches in " + SSTR(regionCount) + " parallel regions, " + SSTR(sortedPairCount) + " sorted as "
+                                                         + SSTR(pairSize) + " byte records, " + SSTR(visitedPairCount) + " visited");
     std::vector<PrefExchangeFile> countFiles = readPrefExchangeFiles(MMseqsNode::barrier(par.db2 + ".piece_counts.done", sent));
     std::vector<std::vector<PrefExchangeFile> > countGroups(1, countFiles);
     removeReleasedPrefExchangeFiles(releasedRemovals[PIECE_COUNT_FILES], prefPrefixes[PIECE_COUNT_FILES], countGroups);
