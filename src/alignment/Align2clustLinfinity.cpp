@@ -3414,6 +3414,68 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     std::condition_variable serviceCondition;
     // I/O threads sleep until it changes
     uint64_t ioWork = 0;
+
+    // chunks of a task loop, idle threads join with their team
+    struct SharedLoop {
+        const std::function<void(size_t)> *body;
+        size_t count;
+        std::atomic<size_t> next;
+        size_t users;
+    };
+    std::mutex sharedLoopMutex;
+    std::condition_variable sharedLoopCondition;
+    std::vector<SharedLoop *> sharedLoops;
+    const auto runLoopChunks = [&](SharedLoop &loop) {
+#pragma omp parallel
+        {
+            for (size_t chunk = loop.next++; chunk < loop.count; chunk = loop.next++) {
+                (*loop.body)(chunk);
+            }
+        }
+    };
+    const std::function<void(size_t, const std::function<void(size_t)> &)> runSharedLoop = [&](size_t count, const std::function<void(size_t)> &body) {
+        SharedLoop loop;
+        loop.body = &body;
+        loop.count = count;
+        loop.next = 0;
+        loop.users = 0;
+        {
+            std::lock_guard<std::mutex> lock(sharedLoopMutex);
+            sharedLoops.push_back(&loop);
+        }
+        {
+            std::lock_guard<std::mutex> lock(serviceMutex);
+            ioWork++;
+        }
+        serviceCondition.notify_all();
+        runLoopChunks(loop);
+        std::unique_lock<std::mutex> lock(sharedLoopMutex);
+        sharedLoops.erase(std::find(sharedLoops.begin(), sharedLoops.end(), &loop));
+        sharedLoopCondition.wait(lock, [&]() { return loop.users == 0; });
+    };
+    const auto joinSharedLoop = [&](const std::function<void(size_t)> *onlyBody = NULL) {
+        SharedLoop *loop = NULL;
+        {
+            std::lock_guard<std::mutex> lock(sharedLoopMutex);
+            for (size_t i = 0; i < sharedLoops.size() && loop == NULL; i++) {
+                if (sharedLoops[i]->next < sharedLoops[i]->count && (onlyBody == NULL || sharedLoops[i]->body == onlyBody)) {
+                    loop = sharedLoops[i];
+                    loop->users++;
+                }
+            }
+        }
+        if (loop == NULL) {
+            return false;
+        }
+        runLoopChunks(*loop);
+        {
+            std::lock_guard<std::mutex> lock(sharedLoopMutex);
+            loop->users--;
+        }
+        sharedLoopCondition.notify_all();
+        return true;
+    };
+
     std::atomic<double> alignedCellsPerSecond(0);
     std::atomic<double> fetchAheadSeconds(MIN_FETCH_AHEAD_SECONDS);
     double roundTrips[3] = { 0, 0, 0 };
@@ -4026,67 +4088,6 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         std::string status;
         MMseqsNode::addPhaseValue(status, "Node status after " + SSTR(static_cast<size_t>(now)) + " s", value);
         MMseqsNode::printPhaseValues(status);
-    };
-
-    // chunks of a task loop, idle threads join with their team
-    struct SharedLoop {
-        const std::function<void(size_t)> *body;
-        size_t count;
-        std::atomic<size_t> next;
-        size_t users;
-    };
-    std::mutex sharedLoopMutex;
-    std::condition_variable sharedLoopCondition;
-    std::vector<SharedLoop *> sharedLoops;
-    const auto runLoopChunks = [&](SharedLoop &loop) {
-#pragma omp parallel
-        {
-            for (size_t chunk = loop.next++; chunk < loop.count; chunk = loop.next++) {
-                (*loop.body)(chunk);
-            }
-        }
-    };
-    const std::function<void(size_t, const std::function<void(size_t)> &)> runSharedLoop = [&](size_t count, const std::function<void(size_t)> &body) {
-        SharedLoop loop;
-        loop.body = &body;
-        loop.count = count;
-        loop.next = 0;
-        loop.users = 0;
-        {
-            std::lock_guard<std::mutex> lock(sharedLoopMutex);
-            sharedLoops.push_back(&loop);
-        }
-        {
-            std::lock_guard<std::mutex> lock(serviceMutex);
-            ioWork++;
-        }
-        serviceCondition.notify_all();
-        runLoopChunks(loop);
-        std::unique_lock<std::mutex> lock(sharedLoopMutex);
-        sharedLoops.erase(std::find(sharedLoops.begin(), sharedLoops.end(), &loop));
-        sharedLoopCondition.wait(lock, [&]() { return loop.users == 0; });
-    };
-    const auto joinSharedLoop = [&](const std::function<void(size_t)> *onlyBody = NULL) {
-        SharedLoop *loop = NULL;
-        {
-            std::lock_guard<std::mutex> lock(sharedLoopMutex);
-            for (size_t i = 0; i < sharedLoops.size() && loop == NULL; i++) {
-                if (sharedLoops[i]->next < sharedLoops[i]->count && (onlyBody == NULL || sharedLoops[i]->body == onlyBody)) {
-                    loop = sharedLoops[i];
-                    loop->users++;
-                }
-            }
-        }
-        if (loop == NULL) {
-            return false;
-        }
-        runLoopChunks(*loop);
-        {
-            std::lock_guard<std::mutex> lock(sharedLoopMutex);
-            loop->users--;
-        }
-        sharedLoopCondition.notify_all();
-        return true;
     };
 
     // the thread that holds assignedKeysMutex reads, threads that join the loop decode
