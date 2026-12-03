@@ -1356,8 +1356,11 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
         for (int l = 0; step >= traceStep && l < lanes; l++) {
             if (laneJobs[l] != NULL && step - laneStarts[l] >= traceSteps) {
                 std::vector<uint16_t> &laneTrace = laneTraces[l];
+                size_t traceEnd = laneTrace.size();
+                laneTrace.resize(traceEnd + traceWidth);
+                uint16_t *laneTraceRow = laneTrace.data() + traceEnd;
                 for (int w = 0; w < traceWidth; w++) {
-                    laneTrace.push_back(getLaneValue<T>(traceRow + w, l));
+                    laneTraceRow[w] = getLaneValue<T>(traceRow + w, l);
                 }
             }
         }
