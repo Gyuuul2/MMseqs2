@@ -23,11 +23,11 @@ static int openInput(const char *fileName, size_t &size) {
 namespace KSEQFILE {
     // pread with retries, a pipe with read
     static ssize_t readInput(KSeqFile::InputFile *file, char *buffer, int length) {
-        if (file->size == SIZE_MAX) {
+        if (file->fileSize == SIZE_MAX) {
             return read(file->fd, buffer, length);
         }
-        size_t size = std::min((size_t) length, file->size - file->offset);
-        FileUtil::preadAll(file->fd, file->name.c_str(), buffer, size, file->offset);
+        size_t size = std::min((size_t) length, file->fileSize - file->offset);
+        FileUtil::preadAll(file->fd, file->fileName.c_str(), buffer, size, file->offset);
         file->offset += size;
         return size;
     }
@@ -35,8 +35,8 @@ namespace KSEQFILE {
 }
 
 KSeqFile::KSeqFile(const char* fileName, size_t start, size_t end) : end(end) {
-    file.fd = openInput(fileName, file.size);
-    file.name = fileName;
+    file.fd = openInput(fileName, file.fileSize);
+    file.fileName = fileName;
     file.offset = start;
     seq = (void*) KSEQFILE::kseq_init(&file);
     type = KSEQ_FILE;
@@ -53,7 +53,7 @@ bool KSeqFile::ReadEntry() {
     int64_t result = KSEQFILE::kseq_read(s);
     // kseq takes a read error as end of input
     if (ks_err(s->f)) {
-        Debug(Debug::ERROR) << "Cannot read " << file.name << "\n";
+        Debug(Debug::ERROR) << "Cannot read " << file.fileName << "\n";
         EXIT(EXIT_FAILURE);
     }
     if (result < 0 || s->headerOffset - 1 > end)
@@ -72,7 +72,7 @@ bool KSeqFile::ReadEntry() {
 KSeqFile::~KSeqFile() {
     kseq_destroy((KSEQFILE::kseq_t*)seq);
     if (close(file.fd) != 0) {
-        Debug(Debug::ERROR) << "Cannot close " << file.name << "\n";
+        Debug(Debug::ERROR) << "Cannot close " << file.fileName << "\n";
         EXIT(EXIT_FAILURE);
     }
 }

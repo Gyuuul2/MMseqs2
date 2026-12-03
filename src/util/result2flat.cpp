@@ -90,7 +90,7 @@ int result2flat(int argc, const char **argv, const Command &command) {
         if (isLinfinity) {
             progress.updateProgress();
         }
-        size_t splitEnd = isLinfinity ? 0 : dbr_data.getSize();
+        size_t entryCount = isLinfinity ? 0 : dbr_data.getSize();
         if (isLinfinity) {
             querydb_header.loadData(splitKeyOffsets[split], splitKeyOffsets[split + 1]);
             seqDbr.loadData(splitKeyOffsets[split], splitKeyOffsets[split + 1]);
@@ -99,11 +99,11 @@ int result2flat(int argc, const char **argv, const Command &command) {
                 seqDbr.prefetchData(splitKeyOffsets[split + 1], splitKeyOffsets[split + 2]);
             }
             MMseqsNode::readClusterKeys(par.db3, cluKeyOffsets, splitKeyOffsets[split], splitKeyOffsets[split + 1], repKeys);
-            splitEnd = repKeys.size();
+            entryCount = repKeys.size();
         }
         loadSeconds += timer.getTimediff();
         timer.reset();
-        size_t taskCount = (splitEnd + entriesPerTask - 1) / entriesPerTask;
+        size_t taskCount = (entryCount + entriesPerTask - 1) / entriesPerTask;
         for (size_t batchBegin = 0; batchBegin < taskCount; batchBegin += tasksPerBatch) {
             size_t batchEnd = std::min(taskCount, batchBegin + tasksPerBatch);
 #pragma omp parallel
@@ -116,7 +116,7 @@ int result2flat(int argc, const char **argv, const Command &command) {
                 for (size_t task = batchBegin; task < batchEnd; task++) {
                     std::string &buffer = taskFastaText[task - batchBegin];
                     buffer.clear();
-                    for (size_t i = task * entriesPerTask; i < std::min(splitEnd, (task + 1) * entriesPerTask); i++) {
+                    for (size_t i = task * entriesPerTask; i < std::min(entryCount, (task + 1) * entriesPerTask); i++) {
 
                         // Write the header, taken from the original queryDB
                         buffer.push_back('>');

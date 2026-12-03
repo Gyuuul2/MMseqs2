@@ -19,6 +19,7 @@
 #include "Masker.h"
 #include "MemoryMapped.h"
 #include "MMseqsNode.h"
+#include "S3Client.h"
 
 #include <sys/stat.h>
 #include <sys/mman.h>
@@ -1941,7 +1942,7 @@ static void kmermatcherWithoutDiagonalInner(Parameters &par, DBReader<DBKeyType>
     for (size_t split = 0; countTable.empty() == false && splits > 1 && split < hashRanges.size(); split++) {
         Debug(Debug::INFO) << "Fill count table for " << (split + 1) << " split\n";
         doComputationWithoutDiagonal<KmerPositionType, T, includeAdjacency, L>(totalKmersPerSplit, hashRanges[split].first, hashRanges[split].second,
-                                                                              "COUNT_TABLE", ComputationPhase::SetupCountTable, seqDbr, par, subMat, countTable.data(),
+                                                                              std::string(), ComputationPhase::SetupCountTable, seqDbr, par, subMat, countTable.data(),
                                                                               kmerCount, groupRepSeqs, groupRepSeqCount);
     }
     for (size_t split = 0; split < hashRanges.size(); split++) {
@@ -2259,6 +2260,7 @@ int kmermatcherInner(Parameters& par, DBReader<DBKeyType>& seqDbr) {
                                         par.kmersPerSequenceScale.values.nucleotide() : par.kmersPerSequenceScale.values.aminoacid();
     if (isLinfinity) {
         kmermatcherLinfinity<T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit);
+        S3Client::startPhase("");
         MMseqsNode::writeNodeLog(par.db2);
     } else {
         size_t totalKmers = computeKmerCount(seqDbr, par.kmerSize, par.kmersPerSequence, kmersPerSequenceScale);
@@ -2463,6 +2465,9 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
     if (isLinfinity == false) {
         std::vector<MMseqsParameter *> *params = command.params;
         par.printParameters(command.cmd, argc, argv, *params);
+        if (par.s3Tmp.empty() == false) {
+            Debug(Debug::WARNING) << "--s3-tmp is only used with linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";
+        }
     }
     Debug(Debug::INFO) << "Database size: " << seqDbr.getSize() << " type: " << seqDbr.getDbTypeName() << "\n";
 

@@ -304,7 +304,6 @@ public:
     // not while a loaded buffer is read
     void setLocalBlock(size_t block);
     void setLocalBlockCacheSize(size_t cacheSize) { localBlockCacheSize = cacheSize; }
-    bool isLocalBlock(size_t block) const { return localBlocks.empty() == false && localBlocks[block]; }
     size_t getLoadBufferSize(size_t keyBegin, size_t keyEnd);
     // the names outlive the reads
     void setLocalCopyFiles(const std::vector<int> &fds, const std::vector<std::string> *names) { localCopyFds = fds; localCopyNames = names; }
@@ -384,6 +383,8 @@ public:
     static const unsigned int USE_SOURCE     = 32;
     static const unsigned int USE_SOURCE_REV = 64;
     static const unsigned int USE_LINFINITY  = 128;
+    // one data file in S3 (--s3-tmp), its index is a file
+    static const unsigned int USE_S3         = 256;
 
 
     // compressed
@@ -703,6 +704,7 @@ private:
     // block cache
     void cacheBlocks(EntryReadBuffer &buffer);
     void freeBlocks(size_t keyEnd, size_t neededSize, bool isLocal = false, size_t loadKey = 0);
+    bool isLocalBlock(size_t block) const { return localBlocks.empty() == false && localBlocks[block]; }
     std::vector<size_t> blockKeyOffsets;
     std::map<size_t, BatchReader::ReadRequest> cachedBlocks;
     size_t blockCacheSize;

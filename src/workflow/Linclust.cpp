@@ -112,14 +112,14 @@ int linclust(int argc, const char **argv, const Command& command) {
 
     // linclust2 defaults by seq. id
     const bool isLinclust2 = par.linclustVersion == Parameters::LINCLUST_VERSION2;
-    const bool isSetCoverLowSeqId = isLinclust2 && par.seqIdThr <= 0.5f;
+    const bool isLowSeqIdLinclust2 = isLinclust2 && par.seqIdThr <= 0.5f;
     if (includeCountTableSet == false) {
         if (nonSymetric) {
             par.includeCountTable = false;
             par.countTableIteration = 0;
         } else {
             par.includeCountTable = true;
-            par.countTableIteration = isSetCoverLowSeqId ? 3 : Parameters::CLUST_LINEAR_DEFAULT_NUM_COUNT_TABLE;
+            par.countTableIteration = isLowSeqIdLinclust2 ? 3 : Parameters::CLUST_LINEAR_DEFAULT_NUM_COUNT_TABLE;
         }
     }
 
@@ -127,7 +127,7 @@ int linclust(int argc, const char **argv, const Command& command) {
         if (nonSymetric) {
             par.adjIteration = isLinclust2 ? ((par.seqIdThr < 0.5f) ? 7 : (par.seqIdThr < 0.9f) ? Parameters::CLUST_LINEAR2_NUM_ADJACENCY : 4) : Parameters::CLUST_LINEAR_DEFAULT_NUM_ADJACENCY;
         } else {
-            par.adjIteration = isSetCoverLowSeqId ? 2 : Parameters::CLUST_LINEAR_SYMMETRIC_NUM_ADJACENCY;
+            par.adjIteration = isLowSeqIdLinclust2 ? 2 : Parameters::CLUST_LINEAR_SYMMETRIC_NUM_ADJACENCY;
         }
     }
 
@@ -165,7 +165,7 @@ int linclust(int argc, const char **argv, const Command& command) {
     }
 
     if (isLinclust2 && Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_AMINO_ACIDS) == false) {
-        Debug(Debug::ERROR) << "linclust version 2 clusters amino acid databases only. "
+        Debug(Debug::ERROR) << "Linclust version 2 clusters amino acid databases only. "
                             << "Use --linclust-version 1 for nucleotide or profile input.\n";
         EXIT(EXIT_FAILURE);
     }

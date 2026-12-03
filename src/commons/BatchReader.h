@@ -17,7 +17,7 @@ struct io_uring_sqe;
 struct io_uring_cqe;
 #endif
 
-enum StorageKind { STORAGE_LOCAL_FLASH, STORAGE_LOCAL_DISK, STORAGE_MEMORY, STORAGE_PARALLEL_FS, STORAGE_NFS, STORAGE_UNKNOWN };
+enum StorageKind { STORAGE_LOCAL_FLASH, STORAGE_LOCAL_DISK, STORAGE_MEMORY, STORAGE_PARALLEL_FS, STORAGE_NFS, STORAGE_S3, STORAGE_UNKNOWN };
 StorageKind getStorageKind(int fd);
 const char *getStorageName(StorageKind storage);
 
@@ -44,6 +44,8 @@ public:
     void readAsync(const std::vector<ReadRequest> &requests);
     void waitAsyncRead();
     void readSync(const std::vector<ReadRequest> &requests);
+    // one request from S3 or with pread, false and error set if a pread fails
+    static bool preadRequest(const ReadRequest &request, size_t pageSize, int &error);
 
     StorageKind getStorage() const {
         return storage;

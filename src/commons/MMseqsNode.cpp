@@ -12,6 +12,7 @@
 #include "itoa.h"
 #include "Timer.h"
 #include "BatchReader.h"
+#include "S3Client.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -738,7 +739,7 @@ size_t MMseqsNode::readExchangeIndexLines(PolledFile &index, size_t firstLine, s
 }
 
 FILE *MMseqsNode::createExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber) {
-    FILE *file = FileUtil::openAndDelete(fileName.c_str(), "w");
+    FILE *file = S3Client::isEnabled() ? S3Client::createUpload(fileName) : FileUtil::openAndDelete(fileName.c_str(), "w");
     ExchangeFileHeader header = { getExchangeFileMagic(), exchangeFileNumber };
     if (fwrite(&header, sizeof(header), 1, file) != 1 || fflush(file) != 0) {
         Debug(Debug::ERROR) << "Cannot write " << fileName << "\n";
@@ -1063,7 +1064,7 @@ size_t MMseqsNode::writeExchangeTable(int fd, const std::string &fileName, const
         }
     }
     table.insert(table.end(), tail.begin(), tail.end());
-    FileUtil::pwriteAll(fd, fileName.c_str(), (const char *) table.data(), table.size() * sizeof(size_t), tableOffset);
+    S3Client::write(fd, fileName.c_str(), (const char *) table.data(), table.size() * sizeof(size_t), tableOffset);
     return tableOffset + table.size() * sizeof(size_t);
 }
 
@@ -1557,15 +1558,15 @@ void MMseqsNode::encodeExchangeRecords(const char *records, std::vector<size_t> 
         size_t encodedSize = 0;
         size_t cut = std::upper_bound(cuts.begin(), cuts.end(), sliceOffsets[slice]) - cuts.begin();
         ClusterPair previous = { 0, 0 };
-        bool isRunStart = true;
+        bool isDeltaReset = true;
         for (size_t pos = sliceOffsets[slice]; pos < sliceOffsets[slice + 1];) {
             for (; cut < cuts.size() && cuts[cut] <= pos; cut++) {
                 cutSliceOffsets[cut] = encodedSize;
-                isRunStart = true;
+                isDeltaReset = true;
             }
             if (pos >= skipBegin && pos < skipEnd) {
                 pos = skipEnd;
-                isRunStart = true;
+                isDeltaReset = true;
                 continue;
             }
             ClusterPair pair;
@@ -1580,11 +1581,11 @@ void MMseqsNode::encodeExchangeRecords(const char *records, std::vector<size_t> 
                 encoded.resize(std::max(2 * encoded.size(), encodedSize + maxSize));
             }
             char *data = encoded.data() + encodedSize;
-            if (isRunStart) {
+            if (isDeltaReset) {
                 previous.repKey = 0;
                 previous.memberKey = 0;
                 *data++ = 0;
-                isRunStart = false;
+                isDeltaReset = false;
             }
             DBKeyType key = byMember ? pair.memberKey : pair.repKey;
             DBKeyType otherKey = byMember ? pair.repKey : pair.memberKey;
@@ -2203,7 +2204,9 @@ void MMseqsNode::writeClusterThreadEntries(BatchWriter &batchWriter, FILE *dataF
 void MMseqsNode::closeClusterFiles(FILE *dataFile, const std::string &dataFileName, FILE *indexFile, const std::string &indexFileName, size_t dataSize, size_t indexSize) {
     uint64_t endEntry[2] = { static_cast<uint64_t>(DB_KEY_INVALID), static_cast<uint64_t>(dataSize) };
     FileUtil::pwriteAll(fileno(indexFile), indexFileName.c_str(), (const char *) endEntry, sizeof(endEntry), indexSize);
-    FileUtil::closeSharedFile(dataFile, dataFileName);
+    if (dataFile != NULL) {
+        FileUtil::closeSharedFile(dataFile, dataFileName);
+    }
     FileUtil::closeSharedFile(indexFile, indexFileName);
 }
 

@@ -853,7 +853,7 @@ std::vector<Command> baseCommands = {
                 "<i:DB> <o:DB>",
                 CITATION_MMSEQS2, {{"DB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, &DbValidator::allDb },
                                                            {"DB", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::allDb }}},
-        {"rmdb",                 rmdb,                 &par.onlyverbosity,        COMMAND_STORAGE,
+        {"rmdb",                 rmdb,                 &par.rmdb,                 COMMAND_STORAGE,
                 "Remove a DB",
                 NULL,
                 "Martin Steinegger <martin.steinegger@snu.ac.kr>",

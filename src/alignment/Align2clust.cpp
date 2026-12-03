@@ -46,7 +46,7 @@ struct PrefInfo {
     DBLocalId len;
     size_t size;
 
-    static bool compareBySizeAndId(const PrefInfo &first, const PrefInfo &second){
+    static bool compareBySizeLengthAndId(const PrefInfo &first, const PrefInfo &second){
         if(first.size > second.size)
             return true;
         if(second.size > first.size)
@@ -1092,7 +1092,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 prefRepSizePair[i].size = (*data == '\0') ? 1 : Util::countLines(data, dataSize);
             }
         }
-        SORT_PARALLEL(prefRepSizePair, prefRepSizePair + dbSize, PrefInfo::compareBySizeAndId);
+        SORT_PARALLEL(prefRepSizePair, prefRepSizePair + dbSize, PrefInfo::compareBySizeLengthAndId);
     }
 
     timer.reset();
@@ -1560,7 +1560,7 @@ int align2clust(int argc, const char **argv, const Command &command) {
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db1.c_str())) & Parameters::DBTYPE_EXTENDED_LINFINITY;
     if (isLinfinity) {
         if (par.clusteringMode != Parameters::SET_COVER && par.clusteringMode != Parameters::GREEDY && par.clusteringMode != Parameters::GREEDY_MEM) {
-            Debug(Debug::ERROR) << "align2clust supports only --cluster-mode " << Parameters::SET_COVER << ", " << Parameters::GREEDY << " and " << Parameters::GREEDY_MEM
+            Debug(Debug::ERROR) << "Align2clust supports only --cluster-mode " << Parameters::SET_COVER << ", " << Parameters::GREEDY << " and " << Parameters::GREEDY_MEM
                                 << " for linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";
             EXIT(EXIT_FAILURE);
         }
@@ -1586,6 +1586,9 @@ int align2clust(int argc, const char **argv, const Command &command) {
         }
         par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
         return align2clustLinfinity(par);
+    }
+    if (par.s3Tmp.empty() == false) {
+        Debug(Debug::WARNING) << "--s3-tmp is only used with linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";
     }
 
     Timer timer;

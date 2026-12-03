@@ -46,10 +46,10 @@ public:
 
     struct InputFile {
         int fd;
-        std::string name;
+        std::string fileName;
         size_t offset;
         // SIZE_MAX for a pipe
-        size_t size;
+        size_t fileSize;
     };
 private:
     InputFile file;
