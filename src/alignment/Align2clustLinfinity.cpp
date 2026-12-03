@@ -586,6 +586,24 @@ struct RepTargetsRecord {
     }
 };
 
+// memory is kept between fills and never zeroed
+struct RepTargetsBuffer {
+    RepTargetsBuffer() : records(NULL), recordCount(0), recordCapacity(0), targets(NULL), targetCount(0), targetCapacity(0) {}
+    ~RepTargetsBuffer() {
+        free(records);
+        free(targets);
+    }
+    RepTargetsBuffer(const RepTargetsBuffer &) = delete;
+    RepTargetsBuffer &operator=(const RepTargetsBuffer &) = delete;
+
+    RepTargetsRecord *records;
+    size_t recordCount;
+    size_t recordCapacity;
+    DBKeyType *targets;
+    size_t targetCount;
+    size_t targetCapacity;
+};
+
 static std::vector<size_t> targetSplitBlockOffsets;
 static std::vector<unsigned int> targetSplitAlignNodes;
 static std::vector<size_t> keySplitFirstKeys;
@@ -1500,7 +1518,7 @@ struct PrefReadParse {
     size_t alignCells;
 };
 
-static uint64_t addClassSizes(const std::vector<RepTargetsRecord> &records, size_t recordCount, size_t paddedDbSize, std::vector<size_t> &classSize) {
+static uint64_t addClassSizes(const RepTargetsRecord *records, size_t recordCount, size_t paddedDbSize, std::vector<size_t> &classSize) {
     size_t sizeClassCount = classSize.size();
     uint64_t sizeClasses = 0;
 #pragma omp parallel
@@ -1572,10 +1590,10 @@ struct TargetSplitReader {
         return parse.prefRead == SIZE_MAX && isLoaded == false;
     }
 
-    bool fillPrefilterBuffer(std::vector<RepTargetsRecord> &records, std::vector<DBKeyType> &targets, size_t maxReadSize, size_t maxBufferAlignmentCells, bool isOneStep) {
+    bool fillPrefilterBuffer(RepTargetsBuffer &buffer, size_t maxReadSize, size_t maxBufferAlignmentCells, bool isOneStep) {
         if (isFilling == false) {
-            records.clear();
-            targets.clear();
+            buffer.recordCount = 0;
+            buffer.targetCount = 0;
             bufferFetchSize = 0;
             bufferAlignmentCells = 0;
             fillMaxAlignmentCells = maxBufferAlignmentCells;
@@ -1584,14 +1602,14 @@ struct TargetSplitReader {
         do {
             if (parse.prefRead != SIZE_MAX) {
                 Timer parseTimer;
-                parsePrefRead(records, targets, isOneStep);
+                parsePrefRead(buffer, isOneStep);
                 parseSeconds += parseTimer.getTimediff();
             } else if (isLoaded == false) {
-                readStep(records, targets, maxReadSize);
+                readStep(buffer, maxReadSize);
             } else {
                 // order is total, an ordered buffer needs no sort
-                if (std::is_sorted(records.begin(), records.end(), RepTargetsRecord::compareByRep) == false) {
-                    SORT_PARALLEL(records.begin(), records.end(), RepTargetsRecord::compareByRep);
+                if (std::is_sorted(buffer.records, buffer.records + buffer.recordCount, RepTargetsRecord::compareByRep) == false) {
+                    SORT_PARALLEL(buffer.records, buffer.records + buffer.recordCount, RepTargetsRecord::compareByRep);
                 }
                 isFilling = false;
                 isLoaded = false;
@@ -1601,18 +1619,17 @@ struct TargetSplitReader {
     }
 
     void countSizeClasses() {
-        std::vector<RepTargetsRecord> records;
-        std::vector<DBKeyType> targets;
+        RepTargetsBuffer buffer;
         passClasses = ~0ULL;
         endClass = sizeClassCount;
         for (prefReadPos = 0; prefReadPos < prefReads.size() || takeWindow();) {
             // loading takes the next window ahead
             size_t prefRead = prefReadPos;
-            records.clear();
-            targets.clear();
+            buffer.recordCount = 0;
+            buffer.targetCount = 0;
             startPrefRead();
-            parsePrefRead(records, targets, false);
-            prefReads[prefRead].sizeClasses = addClassSizes(records, records.size(), paddedDbSize, classSize);
+            parsePrefRead(buffer, false);
+            prefReads[prefRead].sizeClasses = addClassSizes(buffer.records, buffer.recordCount, paddedDbSize, classSize);
         }
     }
 
@@ -1690,18 +1707,18 @@ private:
         return prefRead;
     }
 
-    void readStep(std::vector<RepTargetsRecord> &records, std::vector<DBKeyType> &targets, size_t maxReadSize) {
-        for (isLoaded = true; records.size() * sizeof(RepTargetsRecord) + targets.size() * sizeof(DBKeyType) < maxPrefilterBufferSize;) {
+    void readStep(RepTargetsBuffer &buffer, size_t maxReadSize) {
+        for (isLoaded = true; buffer.recordCount * sizeof(RepTargetsRecord) + buffer.targetCount * sizeof(DBKeyType) < maxPrefilterBufferSize;) {
             if (prefReadPos < prefReads.size() || takeWindow()) {
                 // keep a pass of several size classes in one buffer
-                if (records.empty() == false && (passClasses & (passClasses - 1)) == 0 && (bufferFetchSize >= maxReadSize || bufferAlignmentCells >= fillMaxAlignmentCells)) {
+                if (buffer.recordCount != 0 && (passClasses & (passClasses - 1)) == 0 && (bufferFetchSize >= maxReadSize || bufferAlignmentCells >= fillMaxAlignmentCells)) {
                     break;
                 }
                 startPrefRead();
                 isLoaded = false;
                 break;
-            } else if (records.empty() == false || startPass() == false) {
-                if (records.empty()) {
+            } else if (buffer.recordCount != 0 || startPass() == false) {
+                if (buffer.recordCount == 0) {
                     closePrefDbs();
                 }
                 break;
@@ -1866,7 +1883,7 @@ private:
         partPieces.resize(entryPartOffsets[parse.entryCount] * prefDbs.size());
     }
 
-    bool parsePrefRead(std::vector<RepTargetsRecord> &records, std::vector<DBKeyType> &targets, bool isOneStep) {
+    bool parsePrefRead(RepTargetsBuffer &buffer, bool isOneStep) {
         size_t firstEntry = parse.firstEntry;
         size_t entryCount = parse.entryCount;
         if (parse.isCounted == false) {
@@ -1922,10 +1939,20 @@ private:
         if (parse.nextEntry == 0) {
             sumOffsets(partTargetOffsets.data(), partCount, threads);
             sumOffsets(partRecordOffsets.data(), partCount, threads);
-            parse.firstRecord = records.size();
-            parse.firstTarget = targets.size();
-            records.resize(parse.firstRecord + partRecordOffsets[partCount]);
-            targets.resize(parse.firstTarget + partTargetOffsets[partCount]);
+            parse.firstRecord = buffer.recordCount;
+            parse.firstTarget = buffer.targetCount;
+            buffer.recordCount += partRecordOffsets[partCount];
+            buffer.targetCount += partTargetOffsets[partCount];
+            if (buffer.recordCount > buffer.recordCapacity) {
+                buffer.recordCapacity = std::max(buffer.recordCount, 2 * buffer.recordCapacity);
+                buffer.records = static_cast<RepTargetsRecord *>(realloc(buffer.records, buffer.recordCapacity * sizeof(RepTargetsRecord)));
+                Util::checkAllocation(buffer.records, "Can not reallocate prefilter record memory in parsePrefRead");
+            }
+            if (buffer.targetCount > buffer.targetCapacity) {
+                buffer.targetCapacity = std::max(buffer.targetCount, 2 * buffer.targetCapacity);
+                buffer.targets = static_cast<DBKeyType *>(realloc(buffer.targets, buffer.targetCapacity * sizeof(DBKeyType)));
+                Util::checkAllocation(buffer.targets, "Can not reallocate prefilter target memory in parsePrefRead");
+            }
         }
         size_t firstRecord = parse.firstRecord;
         size_t firstTarget = parse.firstTarget;
@@ -1941,8 +1968,8 @@ private:
                     continue;
                 }
                 std::copy(partPieces.begin() + part * pieces.size(), partPieces.begin() + (part + 1) * pieces.size(), pieces.begin());
-                DBKeyType *repTargets = targets.data() + firstTarget + partTargetOffsets[part];
-                const DBKeyType *partTargetsEnd = targets.data() + firstTarget + partTargetOffsets[part + 1];
+                DBKeyType *repTargets = buffer.targets + firstTarget + partTargetOffsets[part];
+                const DBKeyType *partTargetsEnd = buffer.targets + firstTarget + partTargetOffsets[part + 1];
                 size_t j = firstRecord + partRecordOffsets[part];
                 for (DBKeyType repKey = getNextRepKey(pieces); repTargets != partTargetsEnd; repKey = getNextRepKey(pieces)) {
                     // pieces in target split order, so targets ascend
@@ -1968,11 +1995,11 @@ private:
                     size_t repSize = seqDbr.getEntryLen(repKey) + FETCHED_KEY_SIZE;
                     size_t targetRange = SIZE_MAX;
                     for (size_t first = 0; first < repTargetCount; first += maxRecordTargetCount, j++) {
-                        RepTargetsRecord &record = records[j];
+                        RepTargetsRecord &record = buffer.records[j];
                         record.repOrderKeyFirstTarget.repKey = (sizeClassCount - 1 - sizeClass) * paddedDbSize + repKey;
                         record.repOrderKeyFirstTarget.memberKey = repTargets[first] >> targetShift;
                         record.targetCount = static_cast<unsigned int>(std::min(repTargetCount - first, maxRecordTargetCount));
-                        record.targetOffset = repTargets + first - targets.data();
+                        record.targetOffset = repTargets + first - buffer.targets;
                         record.readSize = repSize;
                         for (unsigned int i = 0; i < record.targetCount; i++) {
                             size_t targetLength = seqDbr.getSeqLenFromRange(targetRange, repTargets[first + i] >> targetShift);
@@ -3170,8 +3197,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     };
 
     // buffer n is filled once the fetches use buffer n - 1
-    std::vector<RepTargetsRecord> prefilterRecords[3];
-    std::vector<DBKeyType> prefilterTargets[3];
+    RepTargetsBuffer prefilterBuffers[3];
     size_t prefilterRecordPos[3] = { 0, 0, 0 };
     size_t prefilterBuffer = 0;
     std::mutex prefilterBufferMutex;
@@ -3521,12 +3547,12 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 prefilterReadCondition.wait(taskLock, [&]() { return prefilterReader.isReadStepNext() == false; });
                 isPrefilterWaited = false;
             }
-            isFilled = prefilterReader.fillPrefilterBuffer(prefilterRecords[next % 3], prefilterTargets[next % 3], maxFetchSize, static_cast<size_t>(2.0 * fetchAheadSeconds.load() * alignedCellsPerSecond.load()), isOneStep);
+            isFilled = prefilterReader.fillPrefilterBuffer(prefilterBuffers[next % 3], maxFetchSize, static_cast<size_t>(2.0 * fetchAheadSeconds.load() * alignedCellsPerSecond.load()), isOneStep);
         } while (isWaiting && isFilled == false);
         prefilterReadCondition.notify_all();
         bool isHanded = isPrefilterReader == false && prefilterReader.isReadStepNext();
         if (isFilled) {
-            bool isLast = prefilterRecords[next % 3].empty();
+            bool isLast = prefilterBuffers[next % 3].recordCount == 0;
             {
                 std::lock_guard<std::mutex> lock(prefilterBufferMutex);
                 filledPrefilterBufferCount = next + 1;
@@ -3547,7 +3573,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
 
     const auto selectRecordKeys = [&](FetchedSequences &sequences, const FetchedSequences &previous) {
         // empty prefilter buffer is the last one
-        if (prefilterRecordPos[prefilterBuffer] == prefilterRecords[prefilterBuffer].size() && prefilterRecords[prefilterBuffer].empty() == false) {
+        if (prefilterRecordPos[prefilterBuffer] == prefilterBuffers[prefilterBuffer].recordCount && prefilterBuffers[prefilterBuffer].recordCount != 0) {
             Timer waitTimer;
             fillNextPrefilterBuffer(true, ioThreadCount == 0, false);
             std::unique_lock<std::mutex> lock(prefilterBufferMutex);
@@ -3586,8 +3612,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         size_t acceptablePairCount = acceptedPairs.size() + aheadTargets;
         sequences.targetCount = 0;
         size_t pendingFetchSize = fetchSize;
-        for (; sequences.end < prefilterRecords[prefilterBuffer].size(); sequences.end++) {
-            const RepTargetsRecord &record = prefilterRecords[prefilterBuffer][sequences.end];
+        for (; sequences.end < prefilterBuffers[prefilterBuffer].recordCount; sequences.end++) {
+            const RepTargetsRecord &record = prefilterBuffers[prefilterBuffer].records[sequences.end];
             size_t recordSize = isAssigned(record.repOrderKeyFirstTarget.repKey) ? 0 : record.readSize;
             if ((fetchSize > pendingFetchSize && fetchSize + recordSize > fetchBytesLimit)
                 || (memberDbr != NULL && acceptablePairCount > 0 && acceptablePairCount + record.targetCount > memberKeyBudget)) {
@@ -3607,7 +3633,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         sequences.recordEntryOffsets[0] = 0;
 #pragma omp parallel for schedule(static)
         for (size_t i = sequences.begin; i < sequences.end; i++) {
-            const RepTargetsRecord &record = prefilterRecords[sequences.prefilterBuffer][i];
+            const RepTargetsRecord &record = prefilterBuffers[sequences.prefilterBuffer].records[i];
             sequences.recordEntryOffsets[i - sequences.begin + 1] = isAssigned(record.repOrderKeyFirstTarget.repKey) ? 0 : record.targetCount + 1;
         }
         sumOffsets(sequences.recordEntryOffsets.data(), recordCount, par.threads);
@@ -3625,7 +3651,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             for (size_t i = sequences.begin; i < sequences.end; i++) {
                 // entries of a record stay unset until its keys are placed
                 std::fill(sequences.recordEntries.begin() + sequences.recordEntryOffsets[i - sequences.begin], sequences.recordEntries.begin() + sequences.recordEntryOffsets[i - sequences.begin + 1], SIZE_MAX);
-                const RepTargetsRecord &record = prefilterRecords[sequences.prefilterBuffer][i];
+                const RepTargetsRecord &record = prefilterBuffers[sequences.prefilterBuffer].records[i];
                 size_t repKey = record.repOrderKeyFirstTarget.repKey % paddedDbSize;
                 const char *previousRep = getFetchedEntry(previous, repKey);
                 if (isAssigned(record.repOrderKeyFirstTarget.repKey) || (previousRep != NULL && previousRep[0] == '\0')) {
@@ -3633,7 +3659,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 }
                 size_t targetsBegin = threadRecordKeys[thread_idx].size();
                 size_t entry = sequences.recordEntryOffsets[i - sequences.begin];
-                const DBKeyType *targets = prefilterTargets[sequences.prefilterBuffer].data() + record.targetOffset;
+                const DBKeyType *targets = prefilterBuffers[sequences.prefilterBuffer].targets + record.targetOffset;
                 for (unsigned int j = 0; j < record.targetCount; j++) {
                     if (isAssigned(targets[j] >> targetShift) == false) {
                         threadRecordKeys[thread_idx].emplace_back(targets[j] >> targetShift, entry + 1 + j);
@@ -3757,11 +3783,11 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
 
     const auto getFirstRepKey = [&](const FetchedSequences &sequences) {
         if (sequences.end > sequences.begin) {
-            return static_cast<size_t>(prefilterRecords[sequences.prefilterBuffer][sequences.begin].repOrderKeyFirstTarget.repKey);
+            return static_cast<size_t>(prefilterBuffers[sequences.prefilterBuffer].records[sequences.begin].repOrderKeyFirstTarget.repKey);
         }
         // member budget may leave a fetch without records before others
-        const std::vector<RepTargetsRecord> &bufferRecords = prefilterRecords[sequences.prefilterBuffer];
-        return (sequences.end < bufferRecords.size()) ? static_cast<size_t>(bufferRecords[sequences.end].repOrderKeyFirstTarget.repKey) : orderKeyEnd;
+        const RepTargetsBuffer &buffer = prefilterBuffers[sequences.prefilterBuffer];
+        return (sequences.end < buffer.recordCount) ? static_cast<size_t>(buffer.records[sequences.end].repOrderKeyFirstTarget.repKey) : orderKeyEnd;
     };
     const auto getFirstUndoneRepKey = [&](size_t nextRepKey) {
         if (pendingPairs.empty() == false) {
@@ -3771,7 +3797,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     };
 
     FetchedSequences currentSequences;
-    while (prefilterReader.fillPrefilterBuffer(prefilterRecords[0], prefilterTargets[0], maxFetchSize, 0, false) == false) {
+    while (prefilterReader.fillPrefilterBuffer(prefilterBuffers[0], maxFetchSize, 0, false) == false) {
     }
     filledPrefilterBufferCount = 1;
     usedPrefilterBufferCount = 1;
@@ -4992,7 +5018,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             return false;
         }
         // next buffer must be filled, its next fill refills the one before current's
-        if (isFirstAhead == false && prefilterRecordPos[prefilterBuffer] == prefilterRecords[prefilterBuffer].size() && prefilterRecords[prefilterBuffer].empty() == false) {
+        if (isFirstAhead == false && prefilterRecordPos[prefilterBuffer] == prefilterBuffers[prefilterBuffer].recordCount && prefilterBuffers[prefilterBuffer].recordCount != 0) {
             std::lock_guard<std::mutex> lock(prefilterBufferMutex);
             if (filledPrefilterBufferCount <= usedPrefilterBufferCount || currentSequences.prefilterBufferNumber + 1 < usedPrefilterBufferCount) {
                 return false;
@@ -5024,7 +5050,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         FetchedSequences &nextSequences = *fetchesInFlight.front();
         Timer alignTimer;
         size_t nextRepKey = getFirstRepKey(nextSequences);
-        const std::vector<RepTargetsRecord> &records = prefilterRecords[currentSequences.prefilterBuffer];
+        const RepTargetsRecord *records = prefilterBuffers[currentSequences.prefilterBuffer].records;
         size_t recordCount = currentSequences.end - currentSequences.begin;
         // batches of about equal alignment cells, a large rep spans several
         size_t maxBatches = alignThreadCount * (isSwipeEnabled ? 64 * 16 / SwipeExtender::LANES : 64);
@@ -5065,7 +5091,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             uint128 recordEndCells = cells + recordAlignmentCells[i - currentSequences.begin];
             if (recordEndCells > batchEndCells) {
                 const RepTargetsRecord &record = records[i];
-                const DBKeyType *targets = prefilterTargets[currentSequences.prefilterBuffer].data() + record.targetOffset;
+                const DBKeyType *targets = prefilterBuffers[currentSequences.prefilterBuffer].targets + record.targetOffset;
                 size_t repLength = seqDbr.getSeqLenFromRange(repRange, record.repOrderKeyFirstTarget.repKey % paddedDbSize);
                 size_t targetRange = SIZE_MAX;
                 for (unsigned int j = 0; j + 1 < record.targetCount && recordEndCells > batchEndCells; j++) {
@@ -5146,7 +5172,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                     }
                     bool isRepMapped = false;
                     bool blockAlignerInitialized = false;
-                    const DBKeyType *targets = prefilterTargets[currentSequences.prefilterBuffer].data() + record.targetOffset;
+                    const DBKeyType *targets = prefilterBuffers[currentSequences.prefilterBuffer].targets + record.targetOffset;
                     for (unsigned int j = firstTarget; j < endTarget && isAssigned(record.repOrderKeyFirstTarget.repKey) == false; j++) {
                         DBKeyType targetKey = targets[j] >> targetShift;
                         unsigned int strandMask = scoring.isNucleotide ? (targets[j] & (FORWARD_STRAND | REVERSE_STRAND)) : FORWARD_STRAND;
