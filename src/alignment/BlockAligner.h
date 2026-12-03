@@ -47,7 +47,7 @@ public:
         bool isExactDiagonal = false
     );
     // heuristic best ungapped diagonal (queryPos - dbPos)
-    unsigned short computeBestDiagonal(Sequence* target, int minDiag, int maxDiag);
+    int computeBestDiagonal(Sequence* target, int minDiag, int maxDiag);
     BlockAligner::UngappedAln_res hammingDistance(
         Sequence* target, const unsigned short diagonal);
 

@@ -603,9 +603,10 @@ bool alignNucleotideMember(const Parameters &par, BlockAligner &blockAligner, Nu
         if (par.diagonalMode != Parameters::DIAGONAL_MODE_UNGAPPED) {
             diagonal = aligner.computeBestDiagonal(&element, minDiag, maxDiag);
         }
-        bool isAccepted = isReverse ? alignReverseTarget(par, nucleotideAligners, query, element, nucleotideAligners.scoring, diagonal, NULL, 0, result, NULL, memberSeeds)
+        const bool isExactDiagonal = par.diagonalMode != Parameters::DIAGONAL_MODE_UNGAPPED;
+        bool isAccepted = isReverse ? alignReverseTarget(par, nucleotideAligners, query, element, nucleotideAligners.scoring, diagonal, NULL, 0, result, NULL, memberSeeds, isExactDiagonal)
                                     : alignTarget(par, blockAligner, nucleotideAligners.memberBlockAlignerInitialized, query, element, nucleotideAligners.scoring, diagonal,
-                                                  NULL, 0, result, NULL, memberSeeds);
+                                                  NULL, 0, result, NULL, memberSeeds, isExactDiagonal);
         if (isAccepted) {
             return true;
         }
@@ -1632,7 +1633,8 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                     // without a prefilter strand, a nucleotide target not accepted forward, queued or not, also goes to the reverse complemented rep
                     bool isAccepted = alignTargetStrands(par, blockAligner, blockAlignerInitialized, nucleotideAligners, query, target, scoring, diagonal, isReverse == false,
                                                          isReverse || (nucleotideAligners != NULL && reversePrefilterResult == false), assignedCluster, targetId,
-                                                         includeAlignFiles ? &targetResult : NULL, isSwipeEnabled ? &swipeTargets : NULL, swipeSeeds);
+                                                         includeAlignFiles ? &targetResult : NULL, isSwipeEnabled ? &swipeTargets : NULL, swipeSeeds,
+                                                         nucleotideAligners != NULL && par.diagonalMode == Parameters::DIAGONAL_MODE_KMER);
                     if (isReverse == false) {
                         forwardAcceptedTarget = isAccepted ? targetId : SIZE_MAX;
                     }

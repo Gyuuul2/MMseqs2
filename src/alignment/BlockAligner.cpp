@@ -416,7 +416,7 @@ static void computeDiagonalMaxScoresTwoGroups(const int8_t* queryProfile, const 
     }
 }
 
-unsigned short BlockAligner::computeBestDiagonal(Sequence* currentTarget, int minDiag, int maxDiag) {
+int BlockAligner::computeBestDiagonal(Sequence* currentTarget, int minDiag, int maxDiag) {
     if (isDiagProfileStale) {
         // locals, since the int8_t stores may alias the members
         const unsigned char* querySeq = queryNumSeq;
@@ -517,7 +517,7 @@ unsigned short BlockAligner::computeBestDiagonal(Sequence* currentTarget, int mi
             }
         }
     }
-    return static_cast<unsigned short>(maxDiagonal);
+    return maxDiagonal;
 }
 
 BlockAligner::UngappedAln_res BlockAligner::ungappedAlign(
