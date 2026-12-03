@@ -62,7 +62,10 @@ static std::mutex credentialsMutex;
 
 static std::vector<CURL *> freeHandles;
 static size_t handlesInUse = 0;
+static size_t cleanupHandlesInUse = 0;
 static size_t maxHandles = 1;
+// DeleteObjects and ListObjectsV2 wait on S3 and not on the CPU, so this many run at once whatever --threads is
+static const size_t CLEANUP_CONNECTIONS = 32;
 static size_t maxHandlesInUse = 0;
 static std::mutex handleMutex;
 static std::condition_variable handleCondition;
@@ -320,9 +323,10 @@ static Credentials getCredentials(const Credentials *expired) {
     return credentials;
 }
 
-static CURL *acquireHandle() {
+// cleanup requests have their own connections so they never wait behind data requests
+static CURL *acquireHandle(bool isCleanup) {
     std::unique_lock<std::mutex> lock(handleMutex);
-    while (freeHandles.empty() && handlesInUse == maxHandles) {
+    while (isCleanup ? cleanupHandlesInUse == CLEANUP_CONNECTIONS : handlesInUse == maxHandles) {
         handleCondition.wait(lock);
     }
     CURL *curl = NULL;
@@ -332,16 +336,16 @@ static CURL *acquireHandle() {
         curl = freeHandles.back();
         freeHandles.pop_back();
     }
-    handlesInUse++;
-    maxHandlesInUse = std::max(maxHandlesInUse, handlesInUse);
+    (isCleanup ? cleanupHandlesInUse : handlesInUse)++;
+    maxHandlesInUse = std::max(maxHandlesInUse, handlesInUse + cleanupHandlesInUse);
     return curl;
 }
 
-static void releaseHandle(CURL *curl) {
+static void releaseHandle(CURL *curl, bool isCleanup) {
     std::lock_guard<std::mutex> lock(handleMutex);
     freeHandles.push_back(curl);
-    handlesInUse--;
-    handleCondition.notify_one();
+    (isCleanup ? cleanupHandlesInUse : handlesInUse)--;
+    handleCondition.notify_all();
 }
 
 struct Request {
@@ -427,16 +431,19 @@ static std::string getObjectUri(const std::string &key) {
     return "s3://" + bucket + "/" + key;
 }
 
-// AWS SDK standard retries: full jitter, base 50 ms or 1 s for throttling, at most 20 s; 0 for a request that mayFail after 5 failed attempts
+// AWS SDK standard retries: full jitter, base 50 ms or 1 s for throttling, at most 20 s; a request ends after 1 hour of throttling, a cleanup request (mayFail) after 5 other failed attempts
 static long perform(const Request &request, std::string &body, bool mayFail) {
     const std::string path = uriEncode(isPathStyle ? "/" + bucket + (request.key.empty() ? "" : "/" + request.key) : "/" + request.key, false);
     const std::string url = endpoint + path + (request.query.empty() ? "" : "?" + request.query);
     time_t failedSince = 0;
+    time_t throttledSince = 0;
+    time_t warnedAt = 0;
     unsigned int attempts = 0;
+    unsigned int failedAttempts = 0;
     unsigned int seed = static_cast<unsigned int>(time(NULL)) ^ static_cast<unsigned int>((size_t) &request);
     bool isExpired = false;
     Credentials used;
-    CURL *curl = acquireHandle();
+    CURL *curl = acquireHandle(mayFail);
     for (;;) {
         used = getCredentials(isExpired ? &used : NULL);
         char amzDate[17];
@@ -511,7 +518,7 @@ static long perform(const Request &request, std::string &body, bool mayFail) {
             isFatal = true;
         }
         if (error.empty()) {
-            releaseHandle(curl);
+            releaseHandle(curl, mayFail);
             if (status / 100 != 2 && mayFail == false) {
                 std::string message = getXmlValue(transfer.body, "Message");
                 Debug(Debug::ERROR) << "Cannot " << request.method << " " << getObjectUri(request.key) << ": HTTP " << status << (errorCode.empty() ? "" : " " + errorCode)
@@ -521,8 +528,13 @@ static long perform(const Request &request, std::string &body, bool mayFail) {
             body.swap(transfer.body);
             return status;
         }
-        if (isFatal || FileUtil::hasFailedTooLong(failedSince, attempts) || (mayFail && attempts >= 5)) {
-            releaseHandle(curl);
+        // S3 answers SlowDown for minutes while it scales a prefix out, so throttling ends a request only after 1 hour without a break
+        bool isThrottled = baseMilliseconds > 50;
+        attempts++;
+        now = time(NULL);
+        throttledSince = isThrottled ? (throttledSince == 0 ? now : throttledSince) : 0;
+        if (isFatal || (isThrottled && now - throttledSince >= 3600) || (isThrottled == false && (FileUtil::hasFailedTooLong(failedSince, failedAttempts) || (mayFail && failedAttempts >= 5)))) {
+            releaseHandle(curl, mayFail);
             if (mayFail) {
                 body = error;
                 return 0;
@@ -532,14 +544,15 @@ static long perform(const Request &request, std::string &body, bool mayFail) {
             EXIT(EXIT_FAILURE);
         }
         __sync_fetch_and_add(&retries, 1);
-        if (baseMilliseconds > 50) {
+        if (isThrottled) {
             __sync_fetch_and_add(&throttledRetries, 1);
         }
         {
             std::lock_guard<std::mutex> lock(handleMutex);
             lastRetryError = std::string(request.method) + ": " + error;
         }
-        if (attempts == 10) {
+        if (attempts == 10 || (warnedAt != 0 && now - warnedAt >= 600)) {
+            warnedAt = now;
             Debug(Debug::WARNING) << "Retrying " << request.method << " " << getObjectUri(request.key) << " after " << attempts << " attempts: " << error << "\n";
         }
         unsigned long maxMilliseconds = std::min(20000UL, static_cast<unsigned long>(baseMilliseconds) << std::min(attempts - 1, 10u));
@@ -863,7 +876,11 @@ static void warnRemoveFailure(long status, const std::string &body) {
 
 // DeleteObjects takes up to 1,000 keys
 void S3Client::removeObjects(const std::vector<std::string> &keys) {
-    for (size_t first = 0; first < keys.size(); first += 1000) {
+    size_t requests = (keys.size() + 999) / 1000;
+    int threads = static_cast<int>(std::max((size_t) 1, std::min(requests, std::max(maxHandles, CLEANUP_CONNECTIONS))));
+#pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
+    for (size_t requestIdx = 0; requestIdx < requests; requestIdx++) {
+        size_t first = requestIdx * 1000;
         size_t end = std::min(first + 1000, keys.size());
         std::string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Quiet>true</Quiet>";
         for (size_t i = first; i < end; i++) {
@@ -895,7 +912,7 @@ void S3Client::removeObjects(const std::vector<std::string> &keys) {
 void S3Client::removeFiles(const std::string &fileNamePrefix) {
     const std::string objectPathPrefix = getObjectPath(fileNamePrefix);
     std::vector<std::vector<std::string> > keys(256);
-    int threads = static_cast<int>(std::min(keys.size(), maxHandles));
+    int threads = static_cast<int>(std::min(keys.size(), std::max(maxHandles, CLEANUP_CONNECTIONS)));
 #pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
     for (size_t hash = 0; hash < keys.size(); hash++) {
         char hashName[3];
@@ -935,7 +952,7 @@ void S3Client::startPhase(const std::string &nextPhase) {
     {
         std::lock_guard<std::mutex> lock(handleMutex);
         connections = maxHandlesInUse;
-        maxHandlesInUse = handlesInUse;
+        maxHandlesInUse = handlesInUse + cleanupHandlesInUse;
         retryError = lastRetryError.empty() ? "" : ", last " + lastRetryError;
         lastRetryError.clear();
     }
