@@ -220,7 +220,7 @@ void BatchReader::startRead(const std::vector<ReadRequest> &requests, bool calli
             // no cap before Linux 5.15
             isRingWorkerCountLimited = syscall(__NR_io_uring_register, ringFd, IORING_REGISTER_IOWQ_MAX_WORKERS, maxWorkers, 2) >= 0;
         }
-        inflightReadLimit = isRingWorkerCountLimited ? sqMask + 1 : MIN_RING_DEPTH;
+        inflightReadLimit = isRingWorkerCountLimited ? sqMask + 1 : std::min<unsigned int>(MIN_RING_DEPTH, maxInflightRequests);
         // refill a full ring from a thread
         if (callingThreadReads == false && splitReadRequests.size() > inflightReadLimit) {
             ringThread = std::thread(&BatchReader::readWithRing, this, true);

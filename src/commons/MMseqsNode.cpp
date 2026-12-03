@@ -50,14 +50,12 @@ void MMseqsNode::init() {
     setvbuf(stdout, NULL, _IOLBF, 0);
     // Open MPI, MPICH/Intel MPI, then SLURM
     const char *rankVariables[][2] = { { "OMPI_COMM_WORLD_RANK", "OMPI_COMM_WORLD_SIZE" }, { "PMI_RANK", "PMI_SIZE" }, { "SLURM_PROCID", "SLURM_STEP_NUM_TASKS" } };
-    const char *rankVariable = "";
     for (size_t i = 0; i < ARRAY_SIZE(rankVariables); i++) {
         const char *procId = getenv(rankVariables[i][0]);
         const char *taskCount = getenv(rankVariables[i][1]);
         if (procId != NULL && taskCount != NULL) {
             rank = strtoul(procId, NULL, 10);
             count = strtoul(taskCount, NULL, 10);
-            rankVariable = rankVariables[i][0];
             break;
         }
     }
@@ -70,8 +68,8 @@ void MMseqsNode::init() {
     }
     runId += "\n";
 
-    // Hydra (MPICH, Intel MPI) gives its ranks no job id
-    isRunIdMissing = count > 1 && strcmp(rankVariable, "PMI_RANK") == 0 && runId.find_first_not_of("\t\n") == std::string::npos;
+    // e.g. Hydra (MPICH, Intel MPI) gives its ranks no job id
+    isRunIdMissing = count > 1 && runId.find_first_not_of("\t\n") == std::string::npos;
     if (count == 0 || rank >= count) {
         Debug(Debug::ERROR) << "Invalid node rank " << rank << " for " << count << " nodes\n";
         EXIT(EXIT_FAILURE);
@@ -170,7 +168,7 @@ std::string MMseqsNode::waitForRunFile(const std::string &file) {
 
 bool MMseqsNode::readRunFile(const std::string &file, std::string &content) {
     if (isRunIdMissing) {
-        Debug(Debug::ERROR) << "Set MMSEQS_RUN_ID to an id unique to this run, MPICH and Intel MPI ranks have no job id\n";
+        Debug(Debug::ERROR) << "Set MMSEQS_RUN_ID to an id unique to this run, the ranks have no job id\n";
         EXIT(EXIT_FAILURE);
     }
     content = readPolledFile(file);
