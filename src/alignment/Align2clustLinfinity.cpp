@@ -11,7 +11,6 @@
 #include <climits>
 #include <unistd.h>
 #include <fcntl.h>
-#include <sched.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <cstring>
@@ -3804,8 +3803,6 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     double longestSequenceWaitSeconds = 0;
     double ownKeyCopySeconds = 0;
     double ownKeyLoadSeconds = 0;
-    double aheadOwnKeyCopySeconds = 0;
-    double aheadOwnKeyLoadSeconds = 0;
     double selectSeconds = 0;
     double planSeconds = 0;
     double batchTailSeconds = 0;
@@ -5022,7 +5019,6 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
 
     double plannedBytesPerSecond = 0;
     size_t alignThreadCount = par.threads - ioThreadCount;
-    size_t aheadAcceptedSize = 0;
     // fetch ahead within fetchAheadSeconds, memory and the current buffer
     const auto selectNextFetch = [&]() {
         bool isFirstAhead = fetchesInFlight.empty();
@@ -5074,7 +5070,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         {
             std::lock_guard<std::mutex> lock(serviceMutex);
             selected.isReady = false;
-            selected.acceptedSize = aheadAcceptedSize;
+            selected.acceptedSize = acceptedSize;
             handedOffFetches.push_back(&selected);
             ownKeyFetches.push_back(&selected);
             size_t ownKey = selected.fetchSourceKeyOffsets[rank];
@@ -5085,60 +5081,13 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         fetchesInFlight.push_back(&selected);
         return true;
     };
-    // own team selects the fetches after the first ahead and copies the next fetch's own keys while the current fetch aligns
-    std::mutex selectMutex;
-    std::condition_variable selectCondition;
-    bool isSelecting = false;
-    bool isSelectDone = false;
-    int selectThreadCount = 1;
-#ifdef OPENMP
-    selectThreadCount = omp_get_max_threads();
-#endif
-    std::thread selectThread([&]() {
-#ifdef OPENMP
-        omp_set_num_threads(selectThreadCount);
-#endif
-#ifdef SCHED_IDLE
-        // the selector team runs on cores the align team leaves idle
-#pragma omp parallel
-        {
-            struct sched_param param;
-            param.sched_priority = 0;
-            sched_setscheduler(0, SCHED_IDLE, &param);
-        }
-#endif
-        std::unique_lock<std::mutex> lock(selectMutex);
-        for (;;) {
-            selectCondition.wait(lock, [&]() { return isSelecting || isSelectDone; });
-            if (isSelecting == false) {
-                return;
-            }
-            lock.unlock();
-            while (selectNextFetch()) {
-            }
-            copyOwnKeys(*fetchesInFlight.front(), aheadOwnKeyCopySeconds, aheadOwnKeyLoadSeconds);
-            lock.lock();
-            isSelecting = false;
-            selectCondition.notify_all();
-        }
-    });
     while (currentSequences.isLast == false) {
         Timer selectTimer;
         double prefilterWaited = prefilterWaitSeconds;
-        aheadAcceptedSize = acceptedSize;
-        if (fetchesInFlight.empty()) {
-            selectNextFetch();
+        while (selectNextFetch()) {
         }
         selectSeconds += selectTimer.getTimediff() - (prefilterWaitSeconds - prefilterWaited);
-        prefilterWaited = prefilterWaitSeconds;
-        double aheadOwnKeyCopied = aheadOwnKeyCopySeconds;
         FetchedSequences &nextSequences = *fetchesInFlight.front();
-        // main changes the pairs and the prefilter buffers only after the selector is done
-        {
-            std::lock_guard<std::mutex> lock(selectMutex);
-            isSelecting = true;
-        }
-        selectCondition.notify_all();
         Timer alignTimer;
         size_t nextRepKey = getFirstRepKey(nextSequences);
         const std::vector<RepTargetsRecord> &records = prefilterRecords[currentSequences.prefilterBuffer];
@@ -5389,18 +5338,6 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             }
         }
         batchTailSeconds += lastBatchEnd - firstIdleTime;
-        Timer selectWaitTimer;
-        {
-            std::unique_lock<std::mutex> lock(selectMutex);
-            selectCondition.wait(lock, [&]() { return isSelecting == false; });
-        }
-        double selectWaited = selectWaitTimer.getTimediff();
-        // the selector copies last, its copy and prefilter waits count as far as the main thread waited for it
-        double ownKeyWaited = std::min(selectWaited, aheadOwnKeyCopySeconds - aheadOwnKeyCopied);
-        double prefilterSelectWaited = std::min(selectWaited - ownKeyWaited, prefilterWaitSeconds - prefilterWaited);
-        ownKeyCopySeconds += ownKeyWaited;
-        selectSeconds += selectWaited - ownKeyWaited - prefilterSelectWaited;
-        prefilterWaitSeconds = prefilterWaited + prefilterSelectWaited;
 
         if (memberDbr != NULL) {
             {
@@ -5764,7 +5701,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 readAssignedKeys();
             }
         }
-        double fetchAlignSeconds = alignTimer.getTimediff() - selectWaited;
+        double fetchAlignSeconds = alignTimer.getTimediff();
         alignedCells += static_cast<double>(fetchAlignmentCells);
         alignSeconds += fetchAlignSeconds;
         alignedCellsPerSecond.store(alignedCells / std::max(alignSeconds, 1e-3));
@@ -5781,12 +5718,6 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         fetchesInFlight.pop_front();
         idleFetches.push_back(&nextSequences);
     }
-    {
-        std::lock_guard<std::mutex> lock(selectMutex);
-        isSelectDone = true;
-    }
-    selectCondition.notify_all();
-    selectThread.join();
     for (int thread = 0; thread < par.threads; thread++) {
         delete threadTargetAligners[thread];
         delete threadMemberAligners[thread];
@@ -5863,8 +5794,6 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         MMseqsNode::addPhaseSeconds(phaseValues, "the longest wait for sequences", longestSequenceWaitSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "copying the sequences of this node left at the end of a fetch", ownKeyCopySeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "loading the sequences of this node left at the end of a fetch", ownKeyLoadSeconds);
-        MMseqsNode::addPhaseSeconds(phaseValues, "copying the sequences of this node for the next fetch while aligning", aheadOwnKeyCopySeconds);
-        MMseqsNode::addPhaseSeconds(phaseValues, "loading the sequences of this node for the next fetch while aligning", aheadOwnKeyLoadSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "selecting the sequences of a fetch", selectSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "planning the alignment batches", planSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "waiting for the last alignment batch of a fetch", batchTailSeconds);
