@@ -4774,7 +4774,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             ownKey = sequences.ownKeyCopyEnd;
             sequences.ownKeyCopyEnd = ownKeyEnd;
         }
-        copyEntries(sequences.keys.data() + ownKey, ownKeyEnd - ownKey, sequences.entryOffsets.data() + ownKey, sequences.entries, NULL, maxFetchSize, &loadSeconds);
+        copyEntries(sequences.keys.data() + ownKey, ownKeyEnd - ownKey, sequences.entryOffsets.data() + ownKey, sequences.entries, NULL, std::min(maxFetchSize, BatchReader::MAX_INFLIGHT_READ_SIZE), &loadSeconds);
         copySeconds += copyTimer.getTimediff();
     };
     const auto copyOwnKeysAhead = [&]() {
