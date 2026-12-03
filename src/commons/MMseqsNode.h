@@ -105,7 +105,7 @@ public:
     static void publishLog(FILE *file, const std::string &log, PolledFile &progress, size_t key, size_t size);
     static void publishLog(int &fd, const std::string &log, PolledFile &progress, size_t key, const char *data, size_t size, size_t offset);
     static void waitForLog(const std::string &log, size_t &key, size_t &size);
-    static bool readLog(const std::string &log, size_t from, size_t to, char *data, bool wait = true);
+    static void readLog(const std::string &log, size_t from, size_t to, char *data);
     static void removeLog(const std::string &log);
 
     struct LogWriter {
@@ -292,7 +292,6 @@ public:
     static size_t findSplitEnd(DBReader<DBKeyType> &cluDb, size_t splitBegin, size_t splitOffset, size_t splitSize, size_t splitEntries, size_t entryEnd);
     static std::string getSeedMemberRequestsFile(const std::string &db, size_t node);
 
-    static void readKeyBits(int fd, const std::string &fileName, size_t fileOffset, size_t fileFirstKey, size_t from, size_t to, size_t firstKey, uint64_t *bits);
     static uint64_t *readRepresentativeBits(const std::string &db, const std::vector<size_t> &fileKeyOffsets, size_t firstKey, size_t keyCount);
     static void writeRepresentativeBits(const std::string &db, DBReader<DBKeyType> &seqDbr, const uint64_t *bits, size_t firstKey, size_t keyCount,
                                         const std::vector<size_t> &rangeSeedMemberCounts = std::vector<size_t>());

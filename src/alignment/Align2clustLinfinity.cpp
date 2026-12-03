@@ -569,7 +569,6 @@ private:
 __extension__ typedef unsigned __int128 uint128;
 
 struct PrefWindow {
-    size_t firstKey;
     size_t node;
     size_t firstEntry;
     size_t endEntry;
@@ -1485,7 +1484,6 @@ struct PrefRead {
     size_t firstEntry;
     size_t endEntry;
     uint64_t sizeClasses;
-    size_t window;
 };
 
 struct PrefReadParse {
@@ -1795,7 +1793,7 @@ private:
             size_t size = 0;
             for (size_t entry = 0; entry < entryCount; entry++) {
                 if (entry == 0 || size + entrySizes[entry] > maxPrefReadSize) {
-                    PrefRead prefRead = { window.node, window.firstEntry + entry, window.firstEntry + entry + 1, ~0ULL, windowPos };
+                    PrefRead prefRead = { window.node, window.firstEntry + entry, window.firstEntry + entry + 1, ~0ULL };
                     prefReads.push_back(prefRead);
                     size = 0;
                 } else {
@@ -5802,7 +5800,7 @@ int align2clustLinfinity(Parameters &par) {
         size_t alignmentCells = Util::fast_atoi<size_t>(columns[3]);
         // window of one entry until the windows are cut
         size_t entry = Util::fast_atoi<size_t>(columns[1]);
-        const PrefWindow window = { Util::fast_atoi<size_t>(columns[0]), Util::fast_atoi<size_t>(columns[4]), entry, entry + 1, alignmentCells };
+        const PrefWindow window = { Util::fast_atoi<size_t>(columns[4]), entry, entry + 1, alignmentCells };
         windows.push_back(window);
         totalAlignmentCells += alignmentCells;
         totalPrefSize += prefSize;

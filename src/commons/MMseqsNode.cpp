@@ -263,10 +263,10 @@ void MMseqsNode::waitForLog(const std::string &log, size_t &key, size_t &size) {
     size = Util::fast_atoi<size_t>(columns[1]);
 }
 
-bool MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *data, bool wait) {
+void MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *data) {
     size_t size = to - from;
     if (size == 0) {
-        return true;
+        return;
     }
     // NFS can expose the progress before the log
     time_t failedSince = 0;
@@ -292,15 +292,10 @@ bool MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *d
                 Debug(Debug::ERROR) << "Cannot " << ((fd < 0) ? "open " : "read ") << log << ": " << strerror(error) << "\n";
                 EXIT(EXIT_FAILURE);
             }
-            if (wait) {
-                continue;
-            }
+            continue;
         }
         if (isRead) {
-            return true;
-        }
-        if (wait == false) {
-            return false;
+            return;
         }
         attempts = 0;
         FileUtil::sleepBeforePoll(polls++);
@@ -1999,7 +1994,7 @@ std::string MMseqsNode::sendClusterPairs(const std::string &clu, bool withRepres
     return pairWriter.close(representativeBits, firstKey, keyCount);
 }
 
-void MMseqsNode::readKeyBits(int fd, const std::string &fileName, size_t fileOffset, size_t fileFirstKey, size_t from, size_t to, size_t firstKey, uint64_t *bits) {
+static void readKeyBits(int fd, const std::string &fileName, size_t fileOffset, size_t fileFirstKey, size_t from, size_t to, size_t firstKey, uint64_t *bits) {
     if (from >= to) {
         return;
     }

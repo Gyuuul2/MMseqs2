@@ -820,6 +820,12 @@ static void freeKeptKeySplits(KeySplitPref &pref) {
     pref.keptSize = 0;
 }
 
+static void freeExtractedKeySplit(KeySplitPref &pref) {
+    Util::releasePages(pref.extractedKeySplit.kmers, pref.keySplitKmerCapacity * sizeof(PackedKmerPosition));
+    delete[] pref.extractedKeySplit.kmers;
+    pref.extractedKeySplit.kmers = NULL;
+}
+
 static size_t getRiceSize(uint64_t value, unsigned int bits) {
     return (value >> bits) + 1 + bits;
 }
@@ -3491,9 +3497,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
             pos += rowSize;
         }
         if (keySplitOrder[order].first == 2) {
-            Util::releasePages(pref.extractedKeySplit.kmers, pref.keySplitKmerCapacity * sizeof(PackedKmerPosition));
-            delete[] pref.extractedKeySplit.kmers;
-            pref.extractedKeySplit.kmers = NULL;
+            freeExtractedKeySplit(pref);
             seqDbr.releaseDataPages();
         }
         DBKeyType keySplitRepBegin = pref.keySplitRepKeys[keySplitIndex].first;
@@ -4320,9 +4324,7 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
     size_t sentSize = 0;
     FileUtil::checkRlimitNoFile(3 * seqDbr.getDataFileCnt() + seedMemberFiles.size() + FileUtil::UNCOUNTED_OPEN_FILES + pref.hashRangeGroups * ((localExchange.nodes > 0) ? 2 : 1));
     std::string keySplitLines = sendFingerprints<T, includeAdjacency, L>(par, seqDbr, subMat, exchange, pref, sendQueue, sentSize);
-    Util::releasePages(pref.extractedKeySplit.kmers, pref.keySplitKmerCapacity * sizeof(PackedKmerPosition));
-    delete[] pref.extractedKeySplit.kmers;
-    pref.extractedKeySplit.kmers = NULL;
+    freeExtractedKeySplit(pref);
     MMseqsNode::addPhaseTime(values, "sending k-mer hashes", phaseTimer);
     MMseqsNode::addPhaseValue(values, "K-mer hash data sent", MMseqsNode::formatBytes(sentSize));
     MMseqsNode::addPhaseValue(values, "Sequence batches", SSTR(pref.sendSplitKeySplitOffsets.back()) + (pref.isKeeping ? " (k-mers kept in memory)" : " (k-mers computed again later)"));
@@ -4422,9 +4424,7 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
                                 + ((marked.fd >= 0) ? 1 : 0));
     size_t keptFingerprintSize = localExchange.keptSize;
     std::string sent = sendCandidates<T, includeAdjacency, L>(par, seqDbr, subMat, exchange, pref, markGroups, sentSize);
-    Util::releasePages(pref.extractedKeySplit.kmers, pref.keySplitKmerCapacity * sizeof(PackedKmerPosition));
-    delete[] pref.extractedKeySplit.kmers;
-    pref.extractedKeySplit.kmers = NULL;
+    freeExtractedKeySplit(pref);
     size_t spilledKeySplits = 0;
     size_t extractedKeySplits = 0;
     for (size_t keySplit = 0; keySplit < pref.neededGroups.size(); keySplit++) {
