@@ -149,6 +149,8 @@ private:
     std::vector<int> queryLengths;
 
     int8_t *scoreRows;
+    // letters 16-31 need the second half of a score row
+    bool hasHighLetters;
 
     simd_int *band;
     size_t bandCapacity;
