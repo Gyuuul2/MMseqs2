@@ -250,6 +250,38 @@ struct SwipeTargets {
     }
 };
 
+// ungapped alignments of the next targets of a rep at once, in the SIMD lanes of the BlockAligner
+struct UngappedLanes {
+    const Parameters &par;
+    BlockAligner &blockAligner;
+    Sequence &query;
+    Sequence *targets[BlockAligner::UNGAPPED_LANES];
+    std::string sequences[BlockAligner::UNGAPPED_LANES];
+    size_t targetIndices[BlockAligner::UNGAPPED_LANES];
+    unsigned short diagonals[BlockAligner::UNGAPPED_LANES];
+    BlockAligner::UngappedAln_res results[BlockAligner::UNGAPPED_LANES];
+    size_t count;
+    // target indices below end were added or skipped
+    size_t end;
+
+    UngappedLanes(const Parameters &par, const AlignmentScoring &scoring, BlockAligner &blockAligner, Sequence &query, size_t maxSeqLen);
+    ~UngappedLanes();
+
+    void clear(size_t index) {
+        count = 0;
+        end = index;
+    }
+
+    bool isFull() const {
+        return count == BlockAligner::UNGAPPED_LANES;
+    }
+
+    void add(size_t index, size_t id, DBKeyType key, const char *data, size_t length, unsigned short diagonal);
+    void align();
+    // NULL if the target index has no lane
+    Sequence *find(size_t index, unsigned short &diagonal, const BlockAligner::UngappedAln_res *&result);
+};
+
 struct MemberCheck {
     size_t targetId;
     short startDiagonal;
@@ -325,7 +357,7 @@ struct SwipeSeed {
 };
 bool alignTarget(const Parameters &par, BlockAligner &blockAligner, bool &blockAlignerInitialized, Sequence &query, Sequence &target,
                  float scorePerColThreshold, unsigned short &diagonal, const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result,
-                 SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds = NULL);
+                 SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds = NULL, const BlockAligner::UngappedAln_res *ungappedResult = NULL);
 bool doSwipeExtensionsPass(const Parameters &par, SwipeTargets &swipeTargets, size_t i, Matcher::result_t &result);
 int align2clustLinfinity(Parameters &par);
 

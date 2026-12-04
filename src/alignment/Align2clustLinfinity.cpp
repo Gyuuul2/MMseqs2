@@ -2010,6 +2010,7 @@ struct TargetAligners {
     Sequence target;
     BlockAligner blockAligner;
     SwipeTargets swipeTargets;
+    UngappedLanes ungappedLanes;
 
     TargetAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen)
         : query(maxSeqLen, Parameters::DBTYPE_AMINO_ACIDS, scoring.subMat, 0, false, par.compBiasCorrection),
@@ -2017,7 +2018,8 @@ struct TargetAligners {
           blockAligner(Parameters::DBTYPE_AMINO_ACIDS, scoring.subMat, &scoring.fastMatrix, &scoring.biasTable,
                        &scoring.evaluer, par.compBiasCorrection,
                        -par.gapOpen.values.aminoacid(), -par.gapExtend.values.aminoacid(), scoring.memoryLimit, scoring.threads),
-          swipeTargets(par, scoring.subMat, scoring.evaluer) {}
+          swipeTargets(par, scoring.subMat, scoring.evaluer),
+          ungappedLanes(par, scoring, blockAligner, query, maxSeqLen) {}
 };
 
 struct MemberAligners {
@@ -5159,12 +5161,34 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                             aligners->query.mapSequence(repKey, repKey, repData, repLength);
                             aligners->blockAligner.setQuery(&aligners->query);
                             aligners->swipeTargets.startRep(record.repOrderKeyFirstTarget.repKey);
+                            aligners->ungappedLanes.clear(0);
                             isRepMapped = true;
                         }
-                        aligners->target.mapSequence(targetKey, targetKey, targetData, targetLength);
                         unsigned short diagonal = 0;
-                        if (alignTarget(par, aligners->blockAligner, blockAlignerInitialized, aligners->query, aligners->target, scoring.scorePerColThreshold, diagonal, NULL, 0, NULL,
-                                        isSwipeEnabled ? &aligners->swipeTargets : NULL)) {
+                        // targets are aligned ungapped in lanes of the next targets
+                        UngappedLanes &ungappedLanes = aligners->ungappedLanes;
+                        if (j >= ungappedLanes.end) {
+                            for (ungappedLanes.clear(j); ungappedLanes.end < endTarget && ungappedLanes.isFull() == false; ungappedLanes.end++) {
+                                DBKeyType laneTargetKey = targets[ungappedLanes.end];
+                                if (isAssigned(laneTargetKey)) {
+                                    continue;
+                                }
+                                size_t laneTargetLength = 0;
+                                const char *laneTargetData = getRecordSequence(currentSequences, recordEntries[1 + ungappedLanes.end], &laneTargetLength);
+                                if (laneTargetData == NULL) {
+                                    continue;
+                                }
+                                ungappedLanes.add(ungappedLanes.end, laneTargetKey, laneTargetKey, laneTargetData, laneTargetLength, 0);
+                            }
+                            ungappedLanes.align();
+                        }
+                        const BlockAligner::UngappedAln_res *ungappedResult = NULL;
+                        Sequence *laneTarget = ungappedLanes.find(j, diagonal, ungappedResult);
+                        if (laneTarget == NULL) {
+                            aligners->target.mapSequence(targetKey, targetKey, targetData, targetLength);
+                        }
+                        if (alignTarget(par, aligners->blockAligner, blockAlignerInitialized, aligners->query, (laneTarget != NULL) ? *laneTarget : aligners->target,
+                                        scoring.scorePerColThreshold, diagonal, NULL, 0, NULL, isSwipeEnabled ? &aligners->swipeTargets : NULL, NULL, ungappedResult)) {
                             const ClusterPair pair = { record.repOrderKeyFirstTarget.repKey, targetKey };
                             pairs.push_back(pair);
                         }
