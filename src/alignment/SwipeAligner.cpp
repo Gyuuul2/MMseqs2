@@ -73,6 +73,8 @@ static inline void setLaneValue(simd_int *v, int lane, T value) {
 
 // as SubstitutionMatrix::calcLocalAaBiasCorrection
 static const int BIAS_WINDOW_SIZE = 40;
+// trace rows the traceback reads ahead
+static const size_t TRACE_PREFETCH_ROWS = 16;
 
 // float part of calcLocalAaBiasCorrection
 __attribute__((noinline)) static int8_t computeLetterBias(const BaseMatrix *subMat, const short *subMatRow, int sumSubScores, int windowLength, float scale) {
@@ -1197,6 +1199,16 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
         size_t ringRow = (laneStarts[l] + static_cast<size_t>(i - job.seedRow)) % traceSteps;
         while (true) {
             size_t rowStep = static_cast<size_t>(i - job.seedRow);
+            // the trace goes up one row at a time, so the row TRACE_PREFETCH_ROWS up is known now
+            if (rowStep >= TRACE_PREFETCH_ROWS) {
+                size_t aheadStep = rowStep - TRACE_PREFETCH_ROWS;
+                if (aheadStep * traceWidth < laneTraces[l].size()) {
+                    __builtin_prefetch(laneTraces[l].data() + aheadStep * traceWidth + k / codesPerLane);
+                } else {
+                    size_t aheadRow = (ringRow >= TRACE_PREFETCH_ROWS) ? ringRow - TRACE_PREFETCH_ROWS : ringRow + traceSteps - TRACE_PREFETCH_ROWS;
+                    __builtin_prefetch(trace + aheadRow * traceWidth + k / codesPerLane);
+                }
+            }
             int codes;
             if (rowStep * traceWidth < laneTraces[l].size()) {
                 codes = laneTraces[l][rowStep * traceWidth + k / codesPerLane];
