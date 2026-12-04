@@ -2015,6 +2015,7 @@ struct TargetAligners {
     BlockAligner blockAligner;
     SwipeTargets swipeTargets;
     NucleotideAligners *nucleotideAligners;
+    UngappedLanes ungappedLanes;
     std::string querySeqBuffer;
     std::string targetSeqBuffer;
 
@@ -2025,7 +2026,8 @@ struct TargetAligners {
                        &scoring.evaluer, par.compBiasCorrection,
                        -scoring.alignerGapOpen, -scoring.gapExtend, scoring.memoryLimit, scoring.threads),
           swipeTargets(scoring),
-          nucleotideAligners(scoring.isNucleotide ? new NucleotideAligners(par, scoring, maxSeqLen, 2) : NULL) {}
+          nucleotideAligners(scoring.isNucleotide ? new NucleotideAligners(par, scoring, maxSeqLen, 2) : NULL),
+          ungappedLanes(par, scoring, blockAligner, query, maxSeqLen) {}
 
     ~TargetAligners() {
         delete nucleotideAligners;
@@ -5192,16 +5194,39 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                             aligners->query.mapSequence(repKey, repKey, repData, repLength);
                             aligners->blockAligner.setQuery(&aligners->query);
                             aligners->swipeTargets.startRep(record.repOrderKeyFirstTarget.repKey);
+                            aligners->ungappedLanes.clear(0);
                             isRepMapped = true;
                         }
-                        if (scoring.isNucleotide) {
-                            copyNucleotides(scoring.subMat, targetData, targetLength, false, aligners->targetSeqBuffer);
-                            targetData = aligners->targetSeqBuffer.c_str();
+                        // amino acid targets are aligned ungapped in lanes of the next targets
+                        UngappedLanes &ungappedLanes = aligners->ungappedLanes;
+                        if (scoring.isNucleotide == false && j >= ungappedLanes.end) {
+                            for (ungappedLanes.clear(j); ungappedLanes.end < endTarget && ungappedLanes.isFull() == false; ungappedLanes.end++) {
+                                DBKeyType laneTargetKey = targets[ungappedLanes.end] >> targetShift;
+                                if (isAssigned(laneTargetKey)) {
+                                    continue;
+                                }
+                                size_t laneTargetLength = 0;
+                                const char *laneTargetData = getRecordSequence(currentSequences, recordEntries[1 + ungappedLanes.end], &laneTargetLength);
+                                if (laneTargetData == NULL) {
+                                    continue;
+                                }
+                                ungappedLanes.add(ungappedLanes.end, laneTargetKey, laneTargetKey, laneTargetData, laneTargetLength, 0);
+                            }
+                            ungappedLanes.align();
                         }
-                        aligners->target.mapSequence(targetKey, targetKey, targetData, targetLength);
-                        bool isAccepted = alignTargetStrands(par, aligners->blockAligner, blockAlignerInitialized, aligners->nucleotideAligners, aligners->query, aligners->target,
-                                                             scoring, diagonal, (strandMask & FORWARD_STRAND) != 0, (strandMask & REVERSE_STRAND) != 0, NULL, 0, NULL,
-                                                             isSwipeEnabled ? &aligners->swipeTargets : NULL, NULL, diagonalBits > 0);
+                        const BlockAligner::UngappedAln_res *ungappedResult = NULL;
+                        Sequence *laneTarget = ungappedLanes.find(j, diagonal, ungappedResult);
+                        if (laneTarget == NULL) {
+                            if (scoring.isNucleotide) {
+                                copyNucleotides(scoring.subMat, targetData, targetLength, false, aligners->targetSeqBuffer);
+                                targetData = aligners->targetSeqBuffer.c_str();
+                            }
+                            aligners->target.mapSequence(targetKey, targetKey, targetData, targetLength);
+                        }
+                        bool isAccepted = alignTargetStrands(par, aligners->blockAligner, blockAlignerInitialized, aligners->nucleotideAligners, aligners->query,
+                                                             (laneTarget != NULL) ? *laneTarget : aligners->target, scoring, diagonal, (strandMask & FORWARD_STRAND) != 0,
+                                                             (strandMask & REVERSE_STRAND) != 0, NULL, 0, NULL, isSwipeEnabled ? &aligners->swipeTargets : NULL, NULL,
+                                                             diagonalBits > 0, ungappedResult);
                         if (isAccepted) {
                             const ClusterPair pair = { record.repOrderKeyFirstTarget.repKey, targetKey };
                             pairs.push_back(pair);

@@ -12,6 +12,7 @@
 #define MIN_SIZE 32
 
 #include <algorithm>
+#include <climits>
 
 // computeBestDiagonal: one lane per diagonal, same group width on every ISA
 static const int DIAG_GROUP = 6 * 2 * SSE_VECSIZE_INT;
@@ -19,6 +20,8 @@ static const int DIAG_MAX_STEP = 8;
 static const int DIAG_MIN_SCORE = -2;
 static const int DIAG_BYTE_SATURATED = 127 + DIAG_MIN_SCORE * DIAG_MAX_STEP;
 static const int DIAG_WORD_SATURATED = 32767 + DIAG_MIN_SCORE * DIAG_MAX_STEP;
+// ungappedAlignTargets: one target per 16 bit lane, up to two vectors at once
+static const int UNGAPPED_VECTOR_LANES = VECSIZE_INT * 2;
 
 BlockAligner::BlockAligner(
     int dbtype,
@@ -520,6 +523,107 @@ int BlockAligner::computeBestDiagonal(Sequence* currentTarget, int minDiag, int 
     return maxDiagonal;
 }
 
+// computeSubstitutionStartEndDistance in every lane, a saturated lane ends at SHRT_MAX
+template <int VectorCount>
+static void ungappedAlignLanes(const int16_t* scores, int length, int16_t* maxScores, int16_t* startPositions, int16_t* endPositions) {
+    const simd_int vZero = simdi_setzero();
+    const simd_int vOne = simdi16_set(1);
+    simd_int vScore[VectorCount], vStart[VectorCount], vMaxScore[VectorCount], vMaxStart[VectorCount], vMaxEnd[VectorCount];
+    for (int c = 0; c < VectorCount; c++) {
+        vScore[c] = vStart[c] = vMaxScore[c] = vMaxStart[c] = vMaxEnd[c] = vZero;
+    }
+    simd_int vPosition = vZero;
+    for (int j = 0; j < length; j++) {
+        simd_int vNextPosition = simdi16_add(vPosition, vOne);
+        for (int c = 0; c < VectorCount; c++) {
+            vScore[c] = simdi16_adds(vScore[c], simdi_loadu((const simd_int*) (scores + (j * VectorCount + c) * UNGAPPED_VECTOR_LANES)));
+            simd_int vIsPositive = simdi16_gt(vScore[c], vZero);
+            vScore[c] = simdi16_max(vScore[c], vZero);
+            vStart[c] = simdi8_blend(vNextPosition, vStart[c], vIsPositive);
+            simd_int vIsNewMax = simdi16_gt(vScore[c], vMaxScore[c]);
+            vMaxScore[c] = simdi16_max(vMaxScore[c], vScore[c]);
+            vMaxStart[c] = simdi8_blend(vMaxStart[c], vStart[c], vIsNewMax);
+            vMaxEnd[c] = simdi8_blend(vMaxEnd[c], vPosition, vIsNewMax);
+        }
+        vPosition = vNextPosition;
+    }
+    for (int c = 0; c < VectorCount; c++) {
+        simdi_storeu((simd_int*) (maxScores + c * UNGAPPED_VECTOR_LANES), vMaxScore[c]);
+        simdi_storeu((simd_int*) (startPositions + c * UNGAPPED_VECTOR_LANES), vMaxStart[c]);
+        simdi_storeu((simd_int*) (endPositions + c * UNGAPPED_VECTOR_LANES), vMaxEnd[c]);
+    }
+}
+
+struct UngappedLane {
+    size_t id;
+    int diagonal;
+    int queryStart;
+    int targetStart;
+    int length;
+};
+
+void BlockAligner::ungappedAlignTargets(Sequence** targets, const int* diagonals, size_t count, UngappedAln_res* results) {
+    computeQueryCompBias();
+    UngappedLane lanes[UNGAPPED_LANES];
+    size_t laneCount = 0;
+    int length = 0;
+    for (size_t i = 0; i < count; i++) {
+        // from this length on, several diagonals equal modulo 2^16 can lie in the matrix
+        if (queryLength + targets[i]->L > 65536) {
+            results[i] = ungappedAlign(targets[i], diagonals[i]);
+            continue;
+        }
+        UngappedLane &lane = lanes[laneCount++];
+        lane.id = i;
+        lane.diagonal = static_cast<unsigned short>(diagonals[i]);
+        lane.diagonal -= (lane.diagonal < queryLength) ? 0 : 65536;
+        lane.queryStart = std::max(lane.diagonal, 0);
+        lane.targetStart = std::max(-lane.diagonal, 0);
+        lane.length = std::max(0, std::min(queryLength - lane.queryStart, targets[i]->L - lane.targetStart));
+        length = std::max(length, lane.length);
+    }
+    if (laneCount == 0) {
+        return;
+    }
+    int vectorCount = (laneCount > static_cast<size_t>(UNGAPPED_VECTOR_LANES)) ? 2 : 1;
+    size_t stride = vectorCount * UNGAPPED_VECTOR_LANES;
+    if (laneScores.size() < length * stride) {
+        laneScores.resize(length * stride);
+    }
+    // SHRT_MIN resets a lane past its end, its maximum stays
+    std::fill(laneScores.begin(), laneScores.begin() + length * stride, SHRT_MIN);
+    for (size_t k = 0; k < laneCount; k++) {
+        const UngappedLane &lane = lanes[k];
+        const char* laneQuery = querySeq + lane.queryStart;
+        const char* laneTarget = targets[lane.id]->getSeqData() + lane.targetStart;
+        const int16_t* laneBias = queryCompBias + lane.queryStart;
+        for (int j = 0; j < lane.length; j++) {
+            laneScores[j * stride + k] = fastMatrix->matrix[static_cast<unsigned char>(laneQuery[j])][static_cast<unsigned char>(laneTarget[j])] + laneBias[j];
+        }
+    }
+    int16_t maxScores[UNGAPPED_LANES], startPositions[UNGAPPED_LANES], endPositions[UNGAPPED_LANES];
+    if (vectorCount == 2) {
+        ungappedAlignLanes<2>(laneScores.data(), length, maxScores, startPositions, endPositions);
+    } else {
+        ungappedAlignLanes<1>(laneScores.data(), length, maxScores, startPositions, endPositions);
+    }
+    for (size_t k = 0; k < laneCount; k++) {
+        const UngappedLane &lane = lanes[k];
+        if (maxScores[k] == SHRT_MAX) {
+            results[lane.id] = ungappedAlign(targets[lane.id], diagonals[lane.id]);
+            continue;
+        }
+        DistanceCalculator::LocalAlignment alignment;
+        if (maxScores[k] > 0) {
+            alignment = DistanceCalculator::LocalAlignment(static_cast<uint16_t>(startPositions[k]), static_cast<uint16_t>(endPositions[k]), maxScores[k]);
+            alignment.diagonalLen = lane.length;
+            alignment.distToDiagonal = std::abs(lane.diagonal);
+            alignment.diagonal = lane.diagonal;
+        }
+        results[lane.id] = getUngappedAlnRes(targets[lane.id], alignment);
+    }
+}
+
 BlockAligner::UngappedAln_res BlockAligner::ungappedAlign(
     Sequence* target, int diagonal, bool isExactDiagonal)
 {
@@ -543,6 +647,10 @@ BlockAligner::UngappedAln_res BlockAligner::ungappedAlign(
                         compBiasCorrection ? queryCompBias : NULL
                     );
     }
+    return getUngappedAlnRes(target, alignment);
+}
+
+BlockAligner::UngappedAln_res BlockAligner::getUngappedAlnRes(Sequence* target, const DistanceCalculator::LocalAlignment& alignment) {
     unsigned int distanceToDiagonal = alignment.distToDiagonal;
     int ungappedDiagonal = alignment.diagonal;
     int distance = alignment.score;

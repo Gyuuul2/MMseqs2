@@ -780,20 +780,8 @@ static bool alignTargetMembers(const Parameters &par, BlockAligner &blockAligner
     return check.isPassing;
 }
 
-static bool isTargetAssigned(const ClusterAssignment *assignedCluster, size_t targetId) {
-    return assignedCluster != NULL && loadAssignedCluster(assignedCluster, targetId) != DB_LOCAL_ID_INVALID;
-}
-
-bool alignTarget(const Parameters &par, BlockAligner &blockAligner, bool &blockAlignerInitialized, Sequence &query, Sequence &target,
-                 const AlignmentScoring &scoring, int &diagonal, const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result,
-                 SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds, bool isExactDiagonal) {
-    const char *querySequence = query.getSeqData();
-    const char *targetSequence = target.getSeqData();
-    alignmentTrace = { AlignmentTrace::UNGAPPED, query.getDbKey(), query.L, target.getDbKey(), target.L };
-    if (Util::canBeCovered(par.covThr, par.covMode, query.L, target.L) == false) {
-        return false;
-    }
-
+// the best diagonal of a mapped target in DIAGONAL_MODE_UNGAPPED, false if no diagonal can cover it
+static bool findBestDiagonal(const Parameters &par, BlockAligner &blockAligner, const Sequence &query, Sequence &target, int &diagonal) {
     if (par.diagonalMode == Parameters::DIAGONAL_MODE_UNGAPPED) {
         int minDiag, maxDiag;
         if (canBeCoveredOnDiagonals(par, query.L, target.L, minDiag, maxDiag) == false) {
@@ -801,7 +789,76 @@ bool alignTarget(const Parameters &par, BlockAligner &blockAligner, bool &blockA
         }
         diagonal = blockAligner.computeBestDiagonal(&target, minDiag, maxDiag);
     }
-    BlockAligner::UngappedAln_res ungappedAlignment = blockAligner.ungappedAlign(&target, diagonal, isExactDiagonal);
+    return true;
+}
+
+UngappedLanes::UngappedLanes(const Parameters &par, const AlignmentScoring &scoring, BlockAligner &blockAligner, Sequence &query, size_t maxSeqLen)
+    : par(par), blockAligner(blockAligner), query(query), targets(), count(0), end(0) {
+    if (scoring.isNucleotide == false) {
+        for (int i = 0; i < BlockAligner::UNGAPPED_LANES; i++) {
+            targets[i] = new Sequence(maxSeqLen, scoring.seqType, scoring.subMat, 0, false, par.compBiasCorrection);
+        }
+    }
+}
+
+UngappedLanes::~UngappedLanes() {
+    for (int i = 0; i < BlockAligner::UNGAPPED_LANES; i++) {
+        delete targets[i];
+    }
+}
+
+void UngappedLanes::add(size_t index, size_t id, DBKeyType key, const char *data, size_t length, int diagonal) {
+    alignmentTrace = { AlignmentTrace::UNGAPPED, query.getDbKey(), query.L, key, static_cast<int>(length) };
+    if (Util::canBeCovered(par.covThr, par.covMode, query.L, length) == false) {
+        return;
+    }
+    sequences[count].assign(data, length);
+    targets[count]->mapSequence(id, key, sequences[count].c_str(), length);
+    if (findBestDiagonal(par, blockAligner, query, *targets[count], diagonal) == false) {
+        return;
+    }
+    targetIndices[count] = index;
+    diagonals[count] = diagonal;
+    count++;
+}
+
+void UngappedLanes::align() {
+    blockAligner.ungappedAlignTargets(targets, diagonals, count, results);
+}
+
+Sequence *UngappedLanes::find(size_t index, int &diagonal, const BlockAligner::UngappedAln_res *&result) {
+    size_t lane = std::lower_bound(targetIndices, targetIndices + count, index) - targetIndices;
+    if (lane == count || targetIndices[lane] != index) {
+        return NULL;
+    }
+    diagonal = diagonals[lane];
+    result = &results[lane];
+    return targets[lane];
+}
+
+static bool isTargetAssigned(const ClusterAssignment *assignedCluster, size_t targetId) {
+    return assignedCluster != NULL && loadAssignedCluster(assignedCluster, targetId) != DB_LOCAL_ID_INVALID;
+}
+
+bool alignTarget(const Parameters &par, BlockAligner &blockAligner, bool &blockAlignerInitialized, Sequence &query, Sequence &target,
+                 const AlignmentScoring &scoring, int &diagonal, const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result,
+                 SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds, bool isExactDiagonal, const BlockAligner::UngappedAln_res *ungappedResult) {
+    const char *querySequence = query.getSeqData();
+    const char *targetSequence = target.getSeqData();
+    alignmentTrace = { AlignmentTrace::UNGAPPED, query.getDbKey(), query.L, target.getDbKey(), target.L };
+    if (Util::canBeCovered(par.covThr, par.covMode, query.L, target.L) == false) {
+        return false;
+    }
+
+    BlockAligner::UngappedAln_res ungappedAlignment;
+    if (ungappedResult != NULL) {
+        ungappedAlignment = *ungappedResult;
+    } else {
+        if (findBestDiagonal(par, blockAligner, query, target, diagonal) == false) {
+            return false;
+        }
+        ungappedAlignment = blockAligner.ungappedAlign(&target, diagonal, isExactDiagonal);
+    }
 
     bool hasEvalue = (ungappedAlignment.eval <= par.evalThr);
     bool hasAlnLen = (ungappedAlignment.alnLen >= par.alnLenThr);
@@ -914,10 +971,12 @@ bool alignReverseTarget(const Parameters &par, NucleotideAligners &nucleotideAli
 // forward first, a target not accepted forward goes to the reverse complemented rep
 bool alignTargetStrands(const Parameters &par, BlockAligner &blockAligner, bool &blockAlignerInitialized, NucleotideAligners *nucleotideAligners, Sequence &query, Sequence &target,
                         const AlignmentScoring &scoring, int &diagonal, bool alignForward, bool alignReverse, const ClusterAssignment *assignedCluster, size_t targetId,
-                        Matcher::result_t *result, SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds, bool isExactDiagonal) {
+                        Matcher::result_t *result, SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds, bool isExactDiagonal,
+                        const BlockAligner::UngappedAln_res *ungappedResult) {
     bool isAccepted = false;
     if (alignForward) {
-        isAccepted = alignTarget(par, blockAligner, blockAlignerInitialized, query, target, scoring, diagonal, assignedCluster, targetId, result, swipeTargets, swipeSeeds, isExactDiagonal);
+        isAccepted = alignTarget(par, blockAligner, blockAlignerInitialized, query, target, scoring, diagonal, assignedCluster, targetId, result, swipeTargets, swipeSeeds, isExactDiagonal,
+                                 ungappedResult);
     }
     if (isAccepted == false && alignReverse) {
         isAccepted = alignReverseTarget(par, *nucleotideAligners, query, target, scoring, diagonal, assignedCluster, targetId, result, swipeTargets, swipeSeeds, isExactDiagonal);
@@ -1290,6 +1349,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         NucleotideAligners *nucleotideAligners = scoring.isNucleotide ? new NucleotideAligners(par, scoring, db_maxseqlen, 2) : NULL;
         std::vector<std::pair<size_t, hit_t>> targetsWithDiagonal;
         targetsWithDiagonal.reserve(1000);
+        UngappedLanes ungappedLanes(par, scoring, blockAligner, query, db_maxseqlen);
         SwipeBatch swipeMembers(par, scoring, db_maxseqlen);
         SwipeTargets swipeTargets(scoring);
         SwipeTargets memberTargets(scoring);
@@ -1575,6 +1635,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 matcherInitialized = false;
                 swipeMembers.startRep();
                 swipeTargets.startRep(queryKey);
+                ungappedLanes.clear(0);
                 // defer extensions while the deferred sets fit their memory
                 std::vector<SwipeSeed> *swipeSeeds = (isDeferring && deferredSetBytes <= deferredSetLimit) ? &clusterResult.swipeSeeds : NULL;
                 size_t forwardAcceptedTarget = SIZE_MAX;
@@ -1610,8 +1671,6 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                         continue;
                     }
 
-                    const char *targetSequence = seqDbr->getData(targetId, threadIdx);
-                    size_t targetLength = seqDbr->getSeqLen(targetId);
                     int diagonal = targetsWithDiagonal[targetIdx].second.diagonal;
                     // align the queued targets once they fill the lanes, within a rep unless member checks wait
                     if (memberChecks.isMemberCheckDeferred == false && swipeTargets.targetKeys.size() >= SwipeExtender::LANES * SwipeExtender::LANES) {
@@ -1625,16 +1684,34 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                             }
                         }
                     }
-                    if (nucleotideAligners != NULL) {
-                        copyNucleotides(scoring.subMat, targetSequence, targetLength, false, targetSeqBuffer);
-                        targetSequence = targetSeqBuffer.c_str();
+                    // amino acid targets are aligned ungapped in lanes of the next targets
+                    if (nucleotideAligners == NULL && targetIdx >= ungappedLanes.end) {
+                        for (ungappedLanes.clear(targetIdx); ungappedLanes.end < targetsWithDiagonal.size() && ungappedLanes.isFull() == false; ungappedLanes.end++) {
+                            size_t laneTargetId = targetsWithDiagonal[ungappedLanes.end].first;
+                            if (laneTargetId == queryId || loadAssignedCluster(assignedCluster, laneTargetId) != DB_LOCAL_ID_INVALID) {
+                                continue;
+                            }
+                            ungappedLanes.add(ungappedLanes.end, laneTargetId, seqDbr->getDbKey(laneTargetId), seqDbr->getData(laneTargetId, threadIdx),
+                                              seqDbr->getSeqLen(laneTargetId), targetsWithDiagonal[ungappedLanes.end].second.diagonal);
+                        }
+                        ungappedLanes.align();
                     }
-                    target.mapSequence(targetId, targetKey, targetSequence, targetLength);
+                    const BlockAligner::UngappedAln_res *ungappedResult = NULL;
+                    Sequence *laneTarget = ungappedLanes.find(targetIdx, diagonal, ungappedResult);
+                    if (laneTarget == NULL) {
+                        const char *targetSequence = seqDbr->getData(targetId, threadIdx);
+                        size_t targetLength = seqDbr->getSeqLen(targetId);
+                        if (nucleotideAligners != NULL) {
+                            copyNucleotides(scoring.subMat, targetSequence, targetLength, false, targetSeqBuffer);
+                            targetSequence = targetSeqBuffer.c_str();
+                        }
+                        target.mapSequence(targetId, targetKey, targetSequence, targetLength);
+                    }
                     // without a prefilter strand, a nucleotide target not accepted forward, queued or not, also goes to the reverse complemented rep
-                    bool isAccepted = alignTargetStrands(par, blockAligner, blockAlignerInitialized, nucleotideAligners, query, target, scoring, diagonal, isReverse == false,
-                                                         isReverse || (nucleotideAligners != NULL && reversePrefilterResult == false), assignedCluster, targetId,
-                                                         includeAlignFiles ? &targetResult : NULL, isSwipeEnabled ? &swipeTargets : NULL, swipeSeeds,
-                                                         nucleotideAligners != NULL && par.diagonalMode == Parameters::DIAGONAL_MODE_KMER);
+                    bool isAccepted = alignTargetStrands(par, blockAligner, blockAlignerInitialized, nucleotideAligners, query, (laneTarget != NULL) ? *laneTarget : target, scoring,
+                                                         diagonal, isReverse == false, isReverse || (nucleotideAligners != NULL && reversePrefilterResult == false),
+                                                         assignedCluster, targetId, includeAlignFiles ? &targetResult : NULL, isSwipeEnabled ? &swipeTargets : NULL, swipeSeeds,
+                                                         nucleotideAligners != NULL && par.diagonalMode == Parameters::DIAGONAL_MODE_KMER, ungappedResult);
                     if (isReverse == false) {
                         forwardAcceptedTarget = isAccepted ? targetId : SIZE_MAX;
                     }
