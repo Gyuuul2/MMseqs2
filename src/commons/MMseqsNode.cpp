@@ -44,20 +44,19 @@ static size_t sentOtherNodeExchangeSize = 0;
 static std::map<std::string, std::vector<std::pair<char *, size_t> > > ownExchangeRecords;
 static std::string nodeLog;
 static std::mutex nodeLogMutex;
+static std::mutex progressMutex;
 static const unsigned int MAX_READ_POLLS = 400;
 
 void MMseqsNode::init() {
     setvbuf(stdout, NULL, _IOLBF, 0);
     // Open MPI, MPICH/Intel MPI, then SLURM
     const char *rankVariables[][2] = { { "OMPI_COMM_WORLD_RANK", "OMPI_COMM_WORLD_SIZE" }, { "PMI_RANK", "PMI_SIZE" }, { "SLURM_PROCID", "SLURM_STEP_NUM_TASKS" } };
-    const char *rankVariable = "";
     for (size_t i = 0; i < ARRAY_SIZE(rankVariables); i++) {
         const char *procId = getenv(rankVariables[i][0]);
         const char *taskCount = getenv(rankVariables[i][1]);
         if (procId != NULL && taskCount != NULL) {
             rank = strtoul(procId, NULL, 10);
             count = strtoul(taskCount, NULL, 10);
-            rankVariable = rankVariables[i][0];
             break;
         }
     }
@@ -70,8 +69,8 @@ void MMseqsNode::init() {
     }
     runId += "\n";
 
-    // Hydra (MPICH, Intel MPI) gives its ranks no job id
-    isRunIdMissing = count > 1 && strcmp(rankVariable, "PMI_RANK") == 0 && runId.find_first_not_of("\t\n") == std::string::npos;
+    // e.g. Hydra (MPICH, Intel MPI) gives its ranks no job id
+    isRunIdMissing = count > 1 && runId.find_first_not_of("\t\n") == std::string::npos;
     if (count == 0 || rank >= count) {
         Debug(Debug::ERROR) << "Invalid node rank " << rank << " for " << count << " nodes\n";
         EXIT(EXIT_FAILURE);
@@ -131,6 +130,7 @@ static std::string readPolledFile(const std::string &file) {
 }
 
 static const size_t WAIT_WARNING_SECONDS = 600;
+static const double PROGRESS_LINE_SECONDS = 60;
 
 MMseqsNode::WaitWarning::WaitWarning() : start(time(NULL)), nextSeconds(WAIT_WARNING_SECONDS) {}
 
@@ -170,7 +170,7 @@ std::string MMseqsNode::waitForRunFile(const std::string &file) {
 
 bool MMseqsNode::readRunFile(const std::string &file, std::string &content) {
     if (isRunIdMissing) {
-        Debug(Debug::ERROR) << "Set MMSEQS_RUN_ID to an id unique to this run, MPICH and Intel MPI ranks have no job id\n";
+        Debug(Debug::ERROR) << "Set MMSEQS_RUN_ID to an id unique to this run, the ranks have no job id\n";
         EXIT(EXIT_FAILURE);
     }
     content = readPolledFile(file);
@@ -265,10 +265,10 @@ void MMseqsNode::waitForLog(const std::string &log, size_t &key, size_t &size) {
     size = Util::fast_atoi<size_t>(columns[1]);
 }
 
-bool MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *data, bool wait) {
+void MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *data) {
     size_t size = to - from;
     if (size == 0) {
-        return true;
+        return;
     }
     // NFS can expose the progress before the log
     time_t failedSince = 0;
@@ -294,15 +294,10 @@ bool MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *d
                 Debug(Debug::ERROR) << "Cannot " << ((fd < 0) ? "open " : "read ") << log << ": " << strerror(error) << "\n";
                 EXIT(EXIT_FAILURE);
             }
-            if (wait) {
-                continue;
-            }
+            continue;
         }
         if (isRead) {
-            return true;
-        }
-        if (wait == false) {
-            return false;
+            return;
         }
         attempts = 0;
         FileUtil::sleepBeforePoll(polls++);
@@ -918,12 +913,23 @@ void MMseqsNode::writeNodeLog(const std::string &file) {
     }
 }
 
-void MMseqsNode::printProgress(Debug::Progress &progress, size_t before, size_t after, size_t total) {
+void MMseqsNode::printProgress(Progress &progress, size_t before, size_t after, size_t total) {
     size_t from = std::min(before, total) * 100 / std::max(total, (size_t) 1);
     size_t to = std::min(after, total) * 100 / std::max(total, (size_t) 1);
-    for (size_t step = from; step < to; step++) {
-        progress.updateProgress();
+    if (from >= to) {
+        return;
     }
+    std::lock_guard<std::mutex> lock(progressMutex);
+    double seconds = progress.timer.getTimediff();
+    if (to <= progress.printedPercent || (to < 100 && seconds < progress.printedSeconds + PROGRESS_LINE_SECONDS)) {
+        return;
+    }
+    progress.printedPercent = to;
+    progress.printedSeconds = seconds;
+    const size_t barWidth = 65;
+    std::string bar(to * barWidth / 100, '=');
+    bar.append(barWidth - bar.size(), ' ');
+    Debug(Debug::INFO) << "[" << bar << "] " << to << "% " << progress.timer.lapProgress() << "\n";
 }
 
 std::string MMseqsNode::formatBytes(size_t bytes) {
@@ -2001,7 +2007,7 @@ std::string MMseqsNode::sendClusterPairs(const std::string &clu, bool withRepres
     return pairWriter.close(representativeBits, firstKey, keyCount);
 }
 
-void MMseqsNode::readKeyBits(int fd, const std::string &fileName, size_t fileOffset, size_t fileFirstKey, size_t from, size_t to, size_t firstKey, uint64_t *bits) {
+static void readKeyBits(int fd, const std::string &fileName, size_t fileOffset, size_t fileFirstKey, size_t from, size_t to, size_t firstKey, uint64_t *bits) {
     if (from >= to) {
         return;
     }

@@ -72,6 +72,8 @@ static inline void setLaneValue(simd_int *v, int lane, T value) {
 
 // as SubstitutionMatrix::calcLocalAaBiasCorrection
 static const int BIAS_WINDOW_SIZE = 40;
+// trace rows the traceback reads ahead
+static const size_t TRACE_PREFETCH_ROWS = 16;
 
 // float part of calcLocalAaBiasCorrection
 __attribute__((noinline)) static int8_t computeLetterBias(const BaseMatrix *subMat, const short *subMatRow, int sumSubScores, int windowLength, float scale) {
@@ -493,7 +495,7 @@ void SwipeAligner::fillRing(const BandJob *jobs, size_t jobCount, const unsigned
 
 template <typename T>
 static inline int getTraceCode(const simd_int *trace, int traceWidth, int lane, int row, int column) {
-    int codesPerLane = 2 * sizeof(T);
+    const int codesPerLane = 2 * sizeof(T);
     int codes = getLaneValue<T>(trace + static_cast<size_t>(row) * traceWidth + column / codesPerLane, lane);
     return (codes >> (4 * (codesPerLane - 1 - column % codesPerLane))) & 15;
 }
@@ -537,7 +539,7 @@ void SwipeAligner::alignBand(const BandJob *jobs, size_t jobCount, const unsigne
         return;
     }
     // 4 bit trace codes, 2 or 4 cells per lane
-    int codesPerLane = 2 * sizeof(T);
+    const int codesPerLane = 2 * sizeof(T);
     int traceWidth = (width + codesPerLane - 1) / codesPerLane;
     reserveVectors(trace, traceCapacity, static_cast<size_t>(rowHi - rowLo) * traceWidth);
     simd_int *hRow = band;
@@ -938,21 +940,31 @@ static inline void transposeLanes16(simd_int *v) {
 
 // scores[c] = rows[l][letters[l][kb + c]] + adds[l] in lane l
 template <typename T>
-static inline void laneCellScores(const unsigned char *const *letters, const int8_t *const *rows, const T *adds, int kb, simd_int *scores);
+static inline void laneCellScores(const unsigned char *const *letters, const int8_t *const *rows, const T *adds, int kb, bool hasHighLetters, simd_int *scores);
 
 template <>
-inline void laneCellScores<uint16_t>(const unsigned char *const *letters, const int8_t *const *rows, const uint16_t *adds, int kb, simd_int *scores) {
+inline void laneCellScores<uint16_t>(const unsigned char *const *letters, const int8_t *const *rows, const uint16_t *adds, int kb, bool hasHighLetters, simd_int *scores) {
     int lanes = ExtendLanes<uint16_t>::COUNT;
     for (int l = 0; l < lanes; l++) {
 #if defined(SIMDE_ARM_NEON_A64V8_NATIVE) && !defined(AVX2)
-        int8x16x2_t row = {{vld1q_s8(rows[l]), vld1q_s8(rows[l] + 16)}};
-        scores[l] = vreinterpretq_s64_s16(vaddq_s16(vmovl_s8(vqtbl2_s8(row, vld1_u8(letters[l] + kb))), vdupq_n_s16(adds[l])));
+        uint8x8_t index = vld1_u8(letters[l] + kb);
+        int8x8_t score;
+        if (hasHighLetters) {
+            int8x16x2_t row = {{vld1q_s8(rows[l]), vld1q_s8(rows[l] + 16)}};
+            score = vqtbl2_s8(row, index);
+        } else {
+            score = vqtbl1_s8(vld1q_s8(rows[l]), index);
+        }
+        scores[l] = vreinterpretq_s64_s16(vaddq_s16(vmovl_s8(score), vdupq_n_s16(adds[l])));
 #else
         __m128i index = SWIPE_LOAD_LETTERS(letters[l] + kb);
-        __m128i lo = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) rows[l]), index);
-        __m128i hi = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (rows[l] + 16)), index);
-        // bit 4 of the letter to the blend bit 7
-        scores[l] = SWIPE_WIDEN(_mm_blendv_epi8(lo, hi, _mm_slli_epi16(index, 3)));
+        __m128i score = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) rows[l]), index);
+        if (hasHighLetters) {
+            __m128i hi = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (rows[l] + 16)), index);
+            // bit 4 of the letter to the blend bit 7
+            score = _mm_blendv_epi8(score, hi, _mm_slli_epi16(index, 3));
+        }
+        scores[l] = SWIPE_WIDEN(score);
 #endif
     }
     transposeLanes8(scores);
@@ -975,19 +987,28 @@ inline void laneCellScores<uint16_t>(const unsigned char *const *letters, const 
 
 // AVX2 holds lanes l and l + 16 in scores[l]
 template <>
-inline void laneCellScores<uint8_t>(const unsigned char *const *letters, const int8_t *const *rows, const uint8_t *adds, int kb, simd_int *scores) {
+inline void laneCellScores<uint8_t>(const unsigned char *const *letters, const int8_t *const *rows, const uint8_t *adds, int kb, bool hasHighLetters, simd_int *scores) {
 #if defined(SIMDE_ARM_NEON_A64V8_NATIVE) && !defined(AVX2)
     for (int l = 0; l < 16; l++) {
-        int8x16x2_t row = {{vld1q_s8(rows[l]), vld1q_s8(rows[l] + 16)}};
-        scores[l] = vreinterpretq_s64_u8(vaddq_u8(vreinterpretq_u8_s8(vqtbl2q_s8(row, vld1q_u8(letters[l] + kb))), vdupq_n_u8(adds[l])));
+        uint8x16_t index = vld1q_u8(letters[l] + kb);
+        int8x16_t score;
+        if (hasHighLetters) {
+            int8x16x2_t row = {{vld1q_s8(rows[l]), vld1q_s8(rows[l] + 16)}};
+            score = vqtbl2q_s8(row, index);
+        } else {
+            score = vqtbl1q_s8(vld1q_s8(rows[l]), index);
+        }
+        scores[l] = vreinterpretq_s64_u8(vaddq_u8(vreinterpretq_u8_s8(score), vdupq_n_u8(adds[l])));
     }
     transposeLanes16(scores);
 #else
     for (int l = 0; l < 16; l++) {
         simd_int index = SWIPE_LOAD_LANES(letters[l] + kb, letters[l + 16] + kb);
-        simd_int lo = simdi8_shuffle(SWIPE_LOAD_LANES(rows[l], rows[l + 16]), index);
-        simd_int hi = simdi8_shuffle(SWIPE_LOAD_LANES(rows[l] + 16, rows[l + 16] + 16), index);
-        scores[l] = simdi8_blend(lo, hi, simdi16_slli(index, 3));
+        scores[l] = simdi8_shuffle(SWIPE_LOAD_LANES(rows[l], rows[l + 16]), index);
+        if (hasHighLetters) {
+            simd_int hi = simdi8_shuffle(SWIPE_LOAD_LANES(rows[l] + 16, rows[l + 16] + 16), index);
+            scores[l] = simdi8_blend(scores[l], hi, simdi16_slli(index, 3));
+        }
     }
     transposeLanes16(scores);
     simd_int vAdds = simdi_loadu((const simd_int *) adds);
@@ -1007,6 +1028,7 @@ SwipeExtender::SwipeExtender(BaseMatrix *subMat, int gapOpen, int gapExtend, siz
     : subMat(subMat), gapOpen(gapOpen), gapExtend(gapExtend), matrixBias(0), memoryLimit(memoryLimit), threadMemory(memoryLimit / threads),
       band(NULL), bandCapacity(0), trace(NULL), traceCapacity(0), laneTargets(ExtendLanes<uint8_t>::COUNT), laneTraces(ExtendLanes<uint8_t>::COUNT) {
     int alphabetSize = subMat->alphabetSize;
+    hasHighLetters = alphabetSize > 16;
     if (alphabetSize > 32) {
         Debug(Debug::ERROR) << "SWIPE supports alphabets of at most 32 letters\n";
         EXIT(EXIT_FAILURE);
@@ -1073,7 +1095,7 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
     int width = jobs[0].left + jobs[0].right + 1;
     int paddedWidth = (width + block - 1) / block * block;
     // 4 bit trace codes, 2 or 4 cells per lane
-    int codesPerLane = 2 * sizeof(T);
+    const int codesPerLane = 2 * sizeof(T);
     int traceWidth = (width + codesPerLane - 1) / codesPerLane;
     // older rows go to laneTraces
     size_t traceSteps = (size_t) 4 * 1024 * 1024 / (codesPerLane * traceWidth);
@@ -1171,13 +1193,25 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
         int i = row;
         int k = bestColumns[l];
         int state = 0;
+        // ring row of row i, one row up for every i--
+        size_t ringRow = (laneStarts[l] + static_cast<size_t>(i - job.seedRow)) % traceSteps;
         while (true) {
             size_t rowStep = static_cast<size_t>(i - job.seedRow);
+            // the trace goes up one row at a time, so the row TRACE_PREFETCH_ROWS up is known now
+            if (rowStep >= TRACE_PREFETCH_ROWS) {
+                size_t aheadStep = rowStep - TRACE_PREFETCH_ROWS;
+                if (aheadStep * traceWidth < laneTraces[l].size()) {
+                    __builtin_prefetch(laneTraces[l].data() + aheadStep * traceWidth + k / codesPerLane);
+                } else {
+                    size_t aheadRow = (ringRow >= TRACE_PREFETCH_ROWS) ? ringRow - TRACE_PREFETCH_ROWS : ringRow + traceSteps - TRACE_PREFETCH_ROWS;
+                    __builtin_prefetch(trace + aheadRow * traceWidth + k / codesPerLane);
+                }
+            }
             int codes;
             if (rowStep * traceWidth < laneTraces[l].size()) {
                 codes = laneTraces[l][rowStep * traceWidth + k / codesPerLane];
             } else {
-                codes = getLaneValue<T>(trace + (laneStarts[l] + rowStep) % traceSteps * traceWidth + k / codesPerLane, l);
+                codes = getLaneValue<T>(trace + ringRow * traceWidth + k / codesPerLane, l);
             }
             int code = (codes >> (4 * (codesPerLane - 1 - k % codesPerLane))) & 15;
             if (state == 0) {
@@ -1187,6 +1221,7 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
                         break;
                     }
                     i--;
+                    ringRow = (ringRow == 0) ? traceSteps - 1 : ringRow - 1;
                     continue;
                 }
                 state = (code & 1) ? 1 : 2;
@@ -1199,6 +1234,7 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
                 backtrace.push_back('I');
                 state = (code & 8) ? 0 : 2;
                 i--;
+                ringRow = (ringRow == 0) ? traceSteps - 1 : ringRow - 1;
                 k++;
             }
         }
@@ -1354,8 +1390,11 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
         for (int l = 0; step >= traceStep && l < lanes; l++) {
             if (laneJobs[l] != NULL && step - laneStarts[l] >= traceSteps) {
                 std::vector<uint16_t> &laneTrace = laneTraces[l];
+                size_t traceEnd = laneTrace.size();
+                laneTrace.resize(traceEnd + traceWidth);
+                uint16_t *laneTraceRow = laneTrace.data() + traceEnd;
                 for (int w = 0; w < traceWidth; w++) {
-                    laneTrace.push_back(getLaneValue<T>(traceRow + w, l));
+                    laneTraceRow[w] = getLaneValue<T>(traceRow + w, l);
                 }
             }
         }
@@ -1399,7 +1438,7 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
             vK = V::add(vK, vOne);
         };
         for (; kb < columnEnd && kb + block <= width; kb += block) {
-            laneCellScores<T>(letters, rows, scoreAdds, kb, scores);
+            laneCellScores<T>(letters, rows, scoreAdds, kb, hasHighLetters, scores);
             bool masked = (kb < validBegin || kb + block > validEnd);
             for (int c = 0; c < block; c += codesPerLane) {
                 for (int d = 0; d < codesPerLane; d++) {
@@ -1409,7 +1448,7 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
             }
         }
         if (kb < columnEnd) {
-            laneCellScores<T>(letters, rows, scoreAdds, kb, scores);
+            laneCellScores<T>(letters, rows, scoreAdds, kb, hasHighLetters, scores);
             for (int k = kb; k < width; k++) {
                 cell(k, scores[k - kb], true, k % codesPerLane == 0);
                 if (k % codesPerLane == codesPerLane - 1) {

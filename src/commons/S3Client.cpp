@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <csignal>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -595,6 +596,8 @@ void S3Client::init(const std::string &uri, const std::string &directory, int th
         Debug(Debug::ERROR) << "Cannot initialize libcurl\n";
         EXIT(EXIT_FAILURE);
     }
+    // with CURLOPT_NOSIGNAL a write to a connection S3 closed raises SIGPIPE, so let it fail and retry
+    signal(SIGPIPE, SIG_IGN);
     const char *accessKey = getenv("AWS_ACCESS_KEY_ID");
     const char *secretKey = getenv("AWS_SECRET_ACCESS_KEY");
     const char *sessionToken = getenv("AWS_SESSION_TOKEN");
