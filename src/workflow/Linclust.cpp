@@ -32,6 +32,12 @@ int linclust(int argc, const char **argv, const Command& command) {
     par.PARAM_INCLUDE_ONLY_EXTENDABLE.addCategory(MMseqsParameter::COMMAND_EXPERT);
 
     par.parseParameters(argc, argv, command, false, 0, 0);
+    const int dbType = FileUtil::parseDbType(par.db1.c_str());
+    const bool isNucleotide = Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES);
+    // an ungapped scan costs the length product, long nucleotide pairs keep their k-mer diagonal
+    if (isNucleotide && par.linclustVersion == Parameters::LINCLUST_VERSION2 && par.PARAM_DIAGONAL_MODE.wasSet == false) {
+        par.diagonalMode = Parameters::DIAGONAL_MODE_KMER;
+    }
     std::string tmpDir = par.db3;
     std::string hash = SSTR(par.hashParameter(command.databases, par.filenames, par.linclustworkflow));
     if (par.reuseLatest) {
@@ -41,13 +47,6 @@ int linclust(int argc, const char **argv, const Command& command) {
     par.filenames.pop_back();
     par.filenames.push_back(tmpDir);
 
-    const int dbType = FileUtil::parseDbType(par.db1.c_str());
-    if (Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES) && par.linclustVersion == Parameters::LINCLUST_VERSION2) {
-        if (par.PARAM_LINCLUST_VERSION.wasSet) {
-            Debug(Debug::WARNING) << "--linclust-version 2 does not support nucleotide databases; using --linclust-version 1.\n";
-        }
-        par.linclustVersion = Parameters::LINCLUST_VERSION1;
-    }
     if (par.PARAM_CLUST_HASH.wasSet == false) {
         par.clustHash = (par.linclustVersion == Parameters::LINCLUST_VERSION2);
     }
@@ -55,8 +54,8 @@ int linclust(int argc, const char **argv, const Command& command) {
     // Optionally switch to profile-consensus representatives after clustering.
     // This reuses the representative-to-member alignments, so force their creation.
     const bool writeAlnFiles = par.PARAM_INCLUDE_ALIGN_FILES.wasSet;
-    if (par.switchConsensusRep && par.linclustVersion != Parameters::LINCLUST_VERSION2) {
-        Debug(Debug::WARNING) << "--switch-consensus-rep requires --linclust-version 2; ignoring.\n";
+    if (par.switchConsensusRep && (par.linclustVersion != Parameters::LINCLUST_VERSION2 || isNucleotide)) {
+        Debug(Debug::WARNING) << "--switch-consensus-rep requires --linclust-version 2 on amino acid databases; ignoring.\n";
         par.switchConsensusRep = false;
     }
     if (par.alignerMode != Parameters::ALIGNER_MODE_FARRAR && par.linclustVersion == Parameters::LINCLUST_VERSION2) {
@@ -134,6 +133,14 @@ int linclust(int argc, const char **argv, const Command& command) {
     if (isLinclust2 && par.seqIdThr >= 0.7f && par.PARAM_LINCLUST_ITERATIONS.wasSet == false) {
         par.linclustIterations = 1;
     }
+    // nucleotide parameters are tuned for one iteration only
+    if (isLinclust2 && isNucleotide && par.linclustIterations > 1) {
+        if (par.PARAM_LINCLUST_ITERATIONS.wasSet) {
+            Debug(Debug::WARNING) << "--linclust-iterations " << par.linclustIterations << " cannot be combined with nucleotide databases\n";
+            Debug(Debug::WARNING) << "We recompute with --linclust-iterations 1\n";
+        }
+        par.linclustIterations = 1;
+    }
 
     if (kmerSizeWasSet == false) {
         par.kmerSize = Parameters::CLUST_LINEAR_DEFAULT_K;
@@ -164,9 +171,9 @@ int linclust(int argc, const char **argv, const Command& command) {
         EXIT(EXIT_FAILURE);
     }
 
-    if (isLinclust2 && Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_AMINO_ACIDS) == false) {
-        Debug(Debug::ERROR) << "Linclust version 2 clusters amino acid databases only. "
-                            << "Use --linclust-version 1 for nucleotide or profile input.\n";
+    if (isLinclust2 && Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_AMINO_ACIDS) == false && isNucleotide == false) {
+        Debug(Debug::ERROR) << "Linclust version 2 clusters amino acid and nucleotide databases only. "
+                            << "Use --linclust-version 1 for profile input.\n";
         EXIT(EXIT_FAILURE);
     }
 

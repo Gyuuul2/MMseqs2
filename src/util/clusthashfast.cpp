@@ -6,6 +6,7 @@
 #include "ReducedMatrix.h"
 #include "SubstitutionMatrix.h"
 #include "DistanceCalculator.h"
+#include "Orf.h"
 #include "FastSort.h"
 #include "MMseqsNode.h"
 #include "itoa.h"
@@ -84,8 +85,20 @@ static void cutThreadOffsets(const HashEntry *hashIdPairs, size_t begin, size_t 
 }
 
 static size_t seqHash(Sequence &seq, size_t id, const char *data, size_t length) {
-    seq.mapSequence(id, 0, data, length);
-    size_t hash = Util::hash(seq.numSequence, seq.L);
+    size_t hash;
+    if (Parameters::isEqualDbtype(seq.getSequenceType(), Parameters::DBTYPE_NUCLEOTIDES)) {
+        // like clusthash, the smaller hash of both strands
+        size_t forwardHash = 0;
+        size_t reverseHash = 0;
+        for (size_t i = 0; i < length; i++) {
+            forwardHash = forwardHash * 31 + data[i];
+            reverseHash = reverseHash * 31 + Orf::complement(data[length - i - 1]);
+        }
+        hash = std::min(forwardHash, reverseHash);
+    } else {
+        seq.mapSequence(id, 0, data, length);
+        hash = Util::hash(seq.numSequence, seq.L);
+    }
     return hash ^ (length + static_cast<size_t>(0x9e3779b97f4a7c15ULL) + (hash << 6) + (hash >> 2));
 }
 
@@ -318,8 +331,9 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
 
     DBReader<DBKeyType> reader(par.db1.c_str(), par.db1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_LINFINITY);
     reader.open(DBReader<DBKeyType>::NOSORT);
-    if (Parameters::isEqualDbtype(reader.getDbtype(), Parameters::DBTYPE_AMINO_ACIDS) == false) {
-        Debug(Debug::ERROR) << "Only amino acid databases are supported\n";
+    const bool isNucleotide = Parameters::isEqualDbtype(reader.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES);
+    if (isNucleotide == false && Parameters::isEqualDbtype(reader.getDbtype(), Parameters::DBTYPE_AMINO_ACIDS) == false) {
+        Debug(Debug::ERROR) << "Only amino acid and nucleotide databases are supported\n";
         EXIT(EXIT_FAILURE);
     }
 
@@ -441,10 +455,14 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     size_t splitPairCount = 0;
     bool needsSort = false;
     size_t clusters = 0;
-    SubstitutionMatrix sMat(par.scoringMatrixFile.values.aminoacid().c_str(), 2.0, -0.2);
-    ReducedMatrix subMat(sMat.probMatrix, sMat.subMatrixPseudoCounts, sMat.aa2num, sMat.num2aa, sMat.alphabetSize, par.alphabetSize.values.aminoacid(), 2.0);
+    BaseMatrix *subMat = NULL;
+    if (isNucleotide == false) {
+        SubstitutionMatrix sMat(par.scoringMatrixFile.values.aminoacid().c_str(), 2.0, -0.2);
+        subMat = new ReducedMatrix(sMat.probMatrix, sMat.subMatrixPseudoCounts, sMat.aa2num, sMat.num2aa, sMat.alphabetSize, par.alphabetSize.values.aminoacid(), 2.0);
+    }
 
-    Debug(Debug::INFO) << "Clustering sequences of the same length and the same hash in a " << par.alphabetSize.values.aminoacid() << " letter alphabet at "
+    Debug(Debug::INFO) << "Clustering sequences of the same length and the same hash "
+                       << (isNucleotide ? "of both strands" : "in a " + SSTR(par.alphabetSize.values.aminoacid()) + " letter alphabet") << " at "
                        << SSTR(par.seqIdThr) << " sequence identity\n";
     std::string hashing;
     MMseqsNode::addPhaseValue(hashing, "Hashing", SSTR(localKeyCount) + " sequences in " + SSTR(splitRangeOffsets.size() - 1) + " sequence batches");
@@ -488,7 +506,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
         if (isCopyingSeqs && canStoreHashIdPairs) {
             for (size_t readChunkBegin = 0; readChunkBegin < splitSeqCount; readChunkBegin += readChunkSeqCount) {
                 size_t readChunkEnd = loadReadChunk(reader, splitFirstKey, splitSeqCount, readChunkSeqCount, readChunkBegin);
-                fillHashIdPairs(reader, &subMat, par.maxSeqLen, nodeLengthRanges.data() + splitRangeOffsets[split], splitRangeOffsets[split + 1] - splitRangeOffsets[split],
+                fillHashIdPairs(reader, subMat, par.maxSeqLen, nodeLengthRanges.data() + splitRangeOffsets[split], splitRangeOffsets[split + 1] - splitRangeOffsets[split],
                                 splitFirstKey + readChunkBegin, splitFirstKey + readChunkEnd, hashIdPairs + readChunkBegin);
             }
             SORT_PARALLEL(hashIdPairs, hashIdPairs + splitSeqCount, HashEntry::compareByHashAndId);
@@ -519,7 +537,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
         if (isLargeLength && canStoreHashIdPairs == false) {
             // copy the sequences of a hash range after its hashIdPairs
             size_t maxRangeSeqCount = hashedSeqCapacity * sizeof(HashEntry) / (sizeof(HashEntry) + length);
-            hashRanges = setupHashRanges(reader, &subMat, par.maxSeqLen, splitFirstKey, splitSeqCount, readChunkSeqCount, maxRangeSeqCount);
+            hashRanges = setupHashRanges(reader, subMat, par.maxSeqLen, splitFirstKey, splitSeqCount, readChunkSeqCount, maxRangeSeqCount);
             batchSeqs = isCopyingSeqs ? (char *) (hashIdPairs + maxRangeSeqCount) : NULL;
         } else if (isLargeLength == false) {
             // hash while the rest of the split is read
@@ -537,7 +555,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                         reader.prefetchData(nextFirstKey, nextEndKey);
                     }
                 }
-                fillHashIdPairs(reader, &subMat, par.maxSeqLen, nodeLengthRanges.data() + splitRangeOffsets[split], splitRangeOffsets[split + 1] - splitRangeOffsets[split],
+                fillHashIdPairs(reader, subMat, par.maxSeqLen, nodeLengthRanges.data() + splitRangeOffsets[split], splitRangeOffsets[split + 1] - splitRangeOffsets[split],
                                 readChunkBegin, readChunkEnd, hashIdPairs + (readChunkBegin - splitFirstKey));
                 readChunkBegin = readChunkEnd;
             }
@@ -555,7 +573,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
             } else {
                 hashedSeqCount = splitSeqCount;
                 if (isLargeLength) {
-                    hashedSeqCount = fillHashRange(reader, &subMat, par.maxSeqLen, splitFirstKey, splitSeqCount, readChunkSeqCount, hashRanges[range], hashIdPairs, memberBits);
+                    hashedSeqCount = fillHashRange(reader, subMat, par.maxSeqLen, splitFirstKey, splitSeqCount, readChunkSeqCount, hashRanges[range], hashIdPairs, memberBits);
                 }
                 SORT_PARALLEL(hashIdPairs, hashIdPairs + hashedSeqCount, HashEntry::compareByHashAndId);
                 if (isLinfinity) {
@@ -834,6 +852,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     delete[] representativeBits;
     Util::releasePages(hashIdPairs, allocatedHashEntryCount * sizeof(HashEntry));
     delete[] hashIdPairs;
+    delete subMat;
     reader.close();
     return EXIT_SUCCESS;
 }

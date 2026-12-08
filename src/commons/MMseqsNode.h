@@ -33,6 +33,10 @@ struct ClusterPair {
         }
         return first.memberKey < second.memberKey;
     }
+
+    bool operator==(const ClusterPair &other) const {
+        return repKey == other.repKey && memberKey == other.memberKey;
+    }
 };
 
 class MMseqsNode {

@@ -73,7 +73,7 @@ int main (int, const char**) {
         query.mapSequence(0, 0, longText.data(), longText.size());
         longTarget.mapSequence(1, 1, longText.data(), longText.size());
         shortTarget.mapSequence(2, 2, shortText.data(), shortText.size());
-        SwipeExtender extender(&subMat, 11, 1, Util::computeMemory(0), 1);
+        SwipeExtender extender(&subMat, 11, 1, 222, Util::computeMemory(0), 1);
         const std::vector<int16_t> queryBias(query.L, 0);
         const size_t queryId = extender.addQuery(&query, queryBias.data());
         const size_t ids[] = {queryId, queryId};
@@ -83,13 +83,16 @@ int main (int, const char**) {
         for (int direction = 0; direction < 2; direction++) {
             s_align single = {};
             s_align batched[2] = {};
-            std::string singleTrace;
-            std::string batchedTrace[2];
-            extender.extendBanded(1, ids, targets, lengths, seeds, seeds, direction != 0, 40, 16, &single, &singleTrace);
-            extender.extendBanded(2, ids, targets, lengths, seeds, seeds, direction != 0, 40, 16, batched, batchedTrace);
+            std::string singleBacktraceData;
+            std::string batchedBacktraceData;
+            SwipeExtender::Backtrace singleBacktrace;
+            SwipeExtender::Backtrace batchedBacktraces[2];
+            extender.extendBanded(1, ids, targets, lengths, seeds, seeds, direction != 0, 40, 16, &single, singleBacktraceData, &singleBacktrace);
+            extender.extendBanded(2, ids, targets, lengths, seeds, seeds, direction != 0, 40, 16, batched, batchedBacktraceData, batchedBacktraces);
             if (single.score1 == 0 || single.score1 != batched[0].score1 || single.qEndPos1 != batched[0].qEndPos1
                 || single.dbEndPos1 != batched[0].dbEndPos1 || single.qStartPos1 != batched[0].qStartPos1
-                || single.dbStartPos1 != batched[0].dbStartPos1 || singleTrace != batchedTrace[0]) {
+                || single.dbStartPos1 != batched[0].dbStartPos1
+                || batchedBacktraceData.compare(batchedBacktraces[0].offset, batchedBacktraces[0].length, singleBacktraceData) != 0) {
                 std::cerr << "SWIPE extension depends on batch mates\n";
                 return 1;
             }

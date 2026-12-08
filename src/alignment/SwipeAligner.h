@@ -103,7 +103,12 @@ class SwipeExtender {
 public:
     static const int LANES = VECSIZE_INT * 4;
 
-    SwipeExtender(BaseMatrix *subMat, int gapOpen, int gapExtend, size_t memoryLimit, int threads);
+    struct Backtrace {
+        size_t offset;
+        size_t length;
+    };
+
+    SwipeExtender(BaseMatrix *subMat, int gapOpen, int gapExtend, int floorDistance, size_t memoryLimit, int threads);
     ~SwipeExtender();
 
     size_t addQuery(const Sequence *query, const int16_t *queryBias);
@@ -111,17 +116,15 @@ public:
     void release();
 
     void extendBanded(size_t count, const size_t *queryIds, const unsigned char *const *targets, const int *targetLengths, const int *seedQueries,
-                      const int *seedTargets, bool backward, int xDrop, int bandSide, s_align *aligns, std::string *backtraces);
+                      const int *seedTargets, bool backward, int xDrop, int bandSide, s_align *aligns, std::string &backtraceData,
+                      Backtrace *backtraces);
 
     int getCellScore(size_t queryId, int queryPos, unsigned char targetLetter) const {
         size_t pos = queryOffsets[queryId] + queryPos;
-        return subMat->subMatrix[queries[pos]][targetLetter] + biases[pos];
+        return scoreRows[queries[pos] * 32 + targetLetter] + biases[pos];
     }
 
 private:
-    // a dead cell is this far below the best score of its lane
-    static const int FLOOR = 222;
-
     struct ExtendJob {
         size_t id;
         size_t query;
@@ -134,11 +137,12 @@ private:
 
     template <typename T>
     void extendBand(const ExtendJob *jobs, size_t jobCount, bool backward, int xDrop, const unsigned char *const *targets, const int *targetLengths,
-                    s_align *aligns, std::string *backtraces);
+                    s_align *aligns, std::string &backtraceData, Backtrace *backtraces);
 
-    BaseMatrix *subMat;
     int gapOpen;
     int gapExtend;
+    // a dead cell is this far below the best score of its lane
+    int floorDistance;
     int matrixBias;
     size_t memoryLimit;
     size_t threadMemory;
@@ -157,9 +161,15 @@ private:
     size_t bandCapacity;
     simd_int *trace;
     size_t traceCapacity;
+    // computed words of every trace row
+    std::vector<int> traceBegins;
+    std::vector<int> traceEnds;
     std::vector<std::vector<unsigned char>> laneTargets;
     std::vector<unsigned char> zeroLetters;
-    std::vector<std::vector<uint16_t>> laneTraces;
+    // computed words of the trace rows of the lane type T
+    std::vector<std::vector<unsigned char>> laneTraces;
+    // word w of spilled row r is at laneTraceStarts[r] + w
+    std::vector<std::vector<ptrdiff_t>> laneTraceStarts;
 
     std::vector<ExtendJob> extendJobs;
     std::vector<ExtendJob> extendPending;

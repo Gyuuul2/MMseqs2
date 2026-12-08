@@ -1944,6 +1944,9 @@ private:
             buffer.targets = static_cast<DBKeyType *>(realloc(buffer.targets, buffer.targetCapacity * sizeof(DBKeyType)));
             Util::checkAllocation(buffer.targets, "Can not reallocate prefilter target memory in parsePrefRead");
         }
+        // nucleotide targets carry the strand mask in the low bits, with k-mer diagonals the diagonal above it
+        const bool isNucleotide = Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES);
+        const unsigned int targetShift = isNucleotide ? STRAND_BITS + (isKmerDiagonal ? getDiagonalBits(seqDbr.getMaxSeqLen()) : 0) : 0;
         forEachEntryChunk(partCount, runChunks, [&](size_t part) {
             if (partTargetOffsets[part + 1] == partTargetOffsets[part]) {
                 return;
@@ -1966,8 +1969,9 @@ private:
                         size_t targetCount = (((passClasses >> sizeClass) & 1) != 0) ? pieces[i].targetCount : 0;
                         DBKeyType target = prefFiles[i].firstKey - 1;
                         for (size_t k = 0; k < targetCount; k++) {
-                            target += Util::getPrefKey(data);
-                            repTargets[repTargetCount++] = target;
+                            uint64_t code = Util::getPrefKey(data);
+                            target += code >> targetShift;
+                            repTargets[repTargetCount++] = (target << targetShift) | (code & ((static_cast<DBKeyType>(1) << targetShift) - 1));
                         }
                         pieces[i].next();
                     }
@@ -1980,12 +1984,12 @@ private:
                 for (size_t first = 0; first < repTargetCount; first += maxRecordTargetCount, j++) {
                     RepTargetsRecord &record = buffer.records[j];
                     record.repOrderKeyFirstTarget.repKey = (sizeClassCount - 1 - sizeClass) * paddedDbSize + repKey;
-                    record.repOrderKeyFirstTarget.memberKey = repTargets[first];
+                    record.repOrderKeyFirstTarget.memberKey = repTargets[first] >> targetShift;
                     record.targetCount = static_cast<unsigned int>(std::min(repTargetCount - first, maxRecordTargetCount));
                     record.targetOffset = repTargets + first - buffer.targets;
                     record.readSize = repSize;
                     for (unsigned int i = 0; i < record.targetCount; i++) {
-                        size_t targetLength = seqDbr.getSeqLenFromRange(targetRange, repTargets[first + i]);
+                        size_t targetLength = seqDbr.getSeqLenFromRange(targetRange, repTargets[first + i] >> targetShift);
                         record.readSize += targetLength + 2 + FETCHED_KEY_SIZE;
                         alignCells += (repSize - FETCHED_KEY_SIZE - 2) * targetLength;
                     }
@@ -2010,16 +2014,22 @@ struct TargetAligners {
     Sequence target;
     BlockAligner blockAligner;
     SwipeTargets swipeTargets;
+    NucleotideAligners *nucleotideAligners;
     UngappedLanes ungappedLanes;
 
     TargetAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen)
-        : query(maxSeqLen, Parameters::DBTYPE_AMINO_ACIDS, scoring.subMat, 0, false, par.compBiasCorrection),
-          target(maxSeqLen, Parameters::DBTYPE_AMINO_ACIDS, scoring.subMat, 0, false, par.compBiasCorrection),
-          blockAligner(Parameters::DBTYPE_AMINO_ACIDS, scoring.subMat, &scoring.fastMatrix, &scoring.biasTable,
+        : query(maxSeqLen, scoring.seqType, scoring.subMat, 0, false, par.compBiasCorrection),
+          target(maxSeqLen, scoring.seqType, scoring.subMat, 0, false, par.compBiasCorrection),
+          blockAligner(scoring.seqType, scoring.subMat, &scoring.fastMatrix, &scoring.biasTable,
                        &scoring.evaluer, par.compBiasCorrection,
-                       -par.gapOpen.values.aminoacid(), -par.gapExtend.values.aminoacid(), scoring.memoryLimit, scoring.threads),
-          swipeTargets(par, scoring.subMat, scoring.evaluer),
+                       -scoring.alignerGapOpen, -scoring.gapExtend, scoring.memoryLimit, scoring.threads),
+          swipeTargets(scoring),
+          nucleotideAligners(scoring.isNucleotide ? new NucleotideAligners(par, scoring, maxSeqLen, 2) : NULL),
           ungappedLanes(par, scoring, blockAligner, query, maxSeqLen) {}
+
+    ~TargetAligners() {
+        delete nucleotideAligners;
+    }
 };
 
 struct MemberAligners {
@@ -2029,19 +2039,25 @@ struct MemberAligners {
     Matcher matcher;
     SwipeBatch swipeMembers;
     SwipeTargets memberTargets;
+    NucleotideAligners *nucleotideAligners;
     MemberChecks memberChecks;
 
     MemberAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen, bool isSwipeEnabled)
-        : query(maxSeqLen, Parameters::DBTYPE_AMINO_ACIDS, scoring.subMat, 0, false, par.compBiasCorrection),
-          element(maxSeqLen, Parameters::DBTYPE_AMINO_ACIDS, scoring.subMat, 0, false, par.compBiasCorrection),
-          blockAligner(Parameters::DBTYPE_AMINO_ACIDS, scoring.subMat, &scoring.fastMatrix, &scoring.biasTable,
+        : query(maxSeqLen, scoring.seqType, scoring.subMat, 0, false, par.compBiasCorrection),
+          element(maxSeqLen, scoring.seqType, scoring.subMat, 0, false, par.compBiasCorrection),
+          blockAligner(scoring.seqType, scoring.subMat, &scoring.fastMatrix, &scoring.biasTable,
                        &scoring.evaluer, par.compBiasCorrection,
-                       -par.gapOpen.values.aminoacid(), -par.gapExtend.values.aminoacid(), scoring.memoryLimit, scoring.threads),
-          matcher(Parameters::DBTYPE_AMINO_ACIDS, maxSeqLen, scoring.subMat, &scoring.evaluer, par.compBiasCorrection, par.compBiasCorrectionScale,
-                  par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid(), 0.0, par.zdrop),
+                       -scoring.alignerGapOpen, -scoring.gapExtend, scoring.memoryLimit, scoring.threads),
+          matcher(scoring.seqType, maxSeqLen, scoring.subMat, &scoring.evaluer,
+                  par.compBiasCorrection, par.compBiasCorrectionScale, scoring.gapOpen, scoring.gapExtend, 0.0, par.zdrop),
           swipeMembers(par, scoring, maxSeqLen),
-          memberTargets(par, scoring.subMat, scoring.evaluer),
-          memberChecks(isSwipeEnabled ? &swipeMembers : NULL, true, isSwipeEnabled ? &memberTargets : NULL) {}
+          memberTargets(scoring),
+          nucleotideAligners(scoring.isNucleotide ? new NucleotideAligners(par, scoring, maxSeqLen, 2) : NULL),
+          memberChecks(isSwipeEnabled ? &swipeMembers : NULL, true, isSwipeEnabled ? &memberTargets : NULL, nucleotideAligners) {}
+
+    ~MemberAligners() {
+        delete nucleotideAligners;
+    }
 };
 
 // members outside the SWIPE lanes are among the first and last 3 by (-length difference, position)
@@ -3064,7 +3080,10 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     size_t maxMemberSeqLen = (memberDbr != NULL) ? std::max(maxSeqLen, memberDbr->getMaxSeqLen()) : maxSeqLen;
     size_t memberSplitSize = memoryLimit / MEMBER_SPLIT_MEMORY_DIVISOR;
     size_t pageSize = Util::getPageSize();
-    AlignmentScoring scoring(par, representativeResidues);
+    AlignmentScoring scoring(par, representativeResidues, seqDbr.getDbtype());
+    // nucleotide prefilter targets carry the strand mask below the key, with k-mer diagonals the diagonal above it
+    const unsigned int diagonalBits = (scoring.isNucleotide && par.diagonalMode == Parameters::DIAGONAL_MODE_KMER) ? getDiagonalBits(maxSeqLen) : 0;
+    const unsigned int targetShift = scoring.isNucleotide ? STRAND_BITS + diagonalBits : 0;
     unsigned int swMode = Alignment::initSWMode(par.alignmentMode, par.covThr, par.seqIdThr);
     const std::string acceptedFile = par.db3 + "_accepted." + SSTR(rank);
     MMseqsNode::LogWriter acceptedOutput(acceptedFile);
@@ -3637,8 +3656,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 size_t entry = sequences.recordEntryOffsets[i - sequences.begin];
                 const DBKeyType *targets = prefilterBuffers[sequences.prefilterBuffer].targets + record.targetOffset;
                 for (unsigned int j = 0; j < record.targetCount; j++) {
-                    if (isAssigned(targets[j]) == false) {
-                        threadRecordKeys[thread_idx].emplace_back(targets[j], entry + 1 + j);
+                    if (isAssigned(targets[j] >> targetShift) == false) {
+                        threadRecordKeys[thread_idx].emplace_back(targets[j] >> targetShift, entry + 1 + j);
                     }
                 }
                 if (threadRecordKeys[thread_idx].size() > targetsBegin) {
@@ -3830,7 +3849,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         query.mapSequence(repKey, repKey, repData, repLength);
         blockAligner.setQuery(&query);
     };
-    bool isSwipeEnabled = par.align2clustAlignerMode != Parameters::ALIGNER_MODE_FARRAR && par.gapOpen.values.aminoacid() >= par.gapExtend.values.aminoacid();
+    bool isSwipeEnabled = par.align2clustAlignerMode != Parameters::ALIGNER_MODE_FARRAR && scoring.alignerGapOpen >= scoring.gapExtend;
 
     std::deque<FetchedSequences *> handedOffFetches;
     std::deque<FetchedSequences *> ownKeyFetches;
@@ -5062,7 +5081,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 size_t repLength = seqDbr.getSeqLenFromRange(repRange, record.repOrderKeyFirstTarget.repKey % paddedDbSize);
                 size_t targetRange = SIZE_MAX;
                 for (unsigned int j = 0; j + 1 < record.targetCount && recordEndCells > batchEndCells; j++) {
-                    cells += repLength * seqDbr.getSeqLenFromRange(targetRange, targets[j]);
+                    cells += repLength * seqDbr.getSeqLenFromRange(targetRange, targets[j] >> targetShift);
                     if (cells >= batchEndCells) {
                         batchOffsets.push_back(i);
                         batchFirstTargets.push_back(j + 1);
@@ -5141,7 +5160,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                     bool blockAlignerInitialized = false;
                     const DBKeyType *targets = prefilterBuffers[currentSequences.prefilterBuffer].targets + record.targetOffset;
                     for (unsigned int j = firstTarget; j < endTarget && isAssigned(record.repOrderKeyFirstTarget.repKey) == false; j++) {
-                        DBKeyType targetKey = targets[j];
+                        DBKeyType targetKey = targets[j] >> targetShift;
+                        unsigned int strandMask = scoring.isNucleotide ? (targets[j] & (FORWARD_STRAND | REVERSE_STRAND)) : FORWARD_STRAND;
                         if (isAssigned(targetKey)) {
                             continue;
                         }
@@ -5153,23 +5173,31 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                         if (Util::canBeCovered(par.covThr, par.covMode, static_cast<float>(repLength), static_cast<float>(targetLength)) == false) {
                             continue;
                         }
+                        int diagonal = (diagonalBits > 0) ? static_cast<int>(static_cast<int64_t>(targets[j] << (64 - targetShift)) >> (64 - diagonalBits)) : 0;
+                        int overlap = std::min(static_cast<int>(repLength), static_cast<int>(targetLength) + diagonal) - std::max(0, diagonal);
+                        if (diagonalBits > 0 && static_cast<float>(overlap) < Util::computeMinOverlap(Parameters::CLUST_LINEAR_DIAG_COV_SCALE * par.covThr, par.covMode,
+                                                                                                    static_cast<float>(repLength), static_cast<float>(targetLength))) {
+                            continue;
+                        }
                         if (aligners == NULL) {
                             aligners = new TargetAligners(par, scoring, maxSeqLen);
                             threadTargetAligners[thread_idx] = aligners;
                         }
                         if (isRepMapped == false) {
+                            if (scoring.isNucleotide) {
+                                aligners->nucleotideAligners->startRep();
+                            }
                             aligners->query.mapSequence(repKey, repKey, repData, repLength);
                             aligners->blockAligner.setQuery(&aligners->query);
                             aligners->swipeTargets.startRep(record.repOrderKeyFirstTarget.repKey);
                             aligners->ungappedLanes.clear(0);
                             isRepMapped = true;
                         }
-                        unsigned short diagonal = 0;
-                        // targets are aligned ungapped in lanes of the next targets
+                        // amino acid targets are aligned ungapped in lanes of the next targets
                         UngappedLanes &ungappedLanes = aligners->ungappedLanes;
-                        if (j >= ungappedLanes.end) {
+                        if (scoring.isNucleotide == false && j >= ungappedLanes.end) {
                             for (ungappedLanes.clear(j); ungappedLanes.end < endTarget && ungappedLanes.isFull() == false; ungappedLanes.end++) {
-                                DBKeyType laneTargetKey = targets[ungappedLanes.end];
+                                DBKeyType laneTargetKey = targets[ungappedLanes.end] >> targetShift;
                                 if (isAssigned(laneTargetKey)) {
                                     continue;
                                 }
@@ -5187,8 +5215,11 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                         if (laneTarget == NULL) {
                             aligners->target.mapSequence(targetKey, targetKey, targetData, targetLength);
                         }
-                        if (alignTarget(par, aligners->blockAligner, blockAlignerInitialized, aligners->query, (laneTarget != NULL) ? *laneTarget : aligners->target,
-                                        scoring.scorePerColThreshold, diagonal, NULL, 0, NULL, isSwipeEnabled ? &aligners->swipeTargets : NULL, NULL, ungappedResult)) {
+                        bool isAccepted = alignTargetStrands(par, aligners->blockAligner, blockAlignerInitialized, aligners->nucleotideAligners, aligners->query,
+                                                             (laneTarget != NULL) ? *laneTarget : aligners->target, scoring, diagonal, (strandMask & FORWARD_STRAND) != 0,
+                                                             (strandMask & REVERSE_STRAND) != 0, NULL, 0, NULL, isSwipeEnabled ? &aligners->swipeTargets : NULL, NULL,
+                                                             diagonalBits > 0, ungappedResult);
+                        if (isAccepted) {
                             const ClusterPair pair = { record.repOrderKeyFirstTarget.repKey, targetKey };
                             pairs.push_back(pair);
                         }
@@ -5201,6 +5232,10 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 }
                 // lanes finish the pairs out of rep order
                 SORT_SERIAL(pairs.begin(), pairs.end(), ClusterPair::compareByRep);
+                // a nucleotide target can pass on both strands
+                if (scoring.isNucleotide) {
+                    pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+                }
                 {
                     std::lock_guard<std::mutex> lock(acceptedMutex);
                     batchPairs[batch].swap(pairs);
@@ -5355,6 +5390,9 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                         alignMemberChecksSwipe(par, aligners.blockAligner, aligners.matcher, aligners.query, aligners.element, memberDbr, swMode, thread_idx, aligners.memberChecks, repMemberCheckOffsets, repKeys, mapRep);
                     } else if (aligners.memberChecks.checkCount > 0) {
                         mapRep(aligners.query, aligners.blockAligner, repKeys[0]);
+                        if (aligners.nucleotideAligners != NULL) {
+                            aligners.nucleotideAligners->startRep();
+                        }
                         bool matcherInitialized = false;
                         alignClusterMembers(par, aligners.blockAligner, aligners.matcher, matcherInitialized, aligners.query, aligners.element, memberDbr, swMode, thread_idx, false, NULL, aligners.memberChecks);
                     }

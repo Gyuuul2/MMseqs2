@@ -22,6 +22,8 @@ static const int DIAG_BYTE_SATURATED = 127 + DIAG_MIN_SCORE * DIAG_MAX_STEP;
 static const int DIAG_WORD_SATURATED = 32767 + DIAG_MIN_SCORE * DIAG_MAX_STEP;
 // ungappedAlignTargets: one target per 16 bit lane, up to two vectors at once
 static const int UNGAPPED_VECTOR_LANES = VECSIZE_INT * 2;
+// ungappedAlignDiagonal: one chunk of the diagonal per byte lane, 64 * 128 int8 scores fit a 16 bit sum
+static const int UNGAPPED_CHUNK_MAX = 64;
 
 BlockAligner::BlockAligner(
     int dbtype,
@@ -41,7 +43,7 @@ BlockAligner::BlockAligner(
     range={MIN_SIZE, MAX_SIZE};
     
     if (Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_HMM_PROFILE) == false) {
-        querySeqType = Parameters::DBTYPE_AMINO_ACIDS;
+        querySeqType = dbtype;
         matrix = block_new_simple_aamatrix(1, -1);
         for (int aa1 = 0; aa1 < subMat->alphabetSize; aa1++) {
 			for (int aa2 = 0; aa2 < subMat->alphabetSize; aa2++) {
@@ -54,9 +56,10 @@ BlockAligner::BlockAligner(
         Debug(Debug::ERROR) << "blockaligner for profile is not supported yet. \n";
         EXIT(EXIT_FAILURE);
     }
-    blockTrace = block_new_aa_trace_xdrop(0, 0, range.max);
-    blockNoTrace = block_new_aa_xdrop(0, 0, range.max);
-    cigar = block_new_cigar(0, 0);
+    // allocated by initQuery, ungapped alignments do not need them
+    blockTrace = NULL;
+    blockNoTrace = NULL;
+    cigar = NULL;
     diagSubMatrix = new int8_t[subMat->alphabetSize * subMat->alphabetSize];
     for (int a = 0; a < subMat->alphabetSize; a++) {
         for (int b = 0; b < subMat->alphabetSize; b++) {
@@ -65,14 +68,38 @@ BlockAligner::BlockAligner(
     }
     isDiagProfileStale = true;
     isDiagWordProfileStale = true;
+    hasQueryCompBias = Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS) && compBiasCorrection;
+    const int alphabetSize = subMat->alphabetSize;
+    hasUngappedDiagonalTables = alphabetSize * alphabetSize <= 32 && hasQueryCompBias == false;
+    if (hasUngappedDiagonalTables) {
+        for (int p = 0; p < UNGAPPED_LANES; p++) {
+            const int k = p % 16;
+            ungappedDiagonalTables.rowOffsets[p] = (k < alphabetSize) ? k * alphabetSize : 0;
+            for (int half = 0; half < 2; half++) {
+                const int pair = half * 16 + k;
+                ungappedDiagonalTables.pairScores[half][p] = static_cast<int8_t>((pair < alphabetSize * alphabetSize) ? subMat->subMatrix[pair / alphabetSize][pair % alphabetSize] ^ 0x80 : 0x80);
+            }
+            for (int s = 0; s < 4; s++) {
+                const int step = 1 << s;
+                ungappedDiagonalTables.transposeUp[s][p] = (k & step) ? k - step : k;
+                ungappedDiagonalTables.transposeDown[s][p] = (k & step) ? k : k + step;
+                ungappedDiagonalTables.transposeMask[s][p] = (k & step) ? -1 : 0;
+            }
+            for (int group = 0; group < VECSIZE_INT / 4; group++) {
+                ungappedDiagonalTables.laneGroupMask[group][p] = (p / 16 == group) ? -1 : 0;
+            }
+        }
+    }
     allocQuery(0);
     allocTarget(0);
 }
 
 BlockAligner::~BlockAligner() {
-    block_free_cigar(cigar);
-    block_free_aa_trace_xdrop(blockTrace);
-    block_free_aa_xdrop(blockNoTrace);
+    if (cigar != NULL) {
+        block_free_cigar(cigar);
+        block_free_aa_trace_xdrop(blockTrace);
+        block_free_aa_xdrop(blockNoTrace);
+    }
     freeQuery();
     freeTarget();
     block_free_aamatrix(matrix);
@@ -155,6 +182,11 @@ void BlockAligner::releasePair(size_t bytes) {
 }
 
 void BlockAligner::initQuery(Sequence* query){
+    if (cigar == NULL) {
+        blockTrace = block_new_aa_trace_xdrop(0, 0, range.max);
+        blockNoTrace = block_new_aa_xdrop(0, 0, range.max);
+        cigar = block_new_cigar(0, 0);
+    }
     setQuery(query);
     computeQueryCompBias();
     // only the first queryLength positions are read
@@ -185,7 +217,7 @@ void BlockAligner::computeQueryCompBias(){
     compBiasQuery = currentQuery;
     compBiasQueryKey = currentQuery->getDbKey();
     compBiasQueryLength = queryLength;
-    if (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS)&& compBiasCorrection){
+    if (hasQueryCompBias){
         SwipeAligner::computeQueryBias(subMat, currentQuery, true, *compBiasTable, tmpCompBias);
         std::copy(tmpCompBias.begin(), tmpCompBias.end(), queryCompBias);
     } else {
@@ -410,7 +442,7 @@ static void computeDiagonalMaxScoresTwoGroups(const int8_t* queryProfile, const 
     }
 }
 
-unsigned short BlockAligner::computeBestDiagonal(Sequence* currentTarget, int minDiag, int maxDiag) {
+int BlockAligner::computeBestDiagonal(Sequence* currentTarget, int minDiag, int maxDiag) {
     if (isDiagProfileStale) {
         // locals, since the int8_t stores may alias the members
         const unsigned char* querySeq = queryNumSeq;
@@ -511,7 +543,7 @@ unsigned short BlockAligner::computeBestDiagonal(Sequence* currentTarget, int mi
             }
         }
     }
-    return static_cast<unsigned short>(maxDiagonal);
+    return maxDiagonal;
 }
 
 // computeSubstitutionStartEndDistance in every lane, a saturated lane ends at SHRT_MAX
@@ -553,17 +585,12 @@ struct UngappedLane {
     int length;
 };
 
-void BlockAligner::ungappedAlignTargets(Sequence** targets, const unsigned short* diagonals, size_t count, UngappedAln_res* results) {
+void BlockAligner::ungappedAlignTargets(Sequence** targets, const int* diagonals, size_t count, UngappedAln_res* results, bool isExactDiagonal) {
     computeQueryCompBias();
     UngappedLane lanes[UNGAPPED_LANES];
     size_t laneCount = 0;
     int length = 0;
     for (size_t i = 0; i < count; i++) {
-        // from this length on, several diagonals equal modulo 2^16 can lie in the matrix
-        if (queryLength + targets[i]->L > 65536) {
-            results[i] = ungappedAlign(targets[i], diagonals[i]);
-            continue;
-        }
         UngappedLane &lane = lanes[laneCount++];
         lane.id = i;
         lane.diagonal = static_cast<unsigned short>(diagonals[i]);
@@ -601,7 +628,7 @@ void BlockAligner::ungappedAlignTargets(Sequence** targets, const unsigned short
     for (size_t k = 0; k < laneCount; k++) {
         const UngappedLane &lane = lanes[k];
         if (maxScores[k] == SHRT_MAX) {
-            results[lane.id] = ungappedAlign(targets[lane.id], diagonals[lane.id]);
+            results[lane.id] = ungappedAlign(targets[lane.id], diagonals[lane.id], isExactDiagonal);
             continue;
         }
         DistanceCalculator::LocalAlignment alignment;
@@ -615,16 +642,177 @@ void BlockAligner::ungappedAlignTargets(Sequence** targets, const unsigned short
     }
 }
 
+// a chunk that ungappedAlignDiagonal scans again with the scalar loop, from the state before it
+struct UngappedDiagonalChunk {
+    int begin;
+    int end;
+    DistanceCalculator::SubstitutionStartEndState entry;
+
+    UngappedDiagonalChunk() : begin(0), end(0) {}
+};
+
+DistanceCalculator::LocalAlignment BlockAligner::ungappedAlignDiagonal(Sequence* target, int diagonal) {
+    if (hasUngappedDiagonalTables == false) {
+        return DistanceCalculator::ungappedAlignmentByDiagonal(querySeq, queryLength, target->getSeqData(), target->L,
+                                                               diagonal, fastMatrix->matrix, Parameters::RESCORE_MODE_ALIGNMENT,
+                                                               compBiasCorrection ? queryCompBias : NULL);
+    }
+    DistanceCalculator::LocalAlignment alignment;
+    unsigned int distance = abs(diagonal);
+    alignment.distToDiagonal = distance;
+    alignment.diagonal = diagonal;
+    if ((diagonal >= 0 && distance >= static_cast<unsigned int>(queryLength)) || (diagonal < 0 && distance >= static_cast<unsigned int>(target->L))) {
+        return alignment;
+    }
+    const int queryStart = std::max(diagonal, 0);
+    const int targetStart = std::max(-diagonal, 0);
+    const int length = std::min(queryLength - queryStart, target->L - targetStart);
+    alignment.diagonalLen = length;
+    const char* query = querySeq + queryStart;
+    const char* targetSeq = target->getSeqData() + targetStart;
+    const char** matrix = fastMatrix->matrix;
+    DistanceCalculator::SubstitutionStartEndState state;
+    int pos = 0;
+    if (length >= UNGAPPED_LANES * 16) {
+        // numSequence is aa2num of the letters, as the fastMatrix rows
+        const unsigned char* queryNum = queryNumSeq + queryStart;
+        const unsigned char* targetNum = target->numSequence + targetStart;
+        const simd_int vRowOffsets = simdi_loadu((const simd_int*) ungappedDiagonalTables.rowOffsets);
+        const simd_int vPairsLow = simdi_loadu((const simd_int*) ungappedDiagonalTables.pairScores[0]);
+        const simd_int vPairsHigh = simdi_loadu((const simd_int*) ungappedDiagonalTables.pairScores[1]);
+        const simd_int vFifteen = simdi8_set(15);
+        const simd_int vLowByte = simdi16_set(0xff);
+        const simd_int vByteOffset = simdi16_set(128);
+        const simd_int vZero = simdi_setzero();
+        UngappedDiagonalChunk resetChunk;
+        UngappedDiagonalChunk maxChunk;
+        UngappedDiagonalChunk maxResetChunk;
+        while (length - pos >= UNGAPPED_LANES * 16) {
+            const int chunk = std::min(UNGAPPED_CHUNK_MAX, (length - pos) / UNGAPPED_LANES) / 16 * 16;
+            simd_int vScore[2], vMaxScore[2], vSum[2], vMaxSum[2];
+            for (int c = 0; c < 2; c++) {
+                vScore[c] = vMaxScore[c] = vSum[c] = vZero;
+                vMaxSum[c] = simdi16_set(SHRT_MIN);
+            }
+            for (int j = 0; j < chunk; j += 16) {
+                // row m holds 16 cells of chunk 16 * group + m in 128 bit lane group
+                simd_int rows[16];
+                for (int m = 0; m < 16; m++) {
+                    const unsigned char* rowQuery = queryNum + pos + m * chunk + j;
+                    const unsigned char* rowTarget = targetNum + pos + m * chunk + j;
+                    simd_int vQuery = simdi_loadu((const simd_int*) rowQuery);
+                    simd_int vTarget = simdi_loadu((const simd_int*) rowTarget);
+                    for (int group = 1; group < VECSIZE_INT / 4; group++) {
+                        const simd_int vGroup = simdi_loadu((const simd_int*) ungappedDiagonalTables.laneGroupMask[group]);
+                        const int offset = 16 * group * (chunk - 1);
+                        vQuery = simdi8_blend(vQuery, simdi_loadu((const simd_int*) (rowQuery + offset)), vGroup);
+                        vTarget = simdi8_blend(vTarget, simdi_loadu((const simd_int*) (rowTarget + offset)), vGroup);
+                    }
+                    simd_int vPair = simdi8_adds(simdi8_shuffle(vRowOffsets, vQuery), vTarget);
+                    rows[m] = simdi8_blend(simdi8_shuffle(vPairsLow, vPair), simdi8_shuffle(vPairsHigh, vPair), simdi8_gt(vPair, vFifteen));
+                }
+                // transpose the 16 x 16 bytes of each 128 bit lane, row k is then cell j + k of every chunk
+                for (int s = 0; s < 4; s++) {
+                    const int step = 1 << s;
+                    const simd_int vUp = simdi_loadu((const simd_int*) ungappedDiagonalTables.transposeUp[s]);
+                    const simd_int vDown = simdi_loadu((const simd_int*) ungappedDiagonalTables.transposeDown[s]);
+                    const simd_int vStep = simdi_loadu((const simd_int*) ungappedDiagonalTables.transposeMask[s]);
+                    for (int m = 0; m < 16; m++) {
+                        if (m & step) {
+                            continue;
+                        }
+                        simd_int vRow = rows[m];
+                        rows[m] = simdi8_blend(vRow, simdi8_shuffle(rows[m + step], vUp), vStep);
+                        rows[m + step] = simdi8_blend(simdi8_shuffle(vRow, vDown), rows[m + step], vStep);
+                    }
+                }
+                for (int k = 0; k < 16; k++) {
+                    // even and odd byte lanes to 16 bit
+                    simd_int vCells[2];
+                    vCells[0] = simdi16_sub(simdi_and(rows[k], vLowByte), vByteOffset);
+                    vCells[1] = simdi16_sub(simdi16_srli(rows[k], 8), vByteOffset);
+                    for (int c = 0; c < 2; c++) {
+                        vScore[c] = simdi16_max(simdi16_add(vScore[c], vCells[c]), vZero);
+                        vMaxScore[c] = simdi16_max(vMaxScore[c], vScore[c]);
+                        vSum[c] = simdi16_add(vSum[c], vCells[c]);
+                        vMaxSum[c] = simdi16_max(vMaxSum[c], vSum[c]);
+                    }
+                }
+            }
+            int16_t scores[UNGAPPED_LANES], maxScores[UNGAPPED_LANES], sums[UNGAPPED_LANES], maxSums[UNGAPPED_LANES];
+            for (int c = 0; c < 2; c++) {
+                simdi_storeu((simd_int*) (scores + c * UNGAPPED_VECTOR_LANES), vScore[c]);
+                simdi_storeu((simd_int*) (maxScores + c * UNGAPPED_VECTOR_LANES), vMaxScore[c]);
+                simdi_storeu((simd_int*) (sums + c * UNGAPPED_VECTOR_LANES), vSum[c]);
+                simdi_storeu((simd_int*) (maxSums + c * UNGAPPED_VECTOR_LANES), vMaxSum[c]);
+            }
+            // join the chunks in order, chunk 16 * group + r is 16 bit lane 8 * group + r / 2 of vector r % 2
+            for (int l = 0; l < UNGAPPED_LANES; l++) {
+                const int lane = (l & 1) * UNGAPPED_VECTOR_LANES + (l >> 4) * 8 + ((l & 15) >> 1);
+                const int begin = pos + l * chunk;
+                const int chunkMaxScore = std::max(static_cast<int>(maxScores[lane]), state.score + maxSums[lane]);
+                if (chunkMaxScore > state.maxScore) {
+                    maxChunk.begin = begin;
+                    maxChunk.end = begin + chunk;
+                    maxChunk.entry = state;
+                    maxResetChunk = resetChunk;
+                    state.maxScore = chunkMaxScore;
+                }
+                if (scores[lane] >= state.score + sums[lane]) {
+                    // the scalar loop resets in this chunk, or enters it with score 0 after a reset at begin - 1
+                    resetChunk.begin = begin;
+                    resetChunk.end = begin + chunk;
+                    resetChunk.entry = state;
+                    resetChunk.entry.minPos = begin - 1;
+                    state.score = scores[lane];
+                } else {
+                    state.score += sums[lane];
+                }
+            }
+            pos += UNGAPPED_LANES * chunk;
+        }
+        // positions from the scalar loop on the chunk of the maximum, entered with the state before it
+        DistanceCalculator::extendSubstitutionStartEndDistance(query, targetSeq, maxResetChunk.begin, maxResetChunk.end, matrix, NULL, maxResetChunk.entry);
+        maxChunk.entry.minPos = maxResetChunk.entry.minPos;
+        DistanceCalculator::extendSubstitutionStartEndDistance(query, targetSeq, maxChunk.begin, maxChunk.end, matrix, NULL, maxChunk.entry);
+        DistanceCalculator::extendSubstitutionStartEndDistance(query, targetSeq, resetChunk.begin, resetChunk.end, matrix, NULL, resetChunk.entry);
+        state.minPos = resetChunk.entry.minPos;
+        state.maxStartPos = maxChunk.entry.maxStartPos;
+        state.maxEndPos = maxChunk.entry.maxEndPos;
+    }
+    DistanceCalculator::extendSubstitutionStartEndDistance(query, targetSeq, pos, length, matrix, NULL, state);
+    alignment.startPos = state.maxStartPos;
+    alignment.endPos = state.maxEndPos;
+    alignment.score = state.maxScore;
+    return alignment;
+}
+
 BlockAligner::UngappedAln_res BlockAligner::ungappedAlign(
-    Sequence* target, const unsigned short diagonal)
+    Sequence* target, int diagonal, bool isExactDiagonal)
 {
-    const char* targetSeq = target->getSeqData();
     computeQueryCompBias();
-    DistanceCalculator::LocalAlignment alignment = DistanceCalculator::computeUngappedAlignment(
-                                                        querySeq, queryLength, targetSeq, target->L,
-                                                        diagonal, fastMatrix->matrix, Parameters::RESCORE_MODE_ALIGNMENT,
-                                                        compBiasCorrection ? queryCompBias : NULL
-                                                    );
+    DistanceCalculator::LocalAlignment alignment;
+    if (isExactDiagonal) {
+        // the alias loop of computeUngappedAlignment with this diagonal only
+        DistanceCalculator::LocalAlignment onDiagonal = ungappedAlignDiagonal(target, diagonal);
+        if (onDiagonal.score > alignment.score) {
+            alignment = onDiagonal;
+        }
+    } else {
+        // the alias loop of computeUngappedAlignment
+        for (unsigned int devisions = 1; devisions <= 1 + static_cast<unsigned int>(target->L) / 32768; devisions++) {
+            DistanceCalculator::LocalAlignment onDiagonal = ungappedAlignDiagonal(target, -devisions * 65536 + static_cast<unsigned short>(diagonal));
+            if (onDiagonal.score > alignment.score) {
+                alignment = onDiagonal;
+            }
+        }
+        for (unsigned int devisions = 0; devisions <= static_cast<unsigned int>(queryLength) / 65536; devisions++) {
+            DistanceCalculator::LocalAlignment onDiagonal = ungappedAlignDiagonal(target, devisions * 65536 + static_cast<unsigned short>(diagonal));
+            if (onDiagonal.score > alignment.score) {
+                alignment = onDiagonal;
+            }
+        }
+    }
     return getUngappedAlnRes(target, alignment);
 }
 
@@ -695,8 +883,8 @@ BlockAligner::align(
     int targetPos = 0;
     int queryStartPos = local_aln.qEndPos1;
     int targetStartPos = local_aln.dbEndPos1;
-    const char* qNum = currentQuery->getSeqData();
-    const char* tNum = currentTarget->getSeqData();
+    const char* qNum = getIdentityData(currentQuery);
+    const char* tNum = getIdentityData(currentTarget);
     // std::cout << "qstart: " << local_aln.qStartPos1 << " qend: " << local_aln.qEndPos1 << " cigarLength: " << cigarLength << std::endl;
     for (size_t c = 0; c < cigarLength; c++) {
         OpLen o = block_get_cigar(cigar, c);
@@ -849,8 +1037,8 @@ BlockAligner::bandedalignForward(
     size_t cigarLength = block_len_cigar(cigar);
     int queryPos = 0;
     int targetPos = 0;
-    const char* qNum = currentQuery->getSeqData();
-    const char* tNum = currentTarget->getSeqData();
+    const char* qNum = getIdentityData(currentQuery);
+    const char* tNum = getIdentityData(currentTarget);
     int queryStartPos = qIdx;
     int targetStartPos = tIdx;
     // Note: 'M' signals either a match or mismatch
@@ -911,8 +1099,8 @@ BlockAligner::bandedalignBackward(
     int targetPos = 0;
     int queryStartPos = qIdx;
     int targetStartPos = tIdx;
-    const char* qNum = currentQuery->getSeqData();
-    const char* tNum = currentTarget->getSeqData();
+    const char* qNum = getIdentityData(currentQuery);
+    const char* tNum = getIdentityData(currentTarget);
 
     for (size_t c = 0; c < cigarLength; c++) {
         OpLen o = block_get_cigar(cigar, c);

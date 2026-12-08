@@ -1024,9 +1024,10 @@ inline void laneCellScores<uint8_t>(const unsigned char *const *letters, const i
 #undef SWIPE_LOAD_LANES
 #undef SWIPE_WIDEN
 
-SwipeExtender::SwipeExtender(BaseMatrix *subMat, int gapOpen, int gapExtend, size_t memoryLimit, int threads)
-    : subMat(subMat), gapOpen(gapOpen), gapExtend(gapExtend), matrixBias(0), memoryLimit(memoryLimit), threadMemory(memoryLimit / threads),
-      band(NULL), bandCapacity(0), trace(NULL), traceCapacity(0), laneTargets(ExtendLanes<uint8_t>::COUNT), laneTraces(ExtendLanes<uint8_t>::COUNT) {
+SwipeExtender::SwipeExtender(BaseMatrix *subMat, int gapOpen, int gapExtend, int floorDistance, size_t memoryLimit, int threads)
+    : gapOpen(gapOpen), gapExtend(gapExtend), floorDistance(floorDistance), matrixBias(0), memoryLimit(memoryLimit), threadMemory(memoryLimit / threads),
+      band(NULL), bandCapacity(0), trace(NULL), traceCapacity(0), laneTargets(ExtendLanes<uint8_t>::COUNT), laneTraces(ExtendLanes<uint8_t>::COUNT),
+      laneTraceStarts(ExtendLanes<uint8_t>::COUNT) {
     int alphabetSize = subMat->alphabetSize;
     hasHighLetters = alphabetSize > 16;
     if (alphabetSize > 32) {
@@ -1076,19 +1077,22 @@ void SwipeExtender::release() {
     trace = NULL;
     bandCapacity = 0;
     traceCapacity = 0;
+    std::vector<int>().swap(traceBegins);
+    std::vector<int>().swap(traceEnds);
     for (size_t l = 0; l < laneTargets.size(); l++) {
         std::vector<unsigned char>().swap(laneTargets[l]);
-        std::vector<uint16_t>().swap(laneTraces[l]);
+        std::vector<unsigned char>().swap(laneTraces[l]);
+        std::vector<ptrdiff_t>().swap(laneTraceStarts[l]);
     }
     std::vector<unsigned char>().swap(zeroLetters);
     std::vector<ExtendJob>().swap(extendJobs);
     std::vector<ExtendJob>().swap(extendPending);
 }
 
-// a lane holds its scores less its floor, FLOOR below its best score
+// a lane holds its scores less its floor, floorDistance below its best score
 template <typename T>
 void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool backward, int xDrop, const unsigned char *const *targets,
-                               const int *targetLengths, s_align *aligns, std::string *backtraces) {
+                               const int *targetLengths, s_align *aligns, std::string &backtraceData, Backtrace *backtraces) {
     typedef ExtendLanes<T> V;
     int lanes = V::COUNT;
     int block = (sizeof(T) == 1) ? 16 : lanes;
@@ -1100,12 +1104,15 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
     // older rows go to laneTraces
     size_t traceSteps = (size_t) 4 * 1024 * 1024 / (codesPerLane * traceWidth);
     reserveVectors(trace, traceCapacity, traceSteps * traceWidth);
+    traceBegins.resize(traceSteps);
+    traceEnds.resize(traceSteps);
     reserveVectors(band, bandCapacity, 2 * (width + 1));
     // lanes that may need more than the thread share reserve it, push_back doubles them
     size_t laneBytes = 0;
     for (size_t j = 0; j < jobCount; j++) {
         size_t rows = queryLengths[jobs[j].query] - jobs[j].seedRow;
-        laneBytes += 2 * ((rows > traceSteps) ? (rows - traceSteps) * traceWidth * sizeof(uint16_t) : 0) + jobs[j].left + targetLengths[jobs[j].id] + paddedWidth;
+        size_t spilledRows = (rows > traceSteps) ? rows - traceSteps : 0;
+        laneBytes += 2 * spilledRows * (traceWidth * sizeof(T) + sizeof(ptrdiff_t)) + jobs[j].left + targetLengths[jobs[j].id] + paddedWidth;
     }
     if (laneBytes > threadMemory) {
         Util::reserveMemory(laneBytes, memoryLimit);
@@ -1120,7 +1127,7 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
     simd_int vOne = V::set(1);
     simd_int vTop = V::set(V::MAX);
     simd_int vWidth = V::set(width + V::COLUMN_BIAS);
-    simd_int vFloor = V::set(FLOOR);
+    simd_int vFloorDistance = V::set(floorDistance);
     // stop after 16 rows below the X-drop, as BlockAligner
     simd_int vDropRows = V::set(15);
     for (int k = 0; k <= width; k++) {
@@ -1185,14 +1192,18 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
             a.qEndPos1 = row;
             a.dbEndPos1 = column;
         }
+        Backtrace &backtrace = backtraces[job.id];
+        backtrace.offset = backtraceData.size();
+        backtrace.length = 0;
         if (a.score1 == 0) {
             return;
         }
-        std::string &backtrace = backtraces[job.id];
-        backtrace.clear();
         int i = row;
         int k = bestColumns[l];
         int state = 0;
+        const T *laneTrace = reinterpret_cast<const T *>(laneTraces[l].data());
+        const ptrdiff_t *rowStarts = laneTraceStarts[l].data();
+        size_t spilledRows = laneTraceStarts[l].size();
         // ring row of row i, one row up for every i--
         size_t ringRow = (laneStarts[l] + static_cast<size_t>(i - job.seedRow)) % traceSteps;
         while (true) {
@@ -1200,23 +1211,23 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
             // the trace goes up one row at a time, so the row TRACE_PREFETCH_ROWS up is known now
             if (rowStep >= TRACE_PREFETCH_ROWS) {
                 size_t aheadStep = rowStep - TRACE_PREFETCH_ROWS;
-                if (aheadStep * traceWidth < laneTraces[l].size()) {
-                    __builtin_prefetch(laneTraces[l].data() + aheadStep * traceWidth + k / codesPerLane);
+                if (aheadStep < spilledRows) {
+                    __builtin_prefetch(laneTrace + (rowStarts[aheadStep] + k / codesPerLane));
                 } else {
                     size_t aheadRow = (ringRow >= TRACE_PREFETCH_ROWS) ? ringRow - TRACE_PREFETCH_ROWS : ringRow + traceSteps - TRACE_PREFETCH_ROWS;
                     __builtin_prefetch(trace + aheadRow * traceWidth + k / codesPerLane);
                 }
             }
             int codes;
-            if (rowStep * traceWidth < laneTraces[l].size()) {
-                codes = laneTraces[l][rowStep * traceWidth + k / codesPerLane];
+            if (rowStep < spilledRows) {
+                codes = laneTrace[rowStarts[rowStep] + k / codesPerLane];
             } else {
                 codes = getLaneValue<T>(trace + ringRow * traceWidth + k / codesPerLane, l);
             }
             int code = (codes >> (4 * (codesPerLane - 1 - k % codesPerLane))) & 15;
             if (state == 0) {
                 if ((code & 3) == 0) {
-                    backtrace.push_back('M');
+                    backtraceData.push_back('M');
                     if (i == job.seedRow && k == job.left) {
                         break;
                     }
@@ -1227,11 +1238,11 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
                 state = (code & 1) ? 1 : 2;
             }
             if (state == 1) {
-                backtrace.push_back('D');
+                backtraceData.push_back('D');
                 state = (code & 4) ? 0 : 1;
                 k--;
             } else {
-                backtrace.push_back('I');
+                backtraceData.push_back('I');
                 state = (code & 8) ? 0 : 2;
                 i--;
                 ringRow = (ringRow == 0) ? traceSteps - 1 : ringRow - 1;
@@ -1240,8 +1251,9 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
         }
         // a backward trace is already in alignment order
         if (backward == false) {
-            std::reverse(backtrace.begin(), backtrace.end());
+            std::reverse(backtraceData.begin() + backtrace.offset, backtraceData.end());
         }
+        backtrace.length = backtraceData.size() - backtrace.offset;
     };
     T rowMax[SWIPE_MAX_LANES];
     T rowPos[SWIPE_MAX_LANES];
@@ -1254,10 +1266,12 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
     T columnEndSteps[SWIPE_MAX_LANES];
     int activeCount = 0;
     int endingCount = 0;
-    int columnBegin = width;
     int columnEnd = 0;
     int validBegin = 0;
     int validEnd = width;
+    // outside these columns an active lane holds 0 or a masked column
+    int liveBegin = width;
+    int liveEnd = 0;
     while (true) {
         if (step >= fullStep) {
             // free lanes take the next job
@@ -1265,7 +1279,6 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
             traceStep = SIZE_MAX;
             activeCount = 0;
             endingCount = 0;
-            columnBegin = width;
             columnEnd = 0;
             validBegin = 0;
             validEnd = width;
@@ -1298,7 +1311,7 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
                         laneStarts[l] = step;
                         bestRows[l] = job.seedRow;
                         bestColumns[l] = job.left;
-                        floors[l] = -FLOOR;
+                        floors[l] = -floorDistance;
                         rises[l] = 0;
                         laneBests[l] = 0;
                         laneDropped[l] = 0;
@@ -1308,8 +1321,11 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
                             setLaneValue<T>(hRow + k, l, 0);
                             setLaneValue<T>(fRow + k, l, 0);
                         }
-                        setLaneValue<T>(hRow + job.left, l, FLOOR);
+                        setLaneValue<T>(hRow + job.left, l, floorDistance);
+                        liveBegin = std::min(liveBegin, job.left);
+                        liveEnd = std::max(liveEnd, job.left + 1);
                         laneTraces[l].clear();
+                        laneTraceStarts[l].clear();
                     }
                     int i = laneRows[l];
                     if (i >= laneEnds[l]) {
@@ -1323,7 +1339,6 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
                     int bias = laneBiases[l][i];
                     activeCount++;
                     endingCount += (hi < width);
-                    columnBegin = std::min(columnBegin, lo);
                     columnEnd = std::max(columnEnd, hi);
                     validBegin = std::max(validBegin, maskBegin);
                     validEnd = std::min(validEnd, hi);
@@ -1358,7 +1373,6 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
                 break;
             }
         } else {
-            columnBegin = std::max(0, columnBegin - 1);
             columnEnd -= (endingCount == activeCount);
             validEnd -= (endingCount > 0);
             simdi_storeu((simd_int *) columnEnds, V::sub(simdi_loadu((const simd_int *) columnEnds),
@@ -1385,16 +1399,20 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
         simd_int vDropped = simdi_loadu((const simd_int *) laneDropped);
         simd_int vEdgeLeft = simdi_loadu((const simd_int *) edgeLefts);
         simd_int vEdgeRight = simdi_loadu((const simd_int *) edgeRights);
-        simd_int *traceRow = trace + step % traceSteps * traceWidth;
-        // keep the trace row that this row overwrites
+        size_t ringRow = step % traceSteps;
+        simd_int *traceRow = trace + ringRow * traceWidth;
+        // keep the computed words of the trace row that this row overwrites
         for (int l = 0; step >= traceStep && l < lanes; l++) {
             if (laneJobs[l] != NULL && step - laneStarts[l] >= traceSteps) {
-                std::vector<uint16_t> &laneTrace = laneTraces[l];
+                std::vector<unsigned char> &laneTrace = laneTraces[l];
+                int begin = traceBegins[ringRow];
+                int end = traceEnds[ringRow];
                 size_t traceEnd = laneTrace.size();
-                laneTrace.resize(traceEnd + traceWidth);
-                uint16_t *laneTraceRow = laneTrace.data() + traceEnd;
-                for (int w = 0; w < traceWidth; w++) {
-                    laneTraceRow[w] = getLaneValue<T>(traceRow + w, l);
+                laneTraceStarts[l].push_back(static_cast<ptrdiff_t>(traceEnd / sizeof(T)) - begin);
+                laneTrace.resize(traceEnd + (end - begin) * sizeof(T));
+                T *laneTraceRow = reinterpret_cast<T *>(laneTrace.data() + traceEnd);
+                for (int w = begin; w < end; w++) {
+                    laneTraceRow[w - begin] = getLaneValue<T>(traceRow + w, l);
                 }
             }
         }
@@ -1402,7 +1420,13 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
         simd_int vHl = vZero;
         simd_int vE = vZero;
         simd_int vRowMax = vZero;
-        int kb = columnBegin / block * block;
+        simd_int vLive = vZero;
+        // a cell above the floor comes from one in its column or the next column of the last row, or from a gap on its left
+        int windowEnd = liveEnd;
+        int kb = std::max(0, liveBegin - 1) / block * block;
+        traceBegins[ringRow] = kb / codesPerLane;
+        liveBegin = width;
+        liveEnd = 0;
         simd_int vK = V::set(kb + V::COLUMN_BIAS);
         simd_int vPos = vK;
         simd_int hDiag = hRow[kb];
@@ -1430,6 +1454,7 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
             // ties go to the gap and its opening, as BlockAligner
             codes = addTraceCode<T>(codes, V::eq(h, vE), V::eq(h, f), V::eq(vE, eo), V::eq(f, fo), first);
             hRow[k] = h;
+            vLive = simdi_or(vLive, h);
             hDiag = hAbove;
             vHl = hp;
             simd_int cellMax = V::max(vRowMax, h);
@@ -1437,31 +1462,46 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
             vRowMax = cellMax;
             vK = V::add(vK, vOne);
         };
-        for (; kb < columnEnd && kb + block <= width; kb += block) {
+        for (; kb < columnEnd && kb < windowEnd; kb += block) {
             laneCellScores<T>(letters, rows, scoreAdds, kb, hasHighLetters, scores);
-            bool masked = (kb < validBegin || kb + block > validEnd);
-            for (int c = 0; c < block; c += codesPerLane) {
-                for (int d = 0; d < codesPerLane; d++) {
-                    cell(kb + c + d, scores[c + d], masked, d == 0);
+            if (kb + block <= width) {
+                bool masked = (kb < validBegin || kb + block > validEnd);
+                for (int c = 0; c < block; c += codesPerLane) {
+                    for (int d = 0; d < codesPerLane; d++) {
+                        cell(kb + c + d, scores[c + d], masked, d == 0);
+                    }
+                    traceRow[(kb + c) / codesPerLane] = codes;
                 }
-                traceRow[(kb + c) / codesPerLane] = codes;
+            } else {
+                for (int k = kb; k < width; k++) {
+                    cell(k, scores[k - kb], true, k % codesPerLane == 0);
+                    if (k % codesPerLane == codesPerLane - 1) {
+                        traceRow[k / codesPerLane] = codes;
+                    }
+                }
+                for (int k = width; k % codesPerLane != 0; k++) {
+                    codes = V::shiftCodes(codes);
+                }
+                if (width % codesPerLane != 0) {
+                    traceRow[width / codesPerLane] = codes;
+                }
+            }
+            if (simd_any(simdi_and(vLive, vActive))) {
+                if (liveBegin == width) {
+                    liveBegin = kb;
+                    while (simd_any(simdi_and(hRow[liveBegin], vActive)) == false) {
+                        liveBegin++;
+                    }
+                }
+                liveEnd = kb + block;
+            }
+            vLive = vZero;
+            // a horizontal gap that leaves the block reaches the next column
+            if (kb + block >= windowEnd && simd_any(simdi_and(V::max(V::subs(vHl, vGapO), V::subs(vE, vGapE)), vActive))) {
+                windowEnd = kb + block + 1;
             }
         }
-        if (kb < columnEnd) {
-            laneCellScores<T>(letters, rows, scoreAdds, kb, hasHighLetters, scores);
-            for (int k = kb; k < width; k++) {
-                cell(k, scores[k - kb], true, k % codesPerLane == 0);
-                if (k % codesPerLane == codesPerLane - 1) {
-                    traceRow[k / codesPerLane] = codes;
-                }
-            }
-            for (int k = width; k % codesPerLane != 0; k++) {
-                codes = V::shiftCodes(codes);
-            }
-            if (width % codesPerLane != 0) {
-                traceRow[width / codesPerLane] = codes;
-            }
-        }
+        traceEnds[ringRow] = std::min(kb / codesPerLane, traceWidth);
         // ties end nearest the seed, as Farrar
         if (simd_any(simdi_andnot(V::gt(vBest, vRowMax), vActive))) {
             simdi_storeu((simd_int *) rowMax, vRowMax);
@@ -1479,11 +1519,12 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
         vEdgeLeft = simdi_or(vEdgeLeft, simdi_andnot(V::gt(vAlive, hRow[0]), vActive));
         vEdgeRight = simdi_or(vEdgeRight, simdi_andnot(V::gt(vAlive, hRow[width - 1]), simdi_and(V::eq(vColumnEnd, vWidth), vActive)));
         vDropped = simdi_and(V::add(vDropped, vOne), simdi_and(V::gt(vAlive, vRowMax), vActive));
-        simd_int stop = simdi_or(V::columnGt(vDropped, vDropRows), simdi_and(vEdgeLeft, vEdgeRight));
+        // or at a row without a live cell, as every later row is 0
+        simd_int stop = simdi_or(simdi_or(V::columnGt(vDropped, vDropRows), V::eq(vRowMax, vZero)), simdi_and(vEdgeLeft, vEdgeRight));
         // 8 bit lanes that may have saturated
         simd_int overflow = (sizeof(T) == 1) ? simdi_and(V::eq(V::adds(vRowMax, vScoreSub), vTop), vActive) : vZero;
         // the floor follows the best score
-        simd_int vNextRise = V::subs(vBest, vFloor);
+        simd_int vNextRise = V::subs(vBest, vFloorDistance);
         simdi_storeu((simd_int *) laneBests, V::subs(vBest, vNextRise));
         simdi_storeu((simd_int *) rises, vNextRise);
         simdi_storeu((simd_int *) laneDropped, vDropped);
@@ -1517,12 +1558,13 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
     // the lanes together keep at most the thread share
     size_t laneCapacity = 0;
     for (size_t l = 0; l < laneTargets.size(); l++) {
-        laneCapacity += laneTargets[l].capacity() + laneTraces[l].capacity() * sizeof(uint16_t);
+        laneCapacity += laneTargets[l].capacity() + laneTraces[l].capacity() + laneTraceStarts[l].capacity() * sizeof(ptrdiff_t);
     }
     if (laneCapacity > threadMemory) {
         for (size_t l = 0; l < laneTargets.size(); l++) {
             std::vector<unsigned char>().swap(laneTargets[l]);
-            std::vector<uint16_t>().swap(laneTraces[l]);
+            std::vector<unsigned char>().swap(laneTraces[l]);
+            std::vector<ptrdiff_t>().swap(laneTraceStarts[l]);
         }
     }
     if (laneBytes > threadMemory) {
@@ -1531,7 +1573,8 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
 }
 
 void SwipeExtender::extendBanded(size_t count, const size_t *queryIds, const unsigned char *const *targets, const int *targetLengths, const int *seedQueries,
-                                 const int *seedTargets, bool backward, int xDrop, int bandSide, s_align *aligns, std::string *backtraces) {
+                                 const int *seedTargets, bool backward, int xDrop, int bandSide, s_align *aligns, std::string &backtraceData,
+                                 Backtrace *backtraces) {
     extendJobs.clear();
     for (size_t i = 0; i < count; i++) {
         int queryLength = queryLengths[queryIds[i]];
@@ -1542,20 +1585,21 @@ void SwipeExtender::extendBanded(size_t count, const size_t *queryIds, const uns
         job.seedColumn = backward ? targetLengths[i] - 1 - seedTargets[i] : seedTargets[i];
         job.left = bandSide;
         job.right = bandSide;
-        job.isWordAlignment = 2 * bandSide + 1 > UINT8_MAX;
+        // the seed score floorDistance has to fit 8 bit lanes
+        job.isWordAlignment = 2 * bandSide + 1 > UINT8_MAX || floorDistance > UINT8_MAX;
         extendJobs.push_back(job);
     }
     while (extendJobs.empty() == false) {
-        // most query rows first, 8 bit before 16 bit
-        std::sort(extendJobs.begin(), extendJobs.end(), [this](const ExtendJob &a, const ExtendJob &b) {
+        // most rows first, 8 bit before 16 bit
+        std::sort(extendJobs.begin(), extendJobs.end(), [this, targetLengths](const ExtendJob &a, const ExtendJob &b) {
             if (a.left + a.right != b.left + b.right) {
                 return a.left + a.right < b.left + b.right;
             }
             if (a.isWordAlignment != b.isWordAlignment) {
                 return b.isWordAlignment;
             }
-            int rowsA = queryLengths[a.query] - a.seedRow;
-            int rowsB = queryLengths[b.query] - b.seedRow;
+            int rowsA = std::min(queryLengths[a.query] - a.seedRow, targetLengths[a.id] - a.seedColumn + a.left);
+            int rowsB = std::min(queryLengths[b.query] - b.seedRow, targetLengths[b.id] - b.seedColumn + b.left);
             if (rowsA != rowsB) {
                 return rowsA > rowsB;
             }
@@ -1570,9 +1614,9 @@ void SwipeExtender::extendBanded(size_t count, const size_t *queryIds, const uns
                 end++;
             }
             if (isWordAlignment) {
-                extendBand<uint16_t>(&extendJobs[start], end - start, backward, xDrop, targets, targetLengths, aligns, backtraces);
+                extendBand<uint16_t>(&extendJobs[start], end - start, backward, xDrop, targets, targetLengths, aligns, backtraceData, backtraces);
             } else {
-                extendBand<uint8_t>(&extendJobs[start], end - start, backward, xDrop, targets, targetLengths, aligns, backtraces);
+                extendBand<uint8_t>(&extendJobs[start], end - start, backward, xDrop, targets, targetLengths, aligns, backtraceData, backtraces);
             }
             start = end;
         }
