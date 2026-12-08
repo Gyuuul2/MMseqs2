@@ -472,6 +472,24 @@ void processSeqBatch(Parameters & par, DBWriter &seqWriter, DBWriter &hdrWriter,
     }
 }
 
+static bool isNucleotideSequence(const char *seq, size_t len) {
+    size_t cnt = 0;
+    for (size_t i = 0; i < len; i++) {
+        switch (toupper(seq[i])) {
+            case 'T':
+            case 'A':
+            case 'G':
+            case 'C':
+            case 'U':
+            case 'N':
+                cnt++;
+                break;
+        }
+    }
+    const float nuclDNAFraction = static_cast<float>(cnt) / static_cast<float>(len);
+    return nuclDNAFraction > 0.9;
+}
+
 enum DataFileType { SEQUENCE_DATA, HEADER_DATA, HEADER_OFFSETS, DATA_FILE_TYPE_COUNT };
 static const char *const dataFileSuffixes[DATA_FILE_TYPE_COUNT] = {".", "_h.", "_h.index."};
 static const char *const dataFileWritePhases[DATA_FILE_TYPE_COUNT] = {"writing the sequence windows", "writing the header windows", "writing the header offset windows"};
@@ -688,7 +706,7 @@ static void flushBufferToExchange(char *buffer, size_t bufferPos, char *sortedBu
     FileUtil::pwriteAll(fileno(exchangeFile), exchangeFileName.c_str(), buffer + sequenceSize, compressedPos - sequenceSize, offset);
 }
 
-static int createdbLinfinity(Parameters &par, const std::vector<std::string> &filenames, const std::string &dataFile) {
+static int createdbLinfinity(Parameters &par, const std::vector<std::string> &filenames, const std::string &dataFile, int dbType) {
     std::string planPrefix = dataFile + ".splitplan.";
     if (MMseqsNode::isMaster()) {
         std::vector<size_t> fileSizes(filenames.size());
@@ -706,6 +724,24 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
             }
             fileSizes[i] = sb.st_size;
             totalSize += fileSizes[i];
+        }
+
+        if (dbType == -1) {
+            // check for the first 10 sequences if they are nucleotide sequences
+            size_t sampleCount = 0;
+            size_t isNuclCnt = 0;
+            for (size_t i = 0; i < filenames.size() && sampleCount < 10; i++) {
+                KSeqWrapper *kseq = KSeqFactory(filenames[i].c_str());
+                for (; sampleCount < 10 && kseq->ReadEntry(); sampleCount++) {
+                    isNuclCnt += isNucleotideSequence(kseq->entry.sequence.s, kseq->entry.sequence.l);
+                }
+                delete kseq;
+            }
+            if (isNuclCnt == sampleCount) {
+                dbType = Parameters::DBTYPE_NUCLEOTIDES;
+            } else {
+                dbType = Parameters::DBTYPE_AMINO_ACIDS;
+            }
         }
 
         size_t splitSize = std::max((size_t) 1, totalSize / (MMseqsNode::count * par.threads));
@@ -768,7 +804,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         }
 
         for (unsigned int node = 0; node < MMseqsNode::count; node++) {
-            std::string planData;
+            std::string planData = SSTR(dbType) + "\n";
             for (size_t i = nodeInputSplitOffsets[node]; i < nodeInputSplitOffsets[node + 1]; i++) {
                 planData += SSTR(inputSplits[i].file) + "\t" + SSTR(inputSplits[i].start) + "\t" + SSTR(inputSplits[i].end) + "\n";
             }
@@ -781,8 +817,10 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     std::string planFile = planPrefix + SSTR(MMseqsNode::rank);
     std::string planText = MMseqsNode::waitForRunFile(planFile);
     char *planTextChar = (char *) planText.c_str();
+    dbType = Util::fast_atoi<int>(planTextChar);
+    planTextChar = Util::skipLine(planTextChar);
     std::vector<InputSplit> nodeInputSplits;
-    size_t currPos = 0;
+    size_t currPos = planTextChar - planText.c_str();
     const char *cols[3];
     while (currPos < planText.size()) {
         Util::getWordsOfLine(planTextChar, cols, 3);
@@ -1618,7 +1656,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         FileUtil::publishFile(dataFile + ".source", sourceData);
         int headerDbType = DBReader<DBKeyType>::setExtendedDbtype(Parameters::DBTYPE_GENERIC_DB, Parameters::DBTYPE_EXTENDED_LINFINITY);
         DBWriter::writeDbtypeFile((dataFile + "_h").c_str(), headerDbType, par.compressHeaders);
-        int dbType = DBReader<DBKeyType>::setExtendedDbtype(Parameters::DBTYPE_AMINO_ACIDS, Parameters::DBTYPE_EXTENDED_LINFINITY);
+        dbType = DBReader<DBKeyType>::setExtendedDbtype(dbType, Parameters::DBTYPE_EXTENDED_LINFINITY);
         DBWriter::writeDbtypeFile(dataFile.c_str(), dbType, false);
         Debug(Debug::INFO) << "Database type: " << Parameters::getDbTypeName(dbType) << "\n";
     }
@@ -1773,14 +1811,9 @@ int createdb(int argc, const char **argv, const Command& command) {
         par.identifierOffset = 0;
     }
 
-    if (par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH && par.dbType == 2 && MMseqsNode::isMaster()) {
-        Debug(Debug::WARNING) << "Nucleotide database cannot be combined with --createdb-mode " << par.createdbMode << "\n";
-        Debug(Debug::WARNING) << "We write an amino acid database instead\n";
-    }
-
     if(par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH) {
         delete subMat;
-        return createdbLinfinity(par, filenames, dataFile);
+        return createdbLinfinity(par, filenames, dataFile, dbType);
     }
 
     std::string hdrDataFile = dataFile + "_h";
@@ -1918,23 +1951,7 @@ int createdb(int argc, const char **argv, const Command& command) {
                 // check for the first 10 sequences if they are nucleotide sequences
                 if (sampleCount < 10 || (sampleCount % 100) == 0) {
                     if (sampleCount < testForNucSequence) {
-                        size_t cnt = 0;
-                        for (size_t i = 0; i < e.sequence.l; i++) {
-                            switch (toupper(e.sequence.s[i])) {
-                                case 'T':
-                                case 'A':
-                                case 'G':
-                                case 'C':
-                                case 'U':
-                                case 'N':
-                                    cnt++;
-                                    break;
-                            }
-                        }
-                        const float nuclDNAFraction = static_cast<float>(cnt) / static_cast<float>(e.sequence.l);
-                        if (nuclDNAFraction > 0.9) {
-                            isNuclCnt += true;
-                        }
+                        isNuclCnt += isNucleotideSequence(e.sequence.s, e.sequence.l);
                     }
                     sampleCount++;
                 }
