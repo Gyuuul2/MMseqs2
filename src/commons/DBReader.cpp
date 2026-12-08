@@ -33,7 +33,7 @@ DBReader<T>::DBReader(const char* dataFileName_, const char* indexFileName_, int
 threads(threads), dataMode(dataMode), dataFileName(strdup(dataFileName_)),
         indexFileName(strdup(indexFileName_)), size(0), dataFiles(NULL), dataSizeOffset(NULL), dataFileCnt(0),
         totalDataSize(0), dataSize(0), lastKey(T()), closed(1), dbtype(Parameters::DBTYPE_GENERIC_DB),
-        compressedBuffers(NULL), compressedBufferSizes(NULL), indexSize(0), index(NULL), id2local(NULL), local2id(NULL),
+        compressedBuffers(NULL), compressedBufferSizes(NULL), indexSize(0), index(NULL), indexFirst(0), id2local(NULL), local2id(NULL),
         index2dbfile(NULL), idRangeShift(0), hasBinaryIndex(false), batchReader(NULL), loadedBuffer(), prefetchBuffer(), readStepKeyEnd(0), readStepSize(0),
         blockCacheSize(0), cachedBlockSize(0), localBlockCacheSize(0), cachedLocalBlockSize(0), localCopyNames(NULL),
         dataMapped(false), accessType(0), externalData(false), didMlock(false)
@@ -44,7 +44,7 @@ DBReader<T>::DBReader(DBReader<T>::Index *index, size_t size, size_t dataSize, T
         int dbType, size_t maxSeqLen, int threads) :
         threads(threads), dataMode(USE_INDEX), dataFileName(NULL), indexFileName(NULL),
         size(size), dataFiles(NULL), dataSizeOffset(NULL), dataFileCnt(0), totalDataSize(0), dataSize(dataSize), lastKey(lastKey),
-        maxSeqLen(maxSeqLen), closed(1), dbtype(dbType), compressedBuffers(NULL), compressedBufferSizes(NULL), indexSize(size), index(index), sortedByOffset(true),
+        maxSeqLen(maxSeqLen), closed(1), dbtype(dbType), compressedBuffers(NULL), compressedBufferSizes(NULL), indexSize(size), index(index), indexFirst(0), sortedByOffset(true),
         id2local(NULL), local2id(NULL), index2dbfile(NULL), idRangeShift(0), hasBinaryIndex(false), batchReader(NULL), loadedBuffer(), prefetchBuffer(),
         readStepKeyEnd(0), readStepSize(0), blockCacheSize(0), cachedBlockSize(0), localBlockCacheSize(0), cachedLocalBlockSize(0), localCopyNames(NULL),
         dataMapped(false), accessType(NOSORT), externalData(true), didMlock(false)
@@ -254,6 +254,35 @@ template <typename T> bool DBReader<T>::open(int accessType){
         entryOffsetsFileNames.push_back(indexFileName);
         fileSizes.push_back(dataSize);
         fileSizes.push_back(indexFileSize);
+    } else if (externalData == false && (dataMode & USE_LAZY_INDEX)) {
+        MemoryMapped indexData;
+        char *indexDataChar = mapIndexData(indexData);
+        size_t indexDataSize = indexData.size();
+        // the sums of readIndex without an index array
+        size_t pageSize = Util::getPageSize();
+        size_t entryCount = 0;
+        size_t localDataSize = 0;
+        unsigned int localMaxSeqLen = 0;
+        DBKeyType localLastKey = 0;
+#pragma omp parallel num_threads(threads) reduction(+: entryCount, localDataSize) reduction(max: localMaxSeqLen, localLastKey)
+        {
+            std::vector<Index> records;
+#pragma omp for schedule(static)
+            for (size_t page = 0; page < indexDataSize; page += pageSize) {
+                readIndexLines(indexDataChar, page, std::min(indexDataSize, page + pageSize), records);
+                for (size_t i = 0; i < records.size(); i++) {
+                    entryCount++;
+                    localDataSize += records[i].length;
+                    localMaxSeqLen = std::max(static_cast<unsigned int>(records[i].length), localMaxSeqLen);
+                    localLastKey = std::max(localLastKey, indexIdToNum(&records[i].id));
+                }
+            }
+        }
+        size = entryCount;
+        dataSize = localDataSize;
+        maxSeqLen = localMaxSeqLen;
+        lastKey = localLastKey;
+        indexData.close();
     } else if (externalData == false) {
         MemoryMapped indexData(indexFileName, MemoryMapped::WholeFile, MemoryMapped::SequentialScan);
         if (!indexData.isValid()){
@@ -738,7 +767,7 @@ template <typename T> T DBReader<T>::getDbKey (size_t id){
         key += hasBinaryIndex ? loadedBuffer.keys[findLoadedEntryOffsetsPos(id)] : id;
         return key;
     }
-    return index[id].id;
+    return index[findLoadedIndexPos(id)].id;
 }
 
 template <typename T> size_t DBReader<T>::getLookupIdByKey(T dbKey) {
@@ -1210,6 +1239,16 @@ template <typename T> size_t DBReader<T>::getLoadBufferSize(size_t keyBegin, siz
     return planReadRequests(keyBegin, keyEnd, false, readRequests, entryOffsets, keys, compressedReadRequests, requestFirstKeys);
 }
 
+template <typename T> size_t DBReader<T>::getLoadBufferSize(const std::vector<DBKeyType> &keys) {
+    std::vector<BatchReader::ReadRequest> readRequests;
+    std::vector<size_t> requestFirstKeys;
+    return planKeyReadRequests(keys, readRequests, requestFirstKeys);
+}
+
+template <typename T> size_t DBReader<T>::getBufferSizeAfterLoad(const std::vector<DBKeyType> &keys) {
+    return std::max(loadedBuffer.allocatedSize, getLoadBufferSize(keys));
+}
+
 template <typename T> size_t DBReader<T>::planKeyReadRequests(const std::vector<DBKeyType> &keys, std::vector<BatchReader::ReadRequest> &readRequests, std::vector<size_t> &requestFirstKeys) {
     readRequests.clear();
     requestFirstKeys.clear();
@@ -1226,9 +1265,10 @@ template <typename T> size_t DBReader<T>::planKeyReadRequests(const std::vector<
         size_t begin;
         size_t end;
         if (index2dbfile == NULL) {
-            fileIdx = std::upper_bound(dataSizeOffset, dataSizeOffset + dataFileCnt, index[keys[i]].offset) - dataSizeOffset - 1;
-            begin = index[keys[i]].offset - dataSizeOffset[fileIdx];
-            end = begin + index[keys[i]].length;
+            const Index &entry = index[findLoadedIndexPos(keys[i])];
+            fileIdx = std::upper_bound(dataSizeOffset, dataSizeOffset + dataFileCnt, entry.offset) - dataSizeOffset - 1;
+            begin = entry.offset - dataSizeOffset[fileIdx];
+            end = begin + entry.length;
         } else {
             size_t range = findIdRange(keys[i]);
             fileIdx = index2dbfile[range];
@@ -1642,9 +1682,10 @@ template <typename T> char* DBReader<T>::getDataFromLoadedBuffer(size_t key, Loa
         size_t fileOffset;
         size_t length;
         if (index2dbfile == NULL) {
-            fileIdx = std::upper_bound(dataSizeOffset, dataSizeOffset + dataFileCnt, index[key].offset) - dataSizeOffset - 1;
-            fileOffset = index[key].offset - dataSizeOffset[fileIdx];
-            length = index[key].length;
+            const Index &entry = index[findLoadedIndexPos(key)];
+            fileIdx = std::upper_bound(dataSizeOffset, dataSizeOffset + dataFileCnt, entry.offset) - dataSizeOffset - 1;
+            fileOffset = entry.offset - dataSizeOffset[fileIdx];
+            length = entry.length;
         } else {
             size_t &range = cursor.range;
             if (range >= indexSize || key < indexIdToNum(&index[range].id) || (range + 1 < indexSize && indexIdToNum(&index[range + 1].id) <= key)) {
@@ -1752,6 +1793,110 @@ bool DBReader<T>::readIndex(char *data, size_t indexDataSize, Index *index, size
     maxSeqLen = localMaxSeqLen;
     lastKey = localLastKey;
     return isSortedById;
+}
+
+template <typename T> void DBReader<T>::loadIndex() {
+    MemoryMapped indexData;
+    char *indexDataChar = mapIndexData(indexData);
+    size_t indexDataSize = indexData.size();
+    indexSize = size;
+    index = new(std::nothrow) Index[indexSize];
+    Util::checkAllocation(index, "Cannot allocate index memory in DBReader");
+    incrementMemory(sizeof(Index) * indexSize);
+
+    bool isSortedById = readIndex(indexDataChar, indexDataSize, index, dataSize);
+
+    // sortIndex also handles access modes that don't require sorting
+    sortIndex(isSortedById);
+
+    size_t prevOffset = 0; // makes 0 or empty string
+    sortedByOffset = true;
+    for (size_t i = 0; i < size; i++) {
+        sortedByOffset = sortedByOffset && index[i].offset >= prevOffset;
+        prevOffset = index[i].offset;
+    }
+    indexData.close();
+}
+
+template <typename T> void DBReader<T>::loadIndex(int fd, const std::string &fileName, size_t first, size_t end) {
+    if (end - first != indexSize) {
+        delete[] index;
+        decrementMemory(sizeof(Index) * indexSize);
+        index = new(std::nothrow) Index[end - first];
+        Util::checkAllocation(index, "Cannot allocate index memory in DBReader");
+        incrementMemory(sizeof(Index) * (end - first));
+    }
+    FileUtil::preadAll(fd, fileName.c_str(), (char *) index, (end - first) * sizeof(Index), first * sizeof(Index));
+    indexFirst = first;
+    indexSize = end - first;
+    indexIds.clear();
+}
+
+template <typename T> void DBReader<T>::loadIndex(int fd, const std::string &fileName, const std::vector<DBKeyType> &ids) {
+    // a subset of the loaded ids keeps its entries
+    if (indexIds.empty() == false && std::includes(indexIds.begin(), indexIds.end(), ids.begin(), ids.end())) {
+        Index *subset = new(std::nothrow) Index[ids.size()];
+        Util::checkAllocation(subset, "Cannot allocate index memory in DBReader");
+        for (size_t i = 0, pos = 0; i < ids.size(); i++, pos++) {
+            while (indexIds[pos] != ids[i]) {
+                pos++;
+            }
+            subset[i] = index[pos];
+        }
+        delete[] index;
+        index = subset;
+        decrementMemory(sizeof(Index) * (indexSize - ids.size()));
+        indexSize = ids.size();
+        indexIds = ids;
+        return;
+    }
+    if (ids.size() != indexSize) {
+        delete[] index;
+        decrementMemory(sizeof(Index) * indexSize);
+        index = new(std::nothrow) Index[ids.size()];
+        Util::checkAllocation(index, "Cannot allocate index memory in DBReader");
+        incrementMemory(sizeof(Index) * ids.size());
+    }
+    indexFirst = 0;
+    indexSize = ids.size();
+    indexIds = ids;
+    // consecutive ids are read in one request
+    std::vector<BatchReader::ReadRequest> readRequests;
+    for (size_t i = 0; i < ids.size(); i++) {
+        if (i > 0 && ids[i] == ids[i - 1] + 1) {
+            readRequests.back().bytesToRead += sizeof(Index);
+            readRequests.back().minBytesToRead = readRequests.back().bytesToRead;
+            continue;
+        }
+        BatchReader::ReadRequest request = { fd, fileName.c_str(), (char *) (index + i), ids[i] * sizeof(Index), sizeof(Index), sizeof(Index) };
+        readRequests.push_back(request);
+    }
+    batchReader->readSync(readRequests);
+}
+
+template <typename T> char *DBReader<T>::mapIndexData(MemoryMapped &indexData) {
+    if (indexData.open(indexFileName, MemoryMapped::WholeFile, MemoryMapped::SequentialScan) == false) {
+        Debug(Debug::ERROR) << "Cannot open index file " << indexFileName << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    return (char *) indexData.getData();
+}
+
+template <typename T> void DBReader<T>::readIndexLines(char *data, size_t begin, size_t end, std::vector<Index> &records) {
+    records.clear();
+    char *line = data + begin;
+    while (line > data && line[-1] != '\n') {
+        line--;
+    }
+    const char *cols[3];
+    for (char *lineEnd; (lineEnd = (char *) memchr(line, '\n', (data + end) - line)) != NULL; line = lineEnd + 1) {
+        Util::getWordsOfLine(line, cols, 3);
+        Index record;
+        readIndexId(&record.id, line, cols);
+        record.offset = Util::fast_atoi<size_t>(cols[1]);
+        record.length = Util::fast_atoi<size_t>(cols[2]);
+        records.push_back(record);
+    }
 }
 
 template<typename T> T DBReader<T>::getLastKey() {

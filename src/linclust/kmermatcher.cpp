@@ -2941,7 +2941,6 @@ void mergeKmerFilesAndOutput(DBWriter &dbw,
             continue;
         }
 
-        FILE **files       = new FILE *[fileCnt];
         T **entries        = new T *[fileCnt];
         size_t *entrySizes = new size_t[fileCnt];
         size_t *offsetPos  = new size_t[fileCnt];
@@ -2949,17 +2948,21 @@ void mergeKmerFilesAndOutput(DBWriter &dbw,
         DBKeyType *repSeqIds = new DBKeyType[fileCnt];
 
         for (size_t file = 0; file < threadedFiles[threadIdx].size(); file++) {
-            files[file] = FileUtil::openFileOrDie(threadedFiles[threadIdx][file].c_str(), "r", true);
+            FILE *dataFile = FileUtil::openFileOrDie(threadedFiles[threadIdx][file].c_str(), "r", true);
             size_t dataSize = 0;
             struct stat sb;
 
-            if (fstat(fileno(files[file]), &sb) == 0 && sb.st_size > 0) {
-                entries[file] = (T *)FileUtil::mmapFile(files[file], &dataSize);
+            if (fstat(fileno(dataFile), &sb) == 0 && sb.st_size > 0) {
+                entries[file] = (T *)FileUtil::mmapFile(dataFile, &dataSize);
                 Util::madviseLogged(entries[file], dataSize, POSIX_MADV_SEQUENTIAL,
                                     threadedFiles[threadIdx][file].c_str());
             } else {
                 entries[file] = nullptr;
                 dataSize = 0;
+            }
+            if (fclose(dataFile) != 0) {
+                Debug(Debug::ERROR) << "Cannot close file " << threadedFiles[threadIdx][file] << "\n";
+                EXIT(EXIT_FAILURE);
             }
 
             dataSizes[file]  = dataSize;
@@ -3067,10 +3070,6 @@ void mergeKmerFilesAndOutput(DBWriter &dbw,
         }
 
         for (size_t file = 0; file < threadedFiles[threadIdx].size(); file++) {
-            if (fclose(files[file]) != 0) {
-                Debug(Debug::ERROR) << "Cannot close file " << threadedFiles[threadIdx][file] << "\n";
-                EXIT(EXIT_FAILURE);
-            }
             if (dataSizes[file] > 0 && munmap((void *)entries[file], dataSizes[file]) < 0) {
                 Debug(Debug::ERROR) << "Failed to munmap memory dataSize=" << dataSizes[file] << "\n";
                 EXIT(EXIT_FAILURE);
@@ -3082,7 +3081,6 @@ void mergeKmerFilesAndOutput(DBWriter &dbw,
         delete[] entries;
         delete[] entrySizes;
         delete[] repSeqIds;
-        delete[] files;
     }
 
     for (int tid = 0; tid < numThreads; ++tid) {

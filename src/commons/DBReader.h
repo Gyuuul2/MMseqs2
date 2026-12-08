@@ -55,6 +55,8 @@ struct DBFiles {
     };
 };
 
+class MemoryMapped;
+
 template <typename T>
 class DBReader : public MemoryTracker {
 public:
@@ -279,6 +281,25 @@ public:
         }
     }
 
+    // getSeqLen and getEntryLen of an index that loadIndex may have read in windows
+    size_t getSeqLenFromLoadedIndex(size_t id) {
+        if (indexFirst == 0 && indexSize == size) {
+            return getSeqLen(id);
+        }
+        size_t length = index[findLoadedIndexPos(id)].length;
+        if (Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_HMM_PROFILE)) {
+            return (std::max(length, (size_t) 1) - 1) / Sequence::PROFILE_READIN_SIZE;
+        }
+        return std::max(length, (size_t) 2) - 2;
+    }
+
+    size_t getEntryLenFromLoadedIndex(size_t id) {
+        if (indexFirst == 0 && indexSize == size) {
+            return getEntryLen(id);
+        }
+        return index[findLoadedIndexPos(id)].length;
+    }
+
     size_t maxCount(char c);
 
     void remapData();
@@ -305,6 +326,8 @@ public:
     void setLocalBlock(size_t block);
     void setLocalBlockCacheSize(size_t cacheSize) { localBlockCacheSize = cacheSize; }
     size_t getLoadBufferSize(size_t keyBegin, size_t keyEnd);
+    size_t getLoadBufferSize(const std::vector<DBKeyType> &keys);
+    size_t getBufferSizeAfterLoad(const std::vector<DBKeyType> &keys);
     // the names outlive the reads
     void setLocalCopyFiles(const std::vector<int> &fds, const std::vector<std::string> *names) { localCopyFds = fds; localCopyNames = names; }
     // 0 or the errno of the failed write
@@ -385,6 +408,8 @@ public:
     static const unsigned int USE_LINFINITY  = 128;
     // one data file in S3 (--s3-tmp), its index is a file
     static const unsigned int USE_S3         = 256;
+    // open() only counts the index, loadIndex() reads it
+    static const unsigned int USE_LAZY_INDEX = 512;
 
 
     // compressed
@@ -426,6 +451,14 @@ public:
     char *mmapData(FILE *file, size_t *dataSize);
 
     bool readIndex(char *data, size_t indexDataSize, Index *index, size_t & dataSize);
+
+    // USE_LAZY_INDEX: the whole index, the records [first, end) of fd or the records of sorted ids
+    void loadIndex();
+    void loadIndex(int fd, const std::string &fileName, size_t first, size_t end);
+    void loadIndex(int fd, const std::string &fileName, const std::vector<DBKeyType> &ids);
+    char *mapIndexData(MemoryMapped &indexData);
+    // the lines that end in [begin, end) of the index data
+    void readIndexLines(char *data, size_t begin, size_t end, std::vector<Index> &records);
 
     void readLookup(char *data, size_t dataSize, LookupEntry *lookup);
 
@@ -602,6 +635,14 @@ public:
 private:
     void checkClosed() const;
     size_t findLoadedEntryOffsetsPos(size_t id);
+    size_t findLoadedIndexPos(size_t id) {
+        size_t pos = indexIds.empty() ? id - indexFirst : std::lower_bound(indexIds.begin(), indexIds.end(), id) - indexIds.begin();
+        if (pos >= indexSize || (indexIds.empty() == false && indexIds[pos] != id)) {
+            Debug(Debug::ERROR) << "Cannot read id " << id << " outside of the " << indexSize << " loaded index entries\n";
+            EXIT(EXIT_FAILURE);
+        }
+        return pos;
+    }
     size_t findEntryByIndexColumn(size_t column, size_t value);
     size_t planReadRequests(size_t keyBegin, size_t keyEnd, bool isReadingOffsets, std::vector<BatchReader::ReadRequest> &readRequests,
                             std::vector<size_t> &entryOffsets, std::vector<size_t> &keys,
@@ -650,6 +691,9 @@ private:
 
     size_t indexSize;
     Index * index;
+    // id of index[0], or the ids of index[] if they were loaded by id
+    size_t indexFirst;
+    std::vector<DBKeyType> indexIds;
     size_t lookupSize;
     LookupEntry * lookup;
     size_t sourceSize;
