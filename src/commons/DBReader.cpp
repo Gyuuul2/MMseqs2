@@ -850,7 +850,8 @@ char* DBReader<DBKeyType>::serialize(const DBReader<DBKeyType> &idx) {
     p += sizeof(DBKeyType);
     memcpy(p, &idx.dbtype, sizeof(int));
     p += sizeof(int);
-    memcpy(p, &idx.maxSeqLen, sizeof(unsigned int));
+    unsigned int maxSeqLen = idx.maxSeqLen;
+    memcpy(p, &maxSeqLen, sizeof(unsigned int));
     p += sizeof(unsigned int);
     memcpy(p, idx.index, idx.size * sizeof(DBReader<DBKeyType>::Index));
     p += idx.size * sizeof(DBReader<DBKeyType>::Index);
