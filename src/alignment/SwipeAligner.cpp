@@ -1470,20 +1470,20 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
                     for (int d = 0; d < codesPerLane; d++) {
                         cell(kb + c + d, scores[c + d], masked, d == 0);
                     }
-                    traceRow[(kb + c) / codesPerLane] = codes;
+                    simdi_stream(traceRow + (kb + c) / codesPerLane, codes);
                 }
             } else {
                 for (int k = kb; k < width; k++) {
                     cell(k, scores[k - kb], true, k % codesPerLane == 0);
                     if (k % codesPerLane == codesPerLane - 1) {
-                        traceRow[k / codesPerLane] = codes;
+                        simdi_stream(traceRow + k / codesPerLane, codes);
                     }
                 }
                 for (int k = width; k % codesPerLane != 0; k++) {
                     codes = V::shiftCodes(codes);
                 }
                 if (width % codesPerLane != 0) {
-                    traceRow[width / codesPerLane] = codes;
+                    simdi_stream(traceRow + width / codesPerLane, codes);
                 }
             }
             if (simd_any(simdi_and(vLive, vActive))) {
