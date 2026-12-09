@@ -443,11 +443,10 @@ public:
 
     static size_t computeMemory(size_t limit);
 
-    // waits until bytes fit under memoryLimit or nothing else is reserved
     static void reserveMemory(size_t bytes, size_t memoryLimit);
     static void releaseMemory(size_t bytes);
 
-    // seed members are evenly spaced ranks of compare, moved to the front of members
+    // evenly spaced seed members go to the front
     template <typename T, typename Compare>
     static size_t pickSeedMembers(std::vector<T> &members, size_t membersPerCluster, Compare compare) {
         size_t memberCount = std::min(members.size(), membersPerCluster);

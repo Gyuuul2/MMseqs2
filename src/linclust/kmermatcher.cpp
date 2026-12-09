@@ -36,7 +36,7 @@
 #endif
 
 static float diagCovScale = 0.0f;
-// without diagonals and in linfinity, a nucleotide k-mer and its reverse complement are one k-mer with a strand
+// nucleotide: a k-mer and its reverse complement share one record
 static bool strandlessKmers = false;
 
 BaseMatrix *adjSubMat = NULL;
@@ -62,7 +62,7 @@ std::vector<int> sequenceCopyFds;
 int sequenceCopyError = 0;
 
 std::vector<SeedMember> seedMembers;
-// sequences of the standard seed members
+// seed member sequences (not linfinity)
 static std::vector<char> seedMemberData;
 
 // --kmer-score-mode 1: higher self score first, hash breaks ties
@@ -142,7 +142,7 @@ static void flushKmerBuffer(KmerPositionType *kmerArray,
     }
 }
 
-// rewrite the staged record in place
+// pack the buffered record in place
 template <typename T, bool includeAdjacency, typename L>
 static void encodeKmerPosition(KmerPosition<T, includeAdjacency, L> *, KmerPosition<T, includeAdjacency, L> *, size_t, bool, size_t, unsigned int) {
 }
@@ -223,7 +223,7 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
     }
 
     Debug::Progress progress(readChunkOffsets.back() - readChunkOffsets.front());
-    // k-mers of a sequence above the thread share of the memory limit are freed after it
+    // shrink oversized k-mer buffers after each sequence
     size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
     size_t threadMemory = memoryLimit / par.threads;
 #pragma omp parallel num_threads(par.threads)
@@ -254,9 +254,9 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
         std::vector<unsigned char> revSequence;
         size_t alphabetSize = subMat->alphabetSize - 1;
         size_t kmerIdxRange = idxer.powers[par.kmerSize - 1] * alphabetSize;
-        bool kmerWindowIsNumSequence = (TYPE == Parameters::DBTYPE_AMINO_ACIDS) && seq.getEffectiveKmerSize() == static_cast<unsigned int>(par.kmerSize);
+        bool contiguousKmer = (TYPE == Parameters::DBTYPE_AMINO_ACIDS) && seq.getEffectiveKmerSize() == static_cast<unsigned int>(par.kmerSize);
         // spaced k-mers: roll each block of adjacent pattern positions once
-        bool hasSpacedBlocks = (TYPE == Parameters::DBTYPE_AMINO_ACIDS) && kmerWindowIsNumSequence == false && seq.getKmerSize() == static_cast<unsigned int>(par.kmerSize);
+        bool hasSpacedBlocks = (TYPE == Parameters::DBTYPE_AMINO_ACIDS) && contiguousKmer == false && seq.getKmerSize() == static_cast<unsigned int>(par.kmerSize);
         std::vector<unsigned int> blockStarts;
         std::vector<unsigned int> blockLengths;
         std::vector<size_t> blockWeights;
@@ -339,7 +339,7 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                 const T memberPos = static_cast<T>(-1);
 
                 size_t seqHash =  SIZE_T_MAX;
-                // seed members: the strand to their rep is not known
+                // the strand of a seed member is unknown
                 unsigned int seqStrands = isStrandless ? (FORWARD_STRAND | REVERSE_STRAND) : 0;
                 if(hashWholeSequence){
                     seqHash = Util::hash(seq.numSequence, seq.L);
@@ -356,7 +356,7 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                             seqStrands = (revSeqHash < seqHash) ? REVERSE_STRAND : FORWARD_STRAND;
                         }
                         seqHash = (revSeqHash < seqHash || isStrandless) ? std::min(revSeqHash, seqHash) : BIT_SET(seqHash, 63);
-                        // linfinity: no strand bit, and the top bits cut the hash ranges
+                        // linfinity: the top bits pick the hash range
                         if (isLinfinity) {
                             seqHash = hashUInt64(BIT_CLEAR(seqHash, 63), par.hashShift);
                         }
@@ -386,7 +386,7 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                     Util::checkAllocation(newKmers, "Can not reallocate kmers memory in fillKmerPositionArray");
                     kmers = newKmers;
                 }
-                if (kmerWindowIsNumSequence && seq.L >= par.kmerSize) {
+                if (contiguousKmer && seq.L >= par.kmerSize) {
                     const unsigned char *numSequence = seq.numSequence;
                     int lastPos = seq.L - par.kmerSize;
                     size_t kmerIdx = idxer.int2index(numSequence, lastPos, seq.L);
@@ -453,7 +453,7 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                         seqKmerCount++;
                     }
                 }
-                while (kmerWindowIsNumSequence == false && hasSpacedBlocks == false && seq.hasNextKmer()) {
+                while (contiguousKmer == false && hasSpacedBlocks == false && seq.hasNextKmer()) {
                     unsigned char *kmer = (unsigned char*) seq.nextKmer();
                     if(seq.kmerContainsX()){
                         continue;
@@ -1153,7 +1153,7 @@ static void sortSeqPairsByRepSequence(PackedSeqPair<T, Upper> *writeSeqPair, siz
     SORT_PARALLEL(writeSeqPair, writeSeqPair + pairCount);
 }
 
-// first rep key of each thread so that the threads get the same amount of sequence data
+// first rep key of each thread, balanced by sequence data
 static std::vector<size_t> getThreadKeyOffsets(DBReader<DBKeyType> &seqDbr, int threads) {
     std::vector<size_t> threadKeyOffsets(threads, static_cast<size_t>(seqDbr.getLastKey()) + 1);
     threadKeyOffsets[0] = 0;
@@ -1272,7 +1272,7 @@ SeqPairType *doComputation(
     Parameters &par, BaseMatrix *subMat, unsigned char *countTable,
     KmerPositionType *countTableKmerArray = NULL, size_t countTableKmers = 0, size_t countTableEndRange = 0) {
 
-    // SetupCountTable reuses the k-mers collected by the Main fill
+    // reuse the k-mers of the main fill
     KmerPositionType *hashSeqPair = countTableKmerArray;
 
     SeqPairType *writeSeqPair = NULL;
@@ -1559,7 +1559,7 @@ static size_t assignGroupWithoutDiagonal(KmerPositionType *hashSeqPair, int maxR
     return writePos;
 }
 
-// repeated members count as score, nucleotide targets carry the strand mask of their group
+// repeated targets add to the score
 template <int TYPE, typename KmerPositionType>
 static size_t getTargetIdsWithoutDiagonal(const KmerPositionType *hashSeqPair, size_t kmerCount, const KmerGroupRepSeq *groupRepSeqs, size_t repSeqStart, size_t repSeqLimit,
                                           int covMode, float covThr, std::vector<size_t> &targetIds) {
@@ -1610,7 +1610,7 @@ static size_t getTargetIdsWithoutDiagonal(const KmerPositionType *hashSeqPair, s
     return repSeqEnd;
 }
 
-// a hit per strand of the mask, forward first, reverse hits have a negative prefScore
+// one hit per strand, reverse hits with a negative score
 static void appendStrandHits(std::string &prefResultsOutString, hit_t &h, int score, unsigned int strandMask) {
     char buffer[100];
     if (strandMask & FORWARD_STRAND) {
@@ -1673,7 +1673,7 @@ static void writeKmerMatcherResultWithoutDiagonal(DBWriter &dbw, const KmerPosit
     }
 }
 
-// scores above UCHAR_MAX continue in the next entry, nucleotide entries carry the strand mask
+// scores above UCHAR_MAX continue in the next entry
 template <int TYPE, typename T, typename KmerPositionType>
 static void writeKmersToDiskWithoutDiagonal(std::string tmpFile, const KmerPositionType *hashSeqPair, size_t kmerCount, const KmerGroupRepSeq *groupRepSeqs,
                                             int covMode, float covThr, int numThreads, const std::vector<size_t> &threadQueryOffsets) {
@@ -1940,7 +1940,7 @@ std::vector<std::pair<size_t, size_t>> setupCountTable(
     return hashRanges;
 }
 
-// isStrandMask: nucleotide hits without diagonal carry a strand mask
+// isStrandMask: nucleotide hits without k-mer diagonals
 template <typename T, bool includeAdjacency>
 static void mergeKmerSplitFiles(Parameters &par, DBReader<DBKeyType> &seqDbr, DBWriter &dbw, const std::vector<std::string> &splitFiles, std::vector<char> &repSequence, int maxIter,
                                 bool isStrandMask) {
@@ -2045,7 +2045,7 @@ static void kmermatcherWithoutDiagonalInner(Parameters &par, DBReader<DBKeyType>
 
     std::vector<char> repSequence(seqDbr.getLastKey()+1);
     std::fill(repSequence.begin(), repSequence.end(), false);
-    // a nucleotide target is written once per strand of its mask
+    // one nucleotide hit per strand
     DBWriter dbw(par.db2.c_str(), par.db2Index.c_str(), par.threads, par.compressed,
                  (Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)) ? Parameters::DBTYPE_PREFILTER_REV_RES : Parameters::DBTYPE_PREFILTER_RES);
     dbw.open();
@@ -2154,7 +2154,7 @@ static void kmermatcherWithDiagonalInner(Parameters &par, DBReader<DBKeyType> &s
             par, subMat, seqDbr, hashDist,
             countTableSplits, countTableKmersPerSplit, countTableTotalKmers
         );
-        // collect the count table k-mers in the first Main fill
+        // collect count table k-mers in the first fill
         if (countTableHashRanges.empty() == false && countTableSplits == 1
             && countTableKmersPerSplit * sizeof(KmerPositionType) <= totalKmersPerSplit * sizeof(SeqPairType)) {
             countTableKmers = countTableKmersPerSplit;
@@ -2347,7 +2347,7 @@ int kmermatcherInner(Parameters& par, DBReader<DBKeyType>& seqDbr) {
     size_t seedMemberMemory = seedMembers.capacity() * sizeof(SeedMember) + seedMemberData.capacity();
     if (seedMemberMemory >= memoryLimit) {
         Debug(Debug::ERROR) << "Not enough memory to run the kmermatcher. Memory limit: " << memoryLimit
-                            << " bytes, the seed member array needs: " << seedMemberMemory << " bytes.\n"
+                            << " bytes, the cluster members adding k-mers need: " << seedMemberMemory << " bytes.\n"
                             << "Raise --split-memory-limit.\n";
         EXIT(EXIT_FAILURE);
     }
@@ -2455,7 +2455,7 @@ static DBReader<DBKeyType> *openReaderWithMappedIndex(Parameters &par, MemoryMap
 
     const size_t stageEntries = 1024 * 1024;
     DBReader<DBKeyType>::Index *stage = new(std::nothrow) DBReader<DBKeyType>::Index[stageEntries];
-    Util::checkAllocation(stage, "Can not allocate index staging buffer in kmermatcher");
+    Util::checkAllocation(stage, "Can not allocate stage memory in openReaderWithMappedIndex");
 
     const char *cols[3];
     size_t prevOffset = 0;
@@ -2484,7 +2484,7 @@ static DBReader<DBKeyType> *openReaderWithMappedIndex(Parameters &par, MemoryMap
         }
         if (fwrite(stage, sizeof(DBReader<DBKeyType>::Index), chunk, out) != chunk) {
             Debug(Debug::ERROR) << "Cannot write binary index " << binIndex
-                                << ", the file system is probably full\n";
+                                << ". Please check the free disk space\n";
             EXIT(EXIT_FAILURE);
         }
         written += chunk;
@@ -2555,7 +2555,7 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
         && par.seqIdThr < 0.5) {
         par.alphabetSize = 11;
     }
-    Debug(Debug::INFO) << "k-mer length " << par.kmerSize
+    Debug(Debug::INFO) << "K-mer length " << par.kmerSize
                        << ", alphabet size " << ((Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES))
                                                  ? par.alphabetSize.values.nucleotide()
                                                  : par.alphabetSize.values.aminoacid())
@@ -2564,7 +2564,7 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
         std::vector<MMseqsParameter *> *params = command.params;
         par.printParameters(command.cmd, argc, argv, *params);
         if (par.s3Tmp.empty() == false) {
-            Debug(Debug::WARNING) << "--s3-tmp is only used with linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";
+            Debug(Debug::WARNING) << "--s3-tmp is ignored without a linfinity database (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";
         }
     }
     Debug(Debug::INFO) << "Database size: " << seqDbr.getSize() << " type: " << seqDbr.getDbTypeName() << "\n";
@@ -2614,7 +2614,7 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
         }
     } else if (par.linclustVersion != Parameters::LINCLUST_VERSION2
                || (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS) == false && Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES) == false)) {
-        // linclust version 1 and profiles always match k-mers on their diagonal
+        // linclust 1 and profiles need k-mer diagonals
         par.diagonalMode = Parameters::DIAGONAL_MODE_KMER;
     }
 
@@ -2631,7 +2631,7 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
         par.needWriteBuffer = false;
     }
 
-    // only without diagonals, seed member positions are meaningless
+    // seed members have no k-mer positions
     if (par.filterCluDBFile.empty() == false && withoutDiagonal && isLinfinity == false) {
         DBReader<DBKeyType> memberDbr(par.filterSeqDBFile.c_str(), (par.filterSeqDBFile + ".index").c_str(), par.threads,
                                       DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
@@ -2693,7 +2693,7 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
         }
         cluDbr.close();
 
-        // member order reads the sequences in file order, a window at a time
+        // read members in file order
         SORT_PARALLEL(seedMembers.begin(), seedMembers.end(), [](const SeedMember &first, const SeedMember &second) { return first.memberId < second.memberId; });
         size_t seedMemberDataSize = 0;
         for (size_t i = 0; i < seedMemberCount; i++) {
@@ -2711,7 +2711,7 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
             memberIds.clear();
             for (size_t windowSize = 0; windowEnd < seedMemberCount && windowSize < BatchReader::MAX_INFLIGHT_READ_SIZE; windowEnd++) {
                 memberIds.push_back(seedMembers[windowEnd].memberId);
-                // an entry reads at most two pages more than itself
+                // page alignment adds up to two pages per entry
                 windowSize += seedMembers[windowEnd].seqLen + 2 + 2 * Util::getPageSize();
             }
             memberDbr.loadData(memberIds);
@@ -2981,7 +2981,7 @@ void mergeKmerFilesAndOutput(DBWriter &dbw,
         char buffer[1024];
         bool hasRepSeq = (repSequence.size() > 0);
         DBKeyType currRepSeq = DB_KEY_INVALID;
-        // entries of one hit, the merge yields them in diagonal order
+        // entries of one hit in diagonal order
         std::vector<FileKmerPosition<posType>> hitEntries;
 
         const auto flushHit = [&]() {
@@ -3165,7 +3165,7 @@ void writeKmersToDisk(std::string tmpFile, KmerPositionType *hashSeqPair, size_t
                 int forward = 0;
                 int reverse = 0;
 
-                // one strand per entry, the merge adds up the strands of all splits
+                // one strand per entry, merged across splits
                 do {
                     diagonalScore += (diagonalScore == 0 || (lastTargetId == targetId && lastDiagonal == diagonal));
                     lastTargetId = hashSeqPair[kmerPos].getId();

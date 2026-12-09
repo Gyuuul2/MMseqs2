@@ -85,14 +85,14 @@ struct __attribute__((__packed__)) AdjacentData<false> {
     unsigned char get(int) const { return '\0'; }
 };
 
-// nucleotide records: strands of the sequence that hold the k-mer, pairs: strands of the rep the target aligns to
+// nucleotide strand bits
 static const unsigned int STRAND_BITS = 2;
 static const unsigned int FORWARD_STRAND = 1;
 static const unsigned int REVERSE_STRAND = 2;
-// linfinity nucleotide pairs with k-mer diagonals carry the diagonal above the strands, in at least 16 bits
+// minimum diagonal width of nucleotide pairs
 static const unsigned int DIAGONAL_BITS = 16;
 
-// a pair aligns forward if rep and member share a strand, reverse if they have opposite ones
+// forward on a shared strand, reverse on opposite ones
 static inline unsigned int getStrandMask(unsigned int repStrands, unsigned int memberStrands) {
     unsigned int oppositeStrands = ((memberStrands << 1) | (memberStrands >> 1)) & (FORWARD_STRAND | REVERSE_STRAND);
     return ((repStrands & memberStrands) ? FORWARD_STRAND : 0) | ((repStrands & oppositeStrands) ? REVERSE_STRAND : 0);
@@ -108,7 +108,7 @@ struct PackedKmerPosition {
     static unsigned int idShift;
     // 0 for amino acids
     static unsigned int strandBits;
-    // zero bits below a mixed k-mer index that the record leaves out
+    // low k-mer bits left out of the record
     static unsigned int kmerLowBits;
     static size_t unknownPos;
     static size_t maxSeqLen;
@@ -211,7 +211,7 @@ private:
 };
 
 // [ rep id | id | diagonal + 2^(bits of T - 1) ]
-// rep id is sign-extended, so the 0xFF end marker reads as SIZE_T_MAX
+// sign-extended rep id, the 0xFF end marker reads as SIZE_T_MAX
 template <typename T, typename Upper>
 struct __attribute__((__packed__)) PackedSeqPair {
     typedef typename std::make_unsigned<T>::type UnsignedT;
@@ -362,7 +362,7 @@ struct __attribute__((__packed__)) KmerPosition {
     }
 };
 
-// nucleotide k-mers without diagonal: bit 63 of the k-mer marks the forward strand, seed members have no position and both strands
+// bit 63 of the k-mer marks the forward strand
 template <typename T, bool includeAdjacency = false, typename L = T>
 struct __attribute__((__packed__)) KmerPositionRev : public KmerPosition<T, includeAdjacency, L> {
     size_t getKmer() const { return BIT_CLEAR(this->kmer, 63); }
@@ -405,7 +405,7 @@ struct __attribute__((__packed__)) KmerEntryRev {
     DBKeyType seqId;
     T diagonal;
     unsigned char score;
-    // diagonal path: 1 if reverse, without diagonal: the strand mask
+    // reverse flag or strand mask
     unsigned char rev;
     void setReverse(unsigned char rev){
         this->rev = rev;

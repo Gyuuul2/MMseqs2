@@ -22,7 +22,7 @@ public:
     void initQuery(Sequence* query);
     void setQuery(Sequence* query);
     const int16_t* getQueryCompBias();
-    // identities compare nucleotide codes, the letters may be IUPAC or lower case
+    // nucleotides compare codes, letters may be IUPAC
     static const char* getIdentityData(Sequence* sequence) {
         return Parameters::isEqualDbtype(sequence->getSeqType(), Parameters::DBTYPE_NUCLEOTIDES) ? reinterpret_cast<const char*>(sequence->numSequence) : sequence->getSeqData();
     }
@@ -45,13 +45,13 @@ public:
             bitScore(bitScore), qcov(qcov), tcov(tcov), eval(eval), alnLen(alnLen), qStart(qStart), tStart(tStart), qEnd(qEnd), tEnd(tEnd), diagonalLen(diagonalLen), score(score), diagonal(diagonal) {}
     } UngappedAln_res;
 
-    // an exact diagonal is aligned alone, otherwise every diagonal equal to it modulo 2^16 is tried
+    // without isExactDiagonal try all diagonals equal modulo 2^16
     BlockAligner::UngappedAln_res ungappedAlign(
         Sequence* target,
         int diagonal,
         bool isExactDiagonal = false
     );
-    // ungappedAlign of up to UNGAPPED_LANES targets on their diagonals, the targets in the SIMD lanes, query and target lengths summing to at most 65536
+    // up to UNGAPPED_LANES targets, query + target length <= 65536
     void ungappedAlignTargets(Sequence** targets, const int* diagonals, size_t count, UngappedAln_res* results, bool isExactDiagonal);
     static const int UNGAPPED_LANES = VECSIZE_INT * 4;
     // heuristic best ungapped diagonal (queryPos - dbPos)
@@ -118,7 +118,7 @@ public:
 
    
 private:
-    // buffers grow to the sequences, a pair above the thread share of the memory limit frees them again
+    // buffers above the thread share are freed after each pair
     size_t memoryLimit;
     size_t threadMemory;
     size_t queryCapacity;

@@ -84,7 +84,7 @@ std::vector<Command> baseCommands = {
                                                             {"clusterPrefix", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::flatfile },
                                                             {"tmpDir", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::directory }}},
         {"easy-lin8clust",       easylin8clust,        &par.easylin8clustworkflow, COMMAND_EASY,
-                "Fast linear time clustering of protein FASTA files on one or many nodes",
+                "Fast linear time clustering of FASTA files on one or many nodes",
                 "mmseqs easy-lin8clust examples/DB.fasta result tmp\n\n"
                 "# Many nodes inside an sbatch allocation, result and tmp shared by the nodes (srun steps do not inherit --cpus-per-task, so give -c)\n"
                 "mmseqs easy-lin8clust *.fasta result /shared/tmp --node-runner \"srun --kill-on-bad-exit=1 -N 4 --ntasks-per-node=1 -c 64\"\n\n"

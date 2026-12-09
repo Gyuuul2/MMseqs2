@@ -65,7 +65,7 @@ static std::vector<CURL *> freeHandles;
 static size_t handlesInUse = 0;
 static size_t cleanupHandlesInUse = 0;
 static size_t maxHandles = 1;
-// DeleteObjects and ListObjectsV2 wait on S3 and not on the CPU, so this many run at once whatever --threads is
+// cleanup requests wait on S3, not on the CPU
 static const size_t CLEANUP_CONNECTIONS = 32;
 static size_t maxHandlesInUse = 0;
 static std::mutex handleMutex;
@@ -78,7 +78,7 @@ struct Upload {
     std::vector<size_t> coveredBytes;
     std::vector<size_t> holeBytes;
     std::vector<char> isUploaded;
-    // -1 before the first write and after the PUT, segment 0 is in the staging file
+    // -1 before the first write and after the PUT, segment 0 is the staging file
     std::vector<int> segmentFds;
     std::vector<size_t> writtenEnds;
 };
@@ -135,7 +135,7 @@ static std::string md5Base64(const std::string &data) {
     return std::string((const char *) encoded, encodedSize);
 }
 
-// SigV4 with the headers sorted by name, which hold host, x-amz-date and x-amz-content-sha256
+// SigV4
 static std::string getAuthorization(const std::string &method, const std::string &path, const std::string &query, std::vector<std::pair<std::string, std::string> > headers,
                                     const Credentials &used) {
     SORT_SERIAL(headers.begin(), headers.end());
@@ -212,7 +212,7 @@ static std::string getJsonValue(const std::string &json, const std::string &name
     return (end == std::string::npos) ? "" : json.substr(begin + 1, end - begin - 1);
 }
 
-// the real path of the folder and the file name, which may not exist yet, without the leading /
+// real path without the leading /
 static std::string getObjectPath(const std::string &fileName) {
     std::string path = FileUtil::getRealPathFromSymLink(FileUtil::dirName(fileName) + "/.") + "/" + FileUtil::baseName(fileName);
     return path.substr(path.find_first_not_of('/'));
@@ -257,7 +257,7 @@ static long requestMetadata(const char *method, const std::string &path, const s
     return (code == CURLE_OK) ? status : 0;
 }
 
-// IMDSv2, called by init and by the one thread that renews the credentials
+// IMDSv2
 static bool getInstanceMetadata(const std::string &path, std::string &value) {
     for (int attempt = 0; attempt < 3; attempt++) {
         time_t now = time(NULL);
@@ -302,7 +302,7 @@ static bool loadInstanceCredentials(Credentials &loaded) {
     return true;
 }
 
-// one thread renews the role credentials from 15 min before they expire, at most every 10 s; the others go on with the current ones
+// one thread renews the role credentials
 static Credentials getCredentials(const Credentials *expired) {
     std::unique_lock<std::mutex> lock(credentialsMutex);
     time_t now = time(NULL);
@@ -324,7 +324,7 @@ static Credentials getCredentials(const Credentials *expired) {
     return credentials;
 }
 
-// cleanup requests have their own connections so they never wait behind data requests
+// cleanup requests have their own connections
 static CURL *acquireHandle(bool isCleanup) {
     std::unique_lock<std::mutex> lock(handleMutex);
     while (isCleanup ? cleanupHandlesInUse == CLEANUP_CONNECTIONS : handlesInUse == maxHandles) {
@@ -359,7 +359,7 @@ struct Request {
     const char *upload;
     int uploadFd;
     size_t uploadSize;
-    // the PUT bytes past it are holes, which may lie past the end of the file
+    // the PUT bytes past it are holes
     size_t uploadDataSize;
     std::string uploadName;
     char *download;
@@ -432,7 +432,7 @@ static std::string getObjectUri(const std::string &key) {
     return "s3://" + bucket + "/" + key;
 }
 
-// AWS SDK standard retries: full jitter, base 50 ms or 1 s for throttling, at most 20 s; a request ends after 1 hour of throttling, a cleanup request (mayFail) after 5 other failed attempts
+// AWS SDK standard retries with full jitter
 static long perform(const Request &request, std::string &body, bool mayFail) {
     const std::string path = uriEncode(isPathStyle ? "/" + bucket + (request.key.empty() ? "" : "/" + request.key) : "/" + request.key, false);
     const std::string url = endpoint + path + (request.query.empty() ? "" : "?" + request.query);
@@ -529,7 +529,7 @@ static long perform(const Request &request, std::string &body, bool mayFail) {
             body.swap(transfer.body);
             return status;
         }
-        // S3 answers SlowDown for minutes while it scales a prefix out, so throttling ends a request only after 1 hour without a break
+        // S3 may throttle for minutes while it scales a prefix
         bool isThrottled = baseMilliseconds > 50;
         attempts++;
         now = time(NULL);
@@ -596,7 +596,7 @@ void S3Client::init(const std::string &uri, const std::string &directory, int th
         Debug(Debug::ERROR) << "Cannot initialize libcurl\n";
         EXIT(EXIT_FAILURE);
     }
-    // with CURLOPT_NOSIGNAL a write to a connection S3 closed raises SIGPIPE, so let it fail and retry
+    // CURLOPT_NOSIGNAL does not block SIGPIPE
     signal(SIGPIPE, SIG_IGN);
     const char *accessKey = getenv("AWS_ACCESS_KEY_ID");
     const char *secretKey = getenv("AWS_SECRET_ACCESS_KEY");
@@ -642,7 +642,7 @@ void S3Client::init(const std::string &uri, const std::string &directory, int th
         endpoint = "https://" + host;
     }
     enabled = true;
-    // a wrong bucket, endpoint or right fails here and not hours later
+    // a wrong bucket, endpoint or permission fails now
     char hostName[256] = "";
     gethostname(hostName, sizeof(hostName) - 1);
     Request check("PUT", keyPrefix + "access_check/" + hostName + "." + SSTR(getpid()));
@@ -815,7 +815,7 @@ void S3Client::finishUpload(FILE *file) {
     }
     size_t segmentCount = (fileSize + SEGMENT_SIZE - 1) / SEGMENT_SIZE;
     resizeSegments(upload, segmentCount);
-    // the header and the size set with ftruncate are only in the staging file
+    // the header and size are only in the staging file
     upload.writtenEnds[0] = st.st_size;
     std::vector<size_t> segments;
     for (size_t segment = 0; segment < segmentCount; segment++) {
@@ -911,7 +911,7 @@ void S3Client::removeObjects(const std::vector<std::string> &keys) {
     }
 }
 
-// ListObjectsV2 in each of the 256 hash partitions of getSegmentKey
+// list each of the 256 hash partitions
 void S3Client::removeFiles(const std::string &fileNamePrefix) {
     const std::string objectPathPrefix = getObjectPath(fileNamePrefix);
     std::vector<std::vector<std::string> > keys(256);
@@ -978,7 +978,7 @@ void S3Client::startPhase(const std::string &nextPhase) {
 
 #else
 void S3Client::init(const std::string &, const std::string &, int) {
-    Debug(Debug::ERROR) << "MMseqs was not compiled with S3 support (libcurl, OpenSSL). Can not use --s3-tmp\n";
+    Debug(Debug::ERROR) << "Cannot use --s3-tmp: MMseqs was not compiled with S3 support (libcurl, OpenSSL)\n";
     EXIT(EXIT_FAILURE);
 }
 

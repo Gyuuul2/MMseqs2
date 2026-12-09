@@ -22,7 +22,7 @@ static const int DIAG_BYTE_SATURATED = 127 + DIAG_MIN_SCORE * DIAG_MAX_STEP;
 static const int DIAG_WORD_SATURATED = 32767 + DIAG_MIN_SCORE * DIAG_MAX_STEP;
 // ungappedAlignTargets: one target per 16 bit lane, up to two vectors at once
 static const int UNGAPPED_VECTOR_LANES = VECSIZE_INT * 2;
-// ungappedAlignDiagonal: one chunk of the diagonal per byte lane, 64 * 128 int8 scores fit a 16 bit sum
+// ungappedAlignDiagonal: 64 * 128 int8 scores fit a 16 bit sum
 static const int UNGAPPED_CHUNK_MAX = 64;
 
 BlockAligner::BlockAligner(
@@ -112,7 +112,7 @@ void BlockAligner::allocQuery(size_t length) {
     query = block_new_padded_aa(length, range.max);
     queryBias = block_new_pos_bias(length, range.max);
     queryRevNumSeq = new int8_t[length]();
-    // read as positional bias even when compBiasCorrection never fills them, so zero them
+    // zero, read even without compBiasCorrection
     queryCompBias = new int16_t[length]();
     queryCompBiasRev = new int16_t[length]();
     diagProfileWord = new int16_t[subMat->alphabetSize * (length + 4 * DIAG_GROUP)];
@@ -444,7 +444,7 @@ static void computeDiagonalMaxScoresTwoGroups(const int8_t* queryProfile, const 
 
 int BlockAligner::computeBestDiagonal(Sequence* currentTarget, int minDiag, int maxDiag) {
     if (isDiagProfileStale) {
-        // locals, since the int8_t stores may alias the members
+        // locals avoid aliasing with the int8_t stores
         const unsigned char* querySeq = queryNumSeq;
         int queryLen = queryLength;
         diagProfileStride = queryLen + 4 * DIAG_GROUP;
@@ -642,7 +642,7 @@ void BlockAligner::ungappedAlignTargets(Sequence** targets, const int* diagonals
     }
 }
 
-// a chunk that ungappedAlignDiagonal scans again with the scalar loop, from the state before it
+// chunk to rescan with the scalar loop
 struct UngappedDiagonalChunk {
     int begin;
     int end;
@@ -711,7 +711,7 @@ DistanceCalculator::LocalAlignment BlockAligner::ungappedAlignDiagonal(Sequence*
                     simd_int vPair = simdi8_adds(simdi8_shuffle(vRowOffsets, vQuery), vTarget);
                     rows[m] = simdi8_blend(simdi8_shuffle(vPairsLow, vPair), simdi8_shuffle(vPairsHigh, vPair), simdi8_gt(vPair, vFifteen));
                 }
-                // transpose the 16 x 16 bytes of each 128 bit lane, row k is then cell j + k of every chunk
+                // transpose 16 x 16 bytes per 128 bit lane
                 for (int s = 0; s < 4; s++) {
                     const int step = 1 << s;
                     const simd_int vUp = simdi_loadu((const simd_int*) ungappedDiagonalTables.transposeUp[s]);
@@ -746,7 +746,7 @@ DistanceCalculator::LocalAlignment BlockAligner::ungappedAlignDiagonal(Sequence*
                 simdi_storeu((simd_int*) (sums + c * UNGAPPED_VECTOR_LANES), vSum[c]);
                 simdi_storeu((simd_int*) (maxSums + c * UNGAPPED_VECTOR_LANES), vMaxSum[c]);
             }
-            // join the chunks in order, chunk 16 * group + r is 16 bit lane 8 * group + r / 2 of vector r % 2
+            // join the chunks in order
             for (int l = 0; l < UNGAPPED_LANES; l++) {
                 const int lane = (l & 1) * UNGAPPED_VECTOR_LANES + (l >> 4) * 8 + ((l & 15) >> 1);
                 const int begin = pos + l * chunk;
@@ -759,7 +759,7 @@ DistanceCalculator::LocalAlignment BlockAligner::ungappedAlignDiagonal(Sequence*
                     state.maxScore = chunkMaxScore;
                 }
                 if (scores[lane] >= state.score + sums[lane]) {
-                    // the scalar loop resets in this chunk, or enters it with score 0 after a reset at begin - 1
+                    // the scalar loop resets in or just before this chunk
                     resetChunk.begin = begin;
                     resetChunk.end = begin + chunk;
                     resetChunk.entry = state;
@@ -771,7 +771,7 @@ DistanceCalculator::LocalAlignment BlockAligner::ungappedAlignDiagonal(Sequence*
             }
             pos += UNGAPPED_LANES * chunk;
         }
-        // positions from the scalar loop on the chunk of the maximum, entered with the state before it
+        // get the positions from the scalar loop
         DistanceCalculator::extendSubstitutionStartEndDistance(query, targetSeq, maxResetChunk.begin, maxResetChunk.end, matrix, NULL, maxResetChunk.entry);
         maxChunk.entry.minPos = maxResetChunk.entry.minPos;
         DistanceCalculator::extendSubstitutionStartEndDistance(query, targetSeq, maxChunk.begin, maxChunk.end, matrix, NULL, maxChunk.entry);

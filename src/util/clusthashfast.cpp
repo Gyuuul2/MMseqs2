@@ -204,8 +204,8 @@ static std::vector<std::pair<size_t, size_t>> setupHashRanges(DBReader<DBKeyType
     size_t rangeSeqCount = 0;
     for (size_t hashValue = 0; hashValue <= USHRT_MAX; hashValue++) {
         if (hashDist[hashValue] > maxRangeSeqCount) {
-            Debug(Debug::ERROR) << "Not enough memory to hash " << hashDist[hashValue] << " sequences of one 16 bit hash value\n"
-                                << "Raise RAM size or --split-memory-limit.\n";
+            Debug(Debug::ERROR) << "Not enough memory to hash " << hashDist[hashValue] << " sequences with the same hash\n"
+                                << "Increase --split-memory-limit or use nodes with more memory.\n";
             EXIT(EXIT_FAILURE);
         }
         if (rangeSeqCount + hashDist[hashValue] > maxRangeSeqCount) {
@@ -376,8 +376,8 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     std::string resultIndex = par.db2 + ".index." + SSTR(MMseqsNode::rank);
     FILE *resultDataFile = NULL;
     FILE *resultIndexFile = NULL;
-    size_t resultDataBytes = 0;
-    size_t resultIndexBytes = 0;
+    size_t resultDataSize = 0;
+    size_t resultIndexSize = 0;
     if (isLinfinity) {
         resultDataFile = FileUtil::openAndDelete(resultDb.c_str(), "w");
         resultIndexFile = FileUtil::openAndDelete(resultIndex.c_str(), "w");
@@ -396,49 +396,49 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     uint64_t *representativeBits = new(std::nothrow) uint64_t[bitWords]();
     Util::checkAllocation(representativeBits, "Can not allocate representative bit memory in clusthashfast");
     // key, newline, entry end and index entry, doubled for growth
-    size_t writeSeqBytes = 2 * (20 + 1 + 1 + 2 * sizeof(uint64_t));
+    size_t writeSeqSize = 2 * (20 + 1 + 1 + 2 * sizeof(uint64_t));
     // a sixteenth of the memory limit for one large cluster
-    size_t writeBufferBytes = std::min(localKeyCount, std::max(par.threads * WRITE_SEQS_PER_THREAD, memoryLimit / 16 / writeSeqBytes)) * writeSeqBytes;
+    size_t writeBufferSize = std::min(localKeyCount, std::max(par.threads * WRITE_SEQS_PER_THREAD, memoryLimit / 16 / writeSeqSize)) * writeSeqSize;
     // one write of all threads
-    size_t writeBehindBytes = isLinfinity ? std::min(localKeyCount, par.threads * WRITE_SEQS_PER_THREAD) * writeSeqBytes : 0;
-    if (bitWords * sizeof(uint64_t) + writeBufferBytes + writeBehindBytes >= memoryLimit) {
+    size_t writeBehindSize = isLinfinity ? std::min(localKeyCount, par.threads * WRITE_SEQS_PER_THREAD) * writeSeqSize : 0;
+    if (bitWords * sizeof(uint64_t) + writeBufferSize + writeBehindSize >= memoryLimit) {
         Debug(Debug::ERROR) << "Not enough memory to run clusthashfast. Memory limit: " << memoryLimit
-                            << " bytes, the representative bits and write buffers need: " << bitWords * sizeof(uint64_t) + writeBufferBytes + writeBehindBytes << " bytes.\n"
-                            << "Raise RAM size or --split-memory-limit.\n";
+                            << " bytes, needed: " << bitWords * sizeof(uint64_t) + writeBufferSize + writeBehindSize << " bytes.\n"
+                            << "Increase --split-memory-limit or use nodes with more memory.\n";
         EXIT(EXIT_FAILURE);
     }
-    size_t splitMemoryLimit = static_cast<size_t>(static_cast<double>(memoryLimit - bitWords * sizeof(uint64_t) - writeBufferBytes - writeBehindBytes) * 0.95);
-    BatchWriter *batchWriter = isLinfinity ? new BatchWriter(writeBehindBytes, par.threads, fileno(resultDataFile)) : NULL;
+    size_t splitMemoryLimit = static_cast<size_t>(static_cast<double>(memoryLimit - bitWords * sizeof(uint64_t) - writeBufferSize - writeBehindSize) * 0.95);
+    BatchWriter *batchWriter = isLinfinity ? new BatchWriter(writeBehindSize, par.threads, fileno(resultDataFile)) : NULL;
 
     // group lengths that fit into splits
-    size_t readChunkBytes = std::min(BatchReader::MAX_INFLIGHT_READ_SIZE, splitMemoryLimit / 4);
+    size_t readChunkSize = std::min(BatchReader::MAX_INFLIGHT_READ_SIZE, splitMemoryLimit / 4);
     size_t seqBufferLimit = isLinfinity ? splitMemoryLimit / 3 : 0;
     size_t hashIdPairsLimit = splitMemoryLimit - 2 * seqBufferLimit;
     // an assigned byte per entry of a large hash group
-    size_t hashEntryBytes = sizeof(HashEntry) + 1;
+    size_t hashEntrySize = sizeof(HashEntry) + 1;
     std::vector<size_t> hashIdPairsCapacity(nodeLengthRanges.size() - 1, 0);
     std::vector<size_t> splitRangeOffsets;
     for (size_t i = 0; i + 1 < nodeLengthRanges.size(); i++) {
         size_t lengthSeqCount = nodeLengthRanges[i + 1].startKey - nodeLengthRanges[i].startKey;
-        size_t lengthBytes = (isLinfinity ? nodeLengthRanges[i + 1].offset - nodeLengthRanges[i].offset : 0) + lengthSeqCount * sizeof(HashEntry);
-        if (lengthBytes > splitMemoryLimit) {
-            size_t readChunkSeqCount = isLinfinity ? std::min(readChunkBytes / nodeLengthRanges[i].entryLength / 64 * 64, lengthSeqCount) : 0;
-            size_t chunkBufferBytes = 2 * reader.getLoadBufferSize(nodeLengthRanges[i].startKey, nodeLengthRanges[i].startKey + readChunkSeqCount);
-            size_t keptBytes = isLinfinity ? (lengthSeqCount / 64 + 1) * sizeof(MemberBits) : lengthSeqCount / 4;
-            size_t hashBytes = hashEntryBytes + (isLinfinity ? nodeLengthRanges[i].entryLength - 2 : 0);
-            size_t pairBytes = isLinfinity ? lengthSeqCount * sizeof(ClusterPair) : 0;
-            if ((isLinfinity && readChunkSeqCount == 0) || splitMemoryLimit <= keptBytes + chunkBufferBytes + pairBytes + hashBytes) {
+        size_t lengthSize = (isLinfinity ? nodeLengthRanges[i + 1].offset - nodeLengthRanges[i].offset : 0) + lengthSeqCount * sizeof(HashEntry);
+        if (lengthSize > splitMemoryLimit) {
+            size_t readChunkSeqCount = isLinfinity ? std::min(readChunkSize / nodeLengthRanges[i].entryLength / 64 * 64, lengthSeqCount) : 0;
+            size_t chunkBufferSize = 2 * reader.getLoadBufferSize(nodeLengthRanges[i].startKey, nodeLengthRanges[i].startKey + readChunkSeqCount);
+            size_t keptSize = isLinfinity ? (lengthSeqCount / 64 + 1) * sizeof(MemberBits) : lengthSeqCount / 4;
+            size_t hashSize = hashEntrySize + (isLinfinity ? nodeLengthRanges[i].entryLength - 2 : 0);
+            size_t pairSize = isLinfinity ? lengthSeqCount * sizeof(ClusterPair) : 0;
+            if ((isLinfinity && readChunkSeqCount == 0) || splitMemoryLimit <= keptSize + chunkBufferSize + pairSize + hashSize) {
                 Debug(Debug::ERROR) << "Not enough memory to hash " << lengthSeqCount << " sequences. Memory limit: " << splitMemoryLimit
-                                    << " bytes, the kept bits, read chunks, pairs and one hash entry need: " << keptBytes + chunkBufferBytes + pairBytes + hashBytes << " bytes.\n"
-                                    << "Raise RAM size or --split-memory-limit.\n";
+                                    << " bytes, needed: " << keptSize + chunkBufferSize + pairSize + hashSize << " bytes.\n"
+                                    << "Increase --split-memory-limit or use nodes with more memory.\n";
                 EXIT(EXIT_FAILURE);
             }
             // copy batches go after the candidates in hashIdPairs
-            hashIdPairsCapacity[i] = (splitMemoryLimit - keptBytes - chunkBufferBytes - pairBytes) / hashEntryBytes;
+            hashIdPairsCapacity[i] = (splitMemoryLimit - keptSize - chunkBufferSize - pairSize) / hashEntrySize;
         }
         if (splitRangeOffsets.empty()
             || (isLinfinity ? nodeLengthRanges[i + 1].offset - nodeLengthRanges[splitRangeOffsets.back()].offset + 2 * Util::getPageSize() : 0) > seqBufferLimit
-            || (nodeLengthRanges[i + 1].startKey - nodeLengthRanges[splitRangeOffsets.back()].startKey) * hashEntryBytes > hashIdPairsLimit) {
+            || (nodeLengthRanges[i + 1].startKey - nodeLengthRanges[splitRangeOffsets.back()].startKey) * hashEntrySize > hashIdPairsLimit) {
             splitRangeOffsets.push_back(i);
         }
     }
@@ -481,7 +481,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
             splitPairCount = 0;
         }
 
-        size_t readChunkSeqCount = isCopyingSeqs ? std::min(readChunkBytes / (length + 2) / 64 * 64, splitSeqCount) : splitSeqCount;
+        size_t readChunkSeqCount = isCopyingSeqs ? std::min(readChunkSize / (length + 2) / 64 * 64, splitSeqCount) : splitSeqCount;
         size_t hashedSeqCapacity = isLargeLength ? hashIdPairsCapacity[splitRangeOffsets[split]] : splitSeqCount;
         bool canStoreHashIdPairs = hashedSeqCapacity >= splitSeqCount;
         bool isNextPrefetched = false;
@@ -541,7 +541,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
             batchSeqs = isCopyingSeqs ? (char *) (hashIdPairs + maxRangeSeqCount) : NULL;
         } else if (isLargeLength == false) {
             // hash while the rest of the split is read
-            reader.startLoadData(splitFirstKey, splitFirstKey + splitSeqCount, readChunkBytes);
+            reader.startLoadData(splitFirstKey, splitFirstKey + splitSeqCount, readChunkSize);
             for (size_t readChunkBegin = splitFirstKey; readChunkBegin < splitFirstKey + splitSeqCount;) {
                 size_t readChunkEnd = reader.waitForLoadedData();
                 // prefetch the next split if both fit
@@ -549,8 +549,8 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                     && hashIdPairsCapacity[splitRangeOffsets[split + 1]] == 0) {
                     size_t nextFirstKey = nodeLengthRanges[splitRangeOffsets[split + 1]].startKey;
                     size_t nextEndKey = nodeLengthRanges[splitRangeOffsets[split + 2]].startKey;
-                    size_t nextHashBytes = std::max(allocatedHashEntryCount, nextEndKey - nextFirstKey) * sizeof(HashEntry);
-                    isNextPrefetched = reader.getPrefetchBufferSize(nextFirstKey, nextEndKey) + nextHashBytes <= splitMemoryLimit;
+                    size_t nextHashSize = std::max(allocatedHashEntryCount, nextEndKey - nextFirstKey) * sizeof(HashEntry);
+                    isNextPrefetched = reader.getPrefetchBufferSize(nextFirstKey, nextEndKey) + nextHashSize <= splitMemoryLimit;
                     if (isNextPrefetched) {
                         reader.prefetchData(nextFirstKey, nextEndKey);
                     }
@@ -708,16 +708,16 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                             clusterEnd++;
                         }
                         DBLocalId repId = rangeHashIdPairs[clusterBegin].id;
-                        if ((clusterEnd - clusterBegin) * writeSeqBytes > writeBufferBytes) {
+                        if ((clusterEnd - clusterBegin) * writeSeqSize > writeBufferSize) {
                             Debug(Debug::ERROR) << "Not enough memory to write the cluster of representative " << reader.getDbKey(repId) << " with " << clusterEnd - clusterBegin
-                                                << " members. The write buffers hold: " << writeBufferBytes << " bytes, the cluster needs: " << (clusterEnd - clusterBegin) * writeSeqBytes << " bytes.\n"
-                                                << "Raise RAM size or --split-memory-limit.\n";
+                                                << " members. Write buffer: " << writeBufferSize << " bytes, needed: " << (clusterEnd - clusterBegin) * writeSeqSize << " bytes.\n"
+                                                << "Increase --split-memory-limit or use nodes with more memory.\n";
                             EXIT(EXIT_FAILURE);
                         }
                         if (isLinfinity) {
                             __sync_fetch_and_or(&representativeBits[(repId - localFirstKey) / 64], 1ull << ((repId - localFirstKey) % 64));
                         }
-                        // split lengths are written in key order after the last hash range
+                        // pairs of split lengths are written after the last hash range
                         if (isCopyingSeqs) {
                             for (size_t i = clusterBegin; i < clusterEnd; i++) {
                                 ClusterPair pair = { repId, rangeHashIdPairs[i].id };
@@ -738,7 +738,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                     }
                 }
                 if (isLinfinity) {
-                    MMseqsNode::writeClusterThreadEntries(*batchWriter, resultDataFile, resultDb, resultIndexFile, resultIndex, threadClusterText, threadEntries, resultDataBytes, resultIndexBytes);
+                    MMseqsNode::writeClusterThreadEntries(*batchWriter, resultDataFile, resultDb, resultIndexFile, resultIndex, threadClusterText, threadEntries, resultDataSize, resultIndexSize);
                     continue;
                 }
                 for (int thread = 0; thread < par.threads; thread++) {
@@ -792,7 +792,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                         data.push_back('\0');
                     }
                 }
-                MMseqsNode::writeClusterThreadEntries(*batchWriter, resultDataFile, resultDb, resultIndexFile, resultIndex, threadClusterText, threadEntries, resultDataBytes, resultIndexBytes);
+                MMseqsNode::writeClusterThreadEntries(*batchWriter, resultDataFile, resultDb, resultIndexFile, resultIndex, threadClusterText, threadEntries, resultDataSize, resultIndexSize);
             }
             Util::releasePages(splitPairs, splitSeqCount * sizeof(ClusterPair));
             delete[] splitPairs;
@@ -820,7 +820,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
         std::string phaseValues;
         delete batchWriter;
         MMseqsNode::addPhaseTime(phaseValues, "hashing sequences", timer);
-        MMseqsNode::closeClusterFiles(resultDataFile, resultDb, resultIndexFile, resultIndex, resultDataBytes, resultIndexBytes);
+        MMseqsNode::closeClusterFiles(resultDataFile, resultDb, resultIndexFile, resultIndex, resultDataSize, resultIndexSize);
         MMseqsNode::addPhaseTime(phaseValues, "closing cluster files", timer);
         MMseqsNode::writeRepresentativeBits(representativeDb, reader, representativeBits, localFirstKey, localKeyCount);
         MMseqsNode::addPhaseTime(phaseValues, "writing the list of representatives", timer);

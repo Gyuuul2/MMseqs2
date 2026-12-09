@@ -14,6 +14,8 @@
 #include <vector>
 
 #define MIN_SIZE 32
+// 8 bit stand-in for no pruning in protein SWIPE
+static const int PROTEIN_FLOOR_DISTANCE = 222;
 
 struct SetCoverCandidate {
     DBLocalId representativeId;
@@ -53,17 +55,16 @@ struct AlignmentScoring {
     SwipeAligner::BiasTable biasTable;
     int gapOpen;
     int gapExtend;
-    // the aligners count the first extend in open; nucleotide gaps cost open + k * extend as in ksw2 and the e-value statistics
+    // gap of length k costs open + k * extend, as BLAST
     int alignerGapOpen;
     float scorePerColThreshold;
     EvalueComputation evaluer;
     // nucleotides: the final X-drop of blastn, 100 bits
     int xDrop;
-    // nucleotides as blastn: cells below the X-drop die
+    // X-drop floor, as blastn
     int floorDistance;
     // twice one past the longest gap within the X-drop
     int bandSide;
-    // aligner buffers above the thread share are reserved against it
     size_t memoryLimit;
     int threads;
 
@@ -279,7 +280,7 @@ struct SwipeTargets {
         isReverseQueryInitialized = false;
     }
 
-    // the reverse complemented rep is a second query of the same rep
+    // reverse complement as a second query
     void swapStrand() {
         std::swap(queryId, reverseQueryId);
         std::swap(isQueryInitialized, isReverseQueryInitialized);
@@ -293,7 +294,6 @@ struct SwipeSeed {
     int seedTarget;
 };
 
-// nucleotides: the reverse complemented rep, and the strand state of the member checks
 struct NucleotideAligners {
     Sequence reverseQuery;
     BlockAligner reverseBlockAligner;
@@ -322,7 +322,7 @@ struct NucleotideAligners {
     void mapReverseQuery(Sequence &query);
 };
 
-// ungapped alignments of the next targets of a rep at once, in the SIMD lanes of the BlockAligner
+// ungapped alignment of several targets in SIMD lanes
 struct UngappedLanes {
     const Parameters &par;
     const AlignmentScoring &scoring;
@@ -567,7 +567,7 @@ void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, M
             }
             memberChecks.gappedMembers[gapped] = SIZE_MAX;
         }
-        // nucleotide members that the lanes do not pass align again on both strands in the block aligner
+        // realign failed nucleotide members on both strands
         if (memberChecks.nucleotideAligners != NULL) {
             Matcher::result_t result;
             for (size_t rep = 0, gapped = 0; rep < repKeys.size(); rep++) {

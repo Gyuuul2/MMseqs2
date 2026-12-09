@@ -1868,7 +1868,7 @@ impl Allocated {
     #[cfg_attr(feature = "simd_wasm", target_feature(enable = "simd128"))]
     #[cfg_attr(feature = "simd_neon", target_feature(enable = "neon"))]
     unsafe fn clear(&mut self, query_len: usize, reference_len: usize, max_size: usize, trace_flag: bool) {
-        // the trace grows to the lengths
+        // the trace grows as needed
         assert!(max_size <= self.max_size);
         assert_eq!(trace_flag, self.trace_flag);
 
@@ -1929,13 +1929,13 @@ impl Trace {
         }
     }
 
-    /// Most trace values an alignment of these lengths can store.
+    /// Upper bound on the trace values for these lengths.
     #[inline]
     fn max_trace_len(len: usize, max_size: usize) -> usize {
         (max_size / L) * (len + max_size * 2)
     }
 
-    /// Most bytes the trace of an alignment of these lengths can use.
+    /// Upper bound on the trace bytes for these lengths.
     pub fn max_bytes(query_len: usize, reference_len: usize, max_size: usize) -> usize {
         let len = query_len + reference_len;
         2 * Self::max_trace_len(len, max_size) * std::mem::size_of::<TraceType>() + len * 2 * (4 + 2) + div_ceil(len, 64) * 8
@@ -1943,7 +1943,7 @@ impl Trace {
 
     #[inline]
     fn clear(&mut self, query_len: usize, reference_len: usize, max_size: usize) {
-        // no need to clear trace, block_start, block_size, and right: add_block sets every right bit before it is read
+        // no need to clear trace, block_start, block_size, and right (set by add_block)
         self.trace_idx = 0;
         self.block_idx = 0;
         self.ckpt_trace_idx = 0;
@@ -1953,7 +1953,7 @@ impl Trace {
         self.max_size = max_size;
     }
 
-    // doubles up to the most these lengths can need
+    // double, capped at max_trace_len
     #[cold]
     #[inline(never)]
     fn grow(&mut self, trace_len: usize) {
@@ -1985,7 +1985,6 @@ impl Trace {
 
     #[inline]
     fn add_block(&mut self, i: usize, j: usize, width: usize, height: usize, right: bool) {
-        // the block writes width * height / L trace values
         if self.trace_idx + width * height / L > self.trace.len() || self.block_idx * 2 + 2 > self.block_start.len() {
             self.grow(self.trace_idx + width * height / L);
         }

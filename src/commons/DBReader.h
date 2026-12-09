@@ -281,7 +281,6 @@ public:
         }
     }
 
-    // getSeqLen and getEntryLen of an index that loadIndex may have read in windows
     size_t getSeqLenFromLoadedIndex(size_t id) {
         if (indexFirst == 0 && indexSize == size) {
             return getSeqLen(id);
@@ -308,14 +307,10 @@ public:
     void loadData(size_t keyBegin, size_t keyEnd);
     void prefetchData(size_t keyBegin, size_t keyEnd);
     void startLoadData(size_t keyBegin, size_t keyEnd, size_t readSize);
-    // end of the keys read so far
     size_t waitForLoadedData();
     size_t getPrefetchBufferSize(size_t keyBegin, size_t keyEnd);
-    // may free cached blocks below freeKeyEnd and the first key
     void loadData(const std::vector<DBKeyType> &keys, size_t freeKeyEnd = SIZE_MAX);
-    // the next loadData takes the same keys and waits for this read
     void prefetchData(const std::vector<DBKeyType> &keys);
-    // getData of a standard reader returns the entries of loadData(keys) from then on
     void openBatchReader();
     void setBlockCacheSize(size_t cacheSize);
     size_t getKeyBlock(size_t key) const;
@@ -330,7 +325,6 @@ public:
     size_t getBufferSizeAfterLoad(const std::vector<DBKeyType> &keys);
     // the names outlive the reads
     void setLocalCopyFiles(const std::vector<int> &fds, const std::vector<std::string> *names) { localCopyFds = fds; localCopyNames = names; }
-    // 0 or the errno of the failed write
     int writeLoadedData(const std::vector<int> &fds);
     bool copyCachedBlockData(size_t block, size_t offset, size_t size, char *data) const;
     bool isCachedBlock(size_t block) const { return cachedBlocks.find(block) != cachedBlocks.end(); }
@@ -406,7 +400,7 @@ public:
     static const unsigned int USE_SOURCE     = 32;
     static const unsigned int USE_SOURCE_REV = 64;
     static const unsigned int USE_LINFINITY  = 128;
-    // one data file in S3 (--s3-tmp), its index is a file
+    // data file in S3 (--s3-tmp), index on disk
     static const unsigned int USE_S3         = 256;
     // open() only counts the index, loadIndex() reads it
     static const unsigned int USE_LAZY_INDEX = 512;
@@ -452,7 +446,7 @@ public:
 
     bool readIndex(char *data, size_t indexDataSize, Index *index, size_t & dataSize);
 
-    // USE_LAZY_INDEX: the whole index, the records [first, end) of fd or the records of sorted ids
+    // USE_LAZY_INDEX
     void loadIndex();
     void loadIndex(int fd, const std::string &fileName, size_t first, size_t end);
     void loadIndex(int fd, const std::string &fileName, const std::vector<DBKeyType> &ids);
@@ -691,7 +685,7 @@ private:
 
     size_t indexSize;
     Index * index;
-    // id of index[0], or the ids of index[] if they were loaded by id
+    // id of index[0] unless loaded by id
     size_t indexFirst;
     std::vector<DBKeyType> indexIds;
     size_t lookupSize;
@@ -707,7 +701,7 @@ private:
 
     // linfinity: data file of each range
     unsigned int * index2dbfile;
-    // header offsets or binary cluster index, their fds follow the data fds
+    // header offsets or binary cluster index
     std::vector<std::string> entryOffsetsFileNames;
     std::vector<size_t> rangeRepresentativeCounts;
     std::vector<size_t> rangeSeedMemberCounts;

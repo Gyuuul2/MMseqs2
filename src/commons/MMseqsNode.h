@@ -86,7 +86,6 @@ public:
         ~PolledFile();
         void publish(const std::string &content);
         bool read(std::string &content);
-        // 0 while missing, a transient error is retried
         size_t read(char *data, size_t size, size_t offset);
         void decideMode();
 
@@ -94,14 +93,12 @@ public:
         int fd;
         bool isModeKnown;
         bool isOpenedPerRead;
-        // writer and readers of the file set it, a kept fd would read the replaced file
         bool isRenamedOnPublish;
         std::vector<char> buffer;
         time_t invalidLineSince;
         unsigned int invalidLineAttempts;
     };
 
-    // a stream cannot write its lost pages again
     static void publishLog(FILE *file, const std::string &log, PolledFile &progress, size_t key, size_t size);
     static void publishLog(int &fd, const std::string &log, PolledFile &progress, size_t key, const char *data, size_t size, size_t offset);
     static void waitForLog(const std::string &log, size_t &key, size_t &size);
@@ -115,7 +112,6 @@ public:
         uint64_t chunks;
         size_t offset;
     };
-    // end of the chunks read so far, a failed checksum is a chunk not fully visible yet
     struct LogReader {
         explicit LogReader(const std::string &file = "") : file(file), offset(0), chunks(0), key(0), size(0), failedSince(0), failedReads(0) {}
         std::string file;
@@ -128,17 +124,14 @@ public:
         std::vector<char> buffer;
     };
     static void appendLog(LogWriter &log, size_t key, const char *data, size_t size);
-    // appends new chunks to words, at least one, then until maxSize bytes
     static bool readLog(LogReader &log, std::vector<uint64_t> &words, size_t maxSize);
     static std::string describeLog(const LogReader &log);
 
-    // a call on a shared file, other threads see it until it returns
     class IoCall {
     public:
         IoCall(const char *op, const char *file);
         IoCall(const char *op, const std::string &file) : IoCall(op, file.c_str()) {}
         ~IoCall();
-        // oldest call in flight for a second or more, empty without one
         static std::string describeOldest();
         struct Slot;
 
@@ -146,17 +139,15 @@ public:
         Slot *slot;
     };
 
-    // a wrong header ends the run unless mayRewrite, which needs region checksums for the data
+    // mayRewrite needs region checksums for the data
     static void checkExchangeFile(const std::string &fileName, size_t size, uint64_t exchangeFileNumber, const char *stage, bool mayRewrite);
     static void publishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, size_t size, const std::string &indexFile, const std::vector<uint64_t> &line,
                                     bool mayRewrite);
-    // a written line that stays invalid ends the run
     static size_t readExchangeIndexLines(PolledFile &index, size_t firstLine, size_t lineWords, std::vector<uint64_t> &lines);
     static const size_t EXCHANGE_FILE_HEADER_BYTES = 2 * sizeof(uint64_t);
     static FILE *createExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber);
     static void writeExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber, const char *data, size_t size, const std::string &indexFile,
                                   const std::vector<uint64_t> &line, int threads);
-    // data bytes written with the header, the caller writes the rest
     static size_t getExchangeHeadSize(size_t size);
     static void finishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, const char *data, size_t size, const std::string &indexFile,
                                    const std::vector<uint64_t> &line, int writeError);
@@ -230,7 +221,6 @@ public:
 
     static size_t writeExchangeTable(int fd, const std::string &fileName, const std::vector<size_t> &flushOffsets, size_t columns, const std::vector<size_t> &tail, size_t tableOffset);
     static void readExchangeTableColumns(int fd, const std::string &fileName, size_t tableOffset, size_t flushCount, size_t column, std::vector<size_t> &offsets);
-    // table, its offset and flush count end the file
     static size_t closeExchangeTableFile(FILE *file, const std::string &fileName, const std::vector<size_t> &flushOffsets, size_t columns, size_t tableOffset);
     static int openExchangeTableFile(const std::string &fileName, size_t &tableOffset, size_t &flushCount);
     static size_t getExchangeFileOffset(size_t offset, size_t ownBegin, size_t ownEnd) {

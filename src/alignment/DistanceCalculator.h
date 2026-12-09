@@ -187,7 +187,7 @@ public:
         SubstitutionStartEndState() : score(0), minPos(-1), maxScore(0), maxStartPos(0), maxEndPos(0) {}
     };
 
-    // the loop of computeSubstitutionStartEndDistance over positions [begin, end), continuing from state
+    // continue the computeSubstitutionStartEndDistance loop on [begin, end)
     template<typename T>
     static void extendSubstitutionStartEndDistance(const T *seq1,
                                                    const T *seq2,

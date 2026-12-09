@@ -34,7 +34,7 @@ int linclust(int argc, const char **argv, const Command& command) {
     par.parseParameters(argc, argv, command, false, 0, 0);
     const int dbType = FileUtil::parseDbType(par.db1.c_str());
     const bool isNucleotide = Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES);
-    // an ungapped scan costs the length product, long nucleotide pairs keep their k-mer diagonal
+    // ungapped scans of long nucleotide pairs are slow
     if (isNucleotide && par.linclustVersion == Parameters::LINCLUST_VERSION2 && par.PARAM_DIAGONAL_MODE.wasSet == false) {
         par.diagonalMode = Parameters::DIAGONAL_MODE_KMER;
     }
@@ -167,7 +167,7 @@ int linclust(int argc, const char **argv, const Command& command) {
     }
 
     if (DBReader<DBKeyType>::getExtendedDbtype(dbType) & Parameters::DBTYPE_EXTENDED_LINFINITY) {
-        Debug(Debug::ERROR) << "Linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ") are clustered with lin8clust.\n";
+        Debug(Debug::ERROR) << "Linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ") cannot be clustered with linclust. Use lin8clust instead.\n";
         EXIT(EXIT_FAILURE);
     }
 

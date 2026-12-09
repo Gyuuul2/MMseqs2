@@ -293,10 +293,10 @@ void BatchReader::readWithRing(bool waitForAll) {
     size_t pageSize = Util::getPageSize();
     time_t failedSince = 0;
     unsigned int attempts = 0;
-    size_t retriedReadRequestEnd = 0;
-    size_t retriedReadRequestCount = 0;
+    size_t retryEnd = 0;
+    size_t retryCount = 0;
     do {
-        // retry the failed reads together once the ring is empty, ahead of the other reads
+        // retry the failed reads once the ring is empty
         if (readError == 0 && inflightReadRequestCount == 0 && failedReadRequests.empty() == false) {
             if (FileUtil::waitBeforeRetry(failedReadFileName, (failedReadError > 0) ? strerror(failedReadError) : "unexpected end of file", failedSince, attempts) == false) {
                 readError = failedReadError;
@@ -309,8 +309,8 @@ void BatchReader::readWithRing(bool waitForAll) {
                 }
             }
             splitReadRequests.insert(splitReadRequests.begin() + nextSplitReadRequest, failedReadRequests.begin(), failedReadRequests.end());
-            retriedReadRequestEnd = std::max(retriedReadRequestEnd, nextSplitReadRequest) + failedReadRequests.size();
-            retriedReadRequestCount = retriedReadRequestEnd - nextSplitReadRequest;
+            retryEnd = std::max(retryEnd, nextSplitReadRequest) + failedReadRequests.size();
+            retryCount = retryEnd - nextSplitReadRequest;
             failedReadRequests.clear();
         }
         unsigned int tail = *sqTail;
@@ -322,7 +322,7 @@ void BatchReader::readWithRing(bool waitForAll) {
             sqe.off = splitReadRequests[nextSplitReadRequest].fileOffset;
             sqe.addr = (unsigned long) splitReadRequests[nextSplitReadRequest].destination;
             sqe.len = splitReadRequests[nextSplitReadRequest].bytesToRead;
-            // no inline nowait try on parallel file systems (LU-15399), reads run in the capped workers
+            // no inline try on parallel file systems (LU-15399)
             sqe.flags = (storage == STORAGE_PARALLEL_FS || splitReadRequests[nextSplitReadRequest].bytesToRead == MAX_READ_REQUEST_SIZE) ? IOSQE_ASYNC : 0;
             sqe.user_data = nextSplitReadRequest;
         }
@@ -358,7 +358,7 @@ void BatchReader::readWithRing(bool waitForAll) {
                 failedReadRequests.push_back(rest);
                 continue;
             }
-            if (cqe.user_data < retriedReadRequestEnd && --retriedReadRequestCount == 0) {
+            if (cqe.user_data < retryEnd && --retryCount == 0) {
                 failedSince = 0;
                 attempts = 0;
             }
@@ -387,7 +387,7 @@ BatchWriter::BatchWriter(size_t memorySize, int maxIoThreads, int fdToDetectStor
     // each thread has a join buffer, threads take at most half
     size_t threads = std::max((size_t) 1, std::min((size_t) std::min(getStorageMaxInflightRequests(getStorageKind(fdToDetectStorage), maxIoThreads), maxIoThreads), memorySize / bufferSize / 2));
     size_t bufferCount = std::max((size_t) 2, memorySize / bufferSize - std::min(memorySize / bufferSize, threads));
-    // a join buffer has a page more to start file pages at page aligned memory, as O_DIRECT needs
+    // a page more for O_DIRECT alignment
     size_t joinSize = bufferSize + Util::getPageSize();
     allocatedSize = bufferCount * bufferSize + threads * joinSize;
     if (posix_memalign((void **) &memory, Util::getPageSize(), allocatedSize) != 0) {
@@ -448,7 +448,7 @@ void BatchWriter::write(int fd, const char *fileName, const char *data, size_t s
             currentBuffer = NULL;
         }
         if (copySize > bufferSize - bufferOffset) {
-            // a write that does not fit ends this buffer at a 4 MiB or page boundary of the file
+            // end the buffer at a stripe or page boundary
             size_t start = fileOffset + done;
             size_t end = start + bufferSize - bufferOffset;
             size_t cut = end - end % STRIPE_SIZE;
@@ -575,7 +575,7 @@ void BatchWriter::writeBuffers(char *joinedWrites) {
                 S3Client::write(firstRequest.fd, firstRequest.fileName, writeData, joinedSize, firstRequest.fileOffset);
                 continue;
             }
-            // whole pages with O_DIRECT, through the page cache from the first failure on
+            // whole pages with O_DIRECT until it fails
             size_t end = firstRequest.fileOffset + joinedSize;
             size_t directStart = std::min((firstRequest.fileOffset + pageSize - 1) / pageSize * pageSize, end);
             size_t directEnd = std::max(end / pageSize * pageSize, directStart);

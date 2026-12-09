@@ -675,7 +675,7 @@ void runFilterOnCpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
                     hit_t hit;
                     hit.seqId = targetKey;
                     hit.prefScore = score;
-                    // carry the diagonal through to the rescore (it is only ever read back by the aux rescore below)
+                    // keep the diagonal for the aux rescore
                     hit.diagonal = useAux ? bestPrimaryDiagonal : 0;
                     threadShortResults.emplace_back(hit);
                 }

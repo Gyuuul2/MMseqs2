@@ -44,7 +44,6 @@ public:
     void readAsync(const std::vector<ReadRequest> &requests);
     void waitAsyncRead();
     void readSync(const std::vector<ReadRequest> &requests);
-    // one request from S3 or with pread, false and error set if a pread fails
     static bool preadRequest(const ReadRequest &request, size_t pageSize, int &error);
 
     StorageKind getStorage() const {
@@ -109,20 +108,18 @@ public:
     ~BatchWriter();
 
     void write(int fd, const char *fileName, const char *data, size_t size, size_t fileOffset);
-    // whole pages of later writes to fd go through fileName opened again with O_DIRECT, if fd is on a local device
+    // O_DIRECT on local devices
     void setDirectFile(int fd, const std::string &fileName);
     // no caller may be in write
     void waitWrites();
-    // waiting callers or write threads call report about every reportSeconds, waitWrites at the end
     void setReport(const std::function<void(size_t)> &report, double reportSeconds);
-    // seconds with a caller waiting for a buffer or in waitWrites
     double getWaitSeconds() const {
         return waitSeconds;
     }
 
 private:
     static const size_t BUFFER_SIZE = 64 * 1024 * 1024;
-    // buffers end at a multiple of a common Lustre stripe size where they can
+    // common Lustre stripe size
     static const size_t STRIPE_SIZE = 4 * 1024 * 1024;
     struct WriteRequest {
         int fd;

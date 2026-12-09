@@ -121,7 +121,7 @@ static std::string readPolledFile(const std::string &file) {
         if (error == 0) {
             return content;
         }
-        // ESTALE or EIO right after a rename, the first retry is at once
+        // ESTALE or EIO right after a rename
         if (FileUtil::canRetryRead(file, error, failedSince, attempts) == false) {
             Debug(Debug::ERROR) << "Cannot " << ((fd < 0) ? "open " : "read ") << file << ": " << strerror(error) << "\n";
             EXIT(EXIT_FAILURE);
@@ -145,8 +145,8 @@ bool MMseqsNode::WaitWarning::isDue() const {
 
 void MMseqsNode::WaitWarning::check(const std::string &what) {
     if (isDue()) {
-        Debug(Debug::WARNING) << "Node " << rank << " has waited " << nextSeconds << " s for " << what << ". Long steps are normal at large scale; "
-                              << "if no node makes progress, check that all nodes are running and use the same shared temporary folder\n";
+        Debug(Debug::WARNING) << "Node " << rank << " has waited " << nextSeconds << " s for " << what << ". Long steps are normal at large scale. "
+                              << "If no node makes progress, check that all nodes are running and use the same shared temporary folder\n";
         nextSeconds *= 2;
     }
 }
@@ -170,7 +170,7 @@ std::string MMseqsNode::waitForRunFile(const std::string &file) {
 
 bool MMseqsNode::readRunFile(const std::string &file, std::string &content) {
     if (isRunIdMissing) {
-        Debug(Debug::ERROR) << "Set MMSEQS_RUN_ID to an id unique to this run, the ranks have no job id\n";
+        Debug(Debug::ERROR) << "The nodes have no job id. Set MMSEQS_RUN_ID to an id unique to this run\n";
         EXIT(EXIT_FAILURE);
     }
     content = readPolledFile(file);
@@ -317,7 +317,7 @@ static std::string toHex(uint64_t value) {
     return buffer;
 }
 
-// chunk of an append-only log, written once at its end
+// chunk of an append-only log
 struct LogChunkHeader {
     uint64_t magic;
     uint64_t chunkNumber;
@@ -331,7 +331,6 @@ static uint64_t getChunkHeaderChecksum(const LogChunkHeader &header) {
     return XXH64(&header, offsetof(LogChunkHeader, headerChecksum), 0);
 }
 
-// checksums without the run magic tell a chunk of another run from a partly visible one
 void MMseqsNode::appendLog(LogWriter &log, size_t key, const char *data, size_t size) {
     LogChunkHeader header = { getExchangeFileMagic(), ++log.chunks, key, size, XXH64(data, size, 0), 0 };
     header.headerChecksum = getChunkHeaderChecksum(header);
@@ -559,7 +558,7 @@ void MMseqsNode::PolledFile::decideMode() {
     }
 }
 
-// size, checksum, content, a torn read fails the checksum
+// size, checksum, content
 void MMseqsNode::PolledFile::publish(const std::string &content) {
     const uint64_t header[2] = { content.size(), getRecordChecksum(content.data(), content.size()) };
     std::string record((const char *) header, sizeof(header));
@@ -765,7 +764,7 @@ size_t MMseqsNode::getExchangeHeadSize(size_t size) {
 
 void MMseqsNode::finishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, const char *data, size_t size, const std::string &indexFile,
                                     const std::vector<uint64_t> &line, int writeError) {
-    // header last with the rest of the first page, a reader that sees it finds no hole
+    // a reader that sees the header finds no hole
     ExchangeFileHeader header = { getExchangeFileMagic(), exchangeFileNumber };
     std::vector<char> page((const char *) &header, (const char *) &header + sizeof(header));
     size_t headSize = getExchangeHeadSize(size);
@@ -776,7 +775,7 @@ void MMseqsNode::finishExchangeFile(FILE *file, const std::string &fileName, uin
     }
     int closeError = FileUtil::tryCloseSharedFile(file, fileName);
     writeError = (writeError != 0) ? writeError : closeError;
-    // the kernel may have dropped written pages, write all again from data
+    // the kernel may have dropped the written pages
     if (writeError != 0) {
         time_t failedSince = 0;
         unsigned int attempts = 0;
@@ -1007,7 +1006,7 @@ void MMseqsNode::WorkQueue::removeTakenItemFiles() {
 }
 
 void MMseqsNode::reportUnusableLocalTmp(const std::string &problem) {
-    Debug(Debug::WARNING) << problem << "; continuing without --local-tmp\n";
+    Debug(Debug::WARNING) << problem << ". Continuing without --local-tmp\n";
 }
 
 std::string MMseqsNode::getLocalTmpProblem(const Parameters &par) {
@@ -1060,7 +1059,7 @@ size_t MMseqsNode::getSmallestMemoryLimit(const std::string &file, size_t memory
     return smallestLimit;
 }
 
-// column-major, a reader reads its two columns at once
+// column-major
 size_t MMseqsNode::writeExchangeTable(int fd, const std::string &fileName, const std::vector<size_t> &flushOffsets, size_t columns, const std::vector<size_t> &tail, size_t tableOffset) {
     size_t flushCount = flushOffsets.size() / columns;
     std::vector<size_t> table(flushOffsets.size());
@@ -1309,7 +1308,7 @@ static void decodeExchangeReader(MMseqsNode::ExchangeReader &reader, size_t size
         reader.encodedPos = data - reader.encoded.data();
     }
     if (reader.bufferEnd - reader.bufferPos < size && reader.encodedPos < reader.encodedEnd && reader.pos == reader.end) {
-        Debug(Debug::ERROR) << "Cannot read " << reader.fileName << ": a record ends after its part\n";
+        Debug(Debug::ERROR) << "Cannot read " << reader.fileName << ": its last record is cut off\n";
         EXIT(EXIT_FAILURE);
     }
 }
@@ -1373,7 +1372,7 @@ size_t MMseqsNode::readExchangeRecordsUpTo(std::vector<ExchangeReader> &readers,
             }
         }
         if (getUnreadSize(reader) == 0 && reader.recordEnd != reader.bufferEnd) {
-            Debug(Debug::ERROR) << "Cannot read " << prefix << ": a record ends after its part\n";
+            Debug(Debug::ERROR) << "Cannot read " << prefix << ": its last record is cut off\n";
             EXIT(EXIT_FAILURE);
         }
     }
@@ -1495,7 +1494,7 @@ size_t MMseqsNode::readExchangeCompressionUnits(std::vector<ExchangeReader> &rea
                 }
                 fillExchangeReader(reader, sizeof(compressionUnit) + compressionUnit[3], bufferSize);
                 if (reader.bufferEnd - reader.bufferPos < sizeof(compressionUnit) + compressionUnit[3]) {
-                    Debug(Debug::ERROR) << "Cannot read " << prefix << ": a record ends after its part\n";
+                    Debug(Debug::ERROR) << "Cannot read " << prefix << ": its last record is cut off\n";
                     EXIT(EXIT_FAILURE);
                 }
                 const char *data = getReaderData(reader) + reader.bufferPos + sizeof(compressionUnit);
@@ -1550,7 +1549,7 @@ static void addBinOffsets(const ClusterPair *pairs, size_t pairCount, bool (*com
     binOffsets[flushBegin + bins] = pairCount;
 }
 
-// 0 resets, then sort key delta + 1 and zigzag delta of the other key
+// 0 resets, else key delta + 1 and zigzag delta
 void MMseqsNode::encodeExchangeRecords(const char *records, std::vector<size_t> &sliceOffsets, std::vector<size_t> &cuts, size_t skipBegin, size_t skipEnd,
                                        bool isClusterPair, bool (*compare)(const ClusterPair &, const ClusterPair &), std::vector<std::vector<char> > &sliceRecords) {
     bool byMember = compare == ClusterPair::compareByMember;
@@ -1913,7 +1912,7 @@ std::string MMseqsNode::sendClusterPairs(const std::string &clu, bool withRepres
                     size_t entry = std::lower_bound(entryKeys.begin(), entryKeys.end(), memberKey) - entryKeys.begin();
                     bool isEntry = entry < entryKeys.size() && entryKeys[entry] == memberKey;
                     if (isEntry == false && representativeBits == NULL) {
-                        Debug(Debug::ERROR) << "Key " << memberKey << " of " << receivedPrefix << " is no entry of " << clu << "." << rank << "\n";
+                        Debug(Debug::ERROR) << "Key " << memberKey << " of " << receivedPrefix << " is not an entry of " << clu << "." << rank << "\n";
                         EXIT(EXIT_FAILURE);
                     }
                     if (isEntry) {
@@ -1995,7 +1994,7 @@ std::string MMseqsNode::sendClusterPairs(const std::string &clu, bool withRepres
     size_t receivedCount;
     while ((receivedCount = readExchangeRecordsUpTo(receivedReaders, memoryLimit / RECEIVED_MEMORY_DIVISOR, NULL, ClusterPair::compareByMember, lastPair, received, NULL, receivedPrefix)) > 0) {
         if (representativeBits == NULL) {
-            Debug(Debug::ERROR) << "Key " << ((ClusterPair *) received.data())->memberKey << " of " << receivedPrefix << " is no entry of " << clu << "." << rank << "\n";
+            Debug(Debug::ERROR) << "Key " << ((ClusterPair *) received.data())->memberKey << " of " << receivedPrefix << " is not an entry of " << clu << "." << rank << "\n";
             EXIT(EXIT_FAILURE);
         }
         sendMembersWithoutEntry(pairWriter, (ClusterPair *) received.data(), receivedCount, representativeBits, firstKey);

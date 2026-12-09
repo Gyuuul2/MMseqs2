@@ -138,7 +138,7 @@ std::pair<alignment_end, alignment_end> sw_sse2_byte(
 	/* 16 byte insertion extension vector */
 	simd_int vGapE = simdi8_set(gap_extend);
 
-	/* F from H before F decays by the smaller gap penalty, which equals F from H after F also when gap open is below gap extend */
+	/* F from H before F, also exact when gap open < gap extend */
 	simd_int vGapF = simdi8_set(std::min(gap_open, gap_extend));
 
 	/* 16 byte bias vector */
@@ -340,7 +340,7 @@ std::pair<alignment_end, alignment_end> sw_sse2_word(
 	/* 16 byte insertion extension vector */
 	simd_int vGapE = simdi16_set(gap_extend);
 
-	/* F from H before F decays by the smaller gap penalty, which equals F from H after F also when gap open is below gap extend */
+	/* F from H before F, also exact when gap open < gap extend */
 	simd_int vGapF = simdi16_set(std::min(gap_open, gap_extend));
 
 	simd_int vMaxScore = vZero; /* Trace the highest score of the whole SW matrix. */
@@ -857,7 +857,7 @@ s_align SmithWaterman::ssw_align_private (
 
 	int32_t query_length = profile->query_length;
 
-	// find the alignment position, unless the forward pass of several targets at once (SWIPE) found it
+	// find the end position unless SWIPE already did
 	s_align align = (forward != NULL) ? *forward : alignScoreEndPos<type>(db_sequence, db_length, gap_open, gap_extend, maskLen, isWordFirst);
 	// SWIPE starts 16 bit lanes where the byte pass would not have overflowed
 	if (forward != NULL && align.word == 1 && align.score1 + profile->bias < UCHAR_MAX) {
@@ -926,13 +926,13 @@ s_align SmithWaterman::alignScoreEndPos (
 	if (!profile->profile_byte) {
 		Debug(Debug::ERROR) << "Not initialized profile\n";
 	}
-	// 1. byte, unless the caller expects it to overflow
+	// byte pass unless it is expected to overflow
 	r.word = 0;
 	if (isWordFirst == false) {
 		bests = sw_sse2_byte<type>(db_sequence, 0, db_length, query_length, gap_open, gap_extend,
 					profile->profile_byte, UCHAR_MAX, profile->bias, maskLen, simdData);
 	}
-	// 2. word, with the byte result if the byte pass would not have overflowed
+	// word pass on overflow
 	if (isWordFirst || bests.first.score == 255) {
 		bests = sw_sse2_word<type>(db_sequence, 0, db_length, query_length, gap_open, gap_extend,
                     profile->profile_word, INT16_MAX, maskLen, simdData);

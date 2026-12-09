@@ -309,7 +309,7 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
             std::string queryToWrap;
             queryToWrap.reserve(maxSeqLen * 2);
 
-            // --aligner-mode 1: the forward passes of the hits of a query, several at once (SWIPE)
+            // --aligner-mode 1: align several hits at once (SWIPE)
             const bool isSwipeEnabled = (alignerMode == Parameters::ALIGNER_MODE_SWIPE && wrappedScoring == false && gapOpen >= gapExtend
                                          && Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS)
                                      && Parameters::isEqualDbtype(targetSeqType, Parameters::DBTYPE_AMINO_ACIDS));
@@ -354,7 +354,7 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                     qSeq.mapSequence(qId, queryDbKey, querySeqData, queryLen);
                     matcher.initQuery(&qSeq);
                     if (swipe != NULL) {
-                        // the hits that can be covered, in hit order; the incomplete lane batch is aligned one pair at a time
+                        // collect the hits that can be covered
                         swipeSequences.clear();
                         swipeOffsets.clear();
                         swipeLengths.clear();
@@ -375,6 +375,7 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                                 swipeIds.push_back(dbId);
                             }
                         }
+                        // the last partial batch aligns one pair at a time
                         const size_t lanes = VECSIZE_INT * 2;
                         const size_t count = swipeIds.size() / lanes * lanes;
                         for (size_t h = 0; h < swipeEntry.size(); h++) {

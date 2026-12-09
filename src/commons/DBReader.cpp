@@ -1581,7 +1581,7 @@ template <typename T> void DBReader<T>::setLocalBlocks(const std::string &localD
 
 template <typename T> void DBReader<T>::setLocalBlock(size_t block) {
     localBlocks[block] = 1;
-    // a cached block now takes local room, freeBlocks gives it back
+    // a cached block now counts as local
     const std::map<size_t, BatchReader::ReadRequest>::const_iterator cached = cachedBlocks.find(block);
     cachedLocalBlockSize += (cached != cachedBlocks.end()) ? cached->second.bytesToRead : 0;
 }
@@ -1664,7 +1664,7 @@ template <typename T> void DBReader<T>::decompressLoadedBuffer() {
             size_t size = ZSTD_decompressDCtx(dstream[thread_idx], request.destination + (frame * frameSize - request.fileOffset), frameSize,
                                                     compressedRequest.destination + (compressedOffset - compressedRequest.fileOffset), frameOffsets[fileIdx][frame + 1] - compressedOffset);
             if (ZSTD_isError(size) || size < std::min(frameSize, request.fileOffset + request.minBytesToRead - frame * frameSize)) {
-                Debug(Debug::ERROR) << request.fileName << " ZSTD_decompressDCtx " << (ZSTD_isError(size) ? ZSTD_getErrorName(size) : "frame is shorter than its seek table entry") << "\n";
+                Debug(Debug::ERROR) << "Cannot decompress " << request.fileName << ": " << (ZSTD_isError(size) ? ZSTD_getErrorName(size) : "frame is shorter than its seek table entry") << "\n";
                 EXIT(EXIT_FAILURE);
             }
         }
@@ -2204,7 +2204,7 @@ void DBReader<T>::removeDb(const std::string &databaseName){
     for (size_t i = 0; i < files.size(); ++i) {
         FileUtil::remove(files[i].c_str());
     }
-    // the S3 data files of a linfinity prefilter DB and the exchange files left by a failed kmermatcher
+    // linfinity prefilter and exchange files in S3
     if (S3Client::isEnabled()) {
         S3Client::removeFiles(databaseName + ".");
     }

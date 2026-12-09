@@ -51,26 +51,20 @@ public:
     static bool statSharedFile(const std::string &file, struct stat *sb = NULL);
     static std::string readFile(const std::string &file);
 
-    // stale NFS handles and lost connections that the file system reconnects
+    // stale NFS handles and lost connections
     static bool isTransientError(int error) {
         return error == EIO || error == ESTALE || error == ESHUTDOWN || error == ENOTCONN || error == ETIMEDOUT;
     }
-    // bytes done, fewer after an error or end of file (error 0)
     static size_t tryPreadAll(int fd, char *data, size_t size, size_t offset, int &readError);
-    // a pwrite that writes nothing is EIO
     static size_t tryPwriteAll(int fd, const char *data, size_t size, size_t offset, int &writeError);
-    // readError <= 0 is an end of file
     static bool waitBeforeReadRetry(int fd, const char *fileName, int readError, const char *reason, time_t &failedSince, unsigned int &attempts);
     static void preadAll(int fd, const char *fileName, char *data, size_t size, size_t offset);
-    // for pread/pwrite only, the file position starts at 0 again
     static void reopenFile(int fd, const char *fileName);
     static void pwriteAll(int fd, const char *fileName, const char *data, size_t size, size_t offset);
-    // pwrite head then data and fsync, after a transient error opens file with flags again and writes all again
     static void pwriteSynced(int &fd, const std::string &file, int flags, const char *data, size_t size, size_t offset, const char *head = NULL, size_t headSize = 0);
     // fd open for writing
     static void punchHole(int fd, const std::string &fileName, size_t offset, size_t size);
     static const size_t PUNCH_HOLE_ALIGNMENT = 1024 * 1024;
-    // whole aligned blocks only, the edges may belong to other readers
     static void punchWholeBlocks(int fd, const std::string &fileName, size_t offset, size_t size);
 
     static std::string dirName(const std::string &file);
@@ -103,11 +97,9 @@ public:
     static void copyFile(const char *src, const char *dst);
     static void copyFile(const std::string& src, const std::string& dst);
 
-    // copiedBytes is the copied or reserved prefix
     static std::string copyToLocalDir(const std::string &db, const std::string &localDir, int threads, std::vector<std::string> &copies, size_t &copiedBytes,
                                       const std::vector<std::vector<std::pair<size_t, size_t> > > &fileRanges, size_t maxBytes, bool isReservingOnly = false);
 
-    // 0 or the errno of the failed write
     static int copyRange(int sourceFd, const char *sourceName, int copyFd, char *buffer, size_t bytes, size_t offset);
 
     static FILE *openAndDelete(const char *fileName, const char *mode);
