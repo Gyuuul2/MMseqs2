@@ -301,7 +301,9 @@ static void writeClustering(DBWriter *dbWriter, const std::pair<DBKeyType, DBKey
     char buffer[32];
     DBKeyType previousRepresentativeKey = DB_KEY_INVALID;
     
+    Debug::Progress progress(dbSize);
     for (size_t i = 0; i < dbSize; i++) {
+        progress.updateProgress(i);
         DBKeyType currentRepresentativeKey = results[i].first;
         
         if (previousRepresentativeKey != currentRepresentativeKey) {
@@ -1283,6 +1285,7 @@ static WindowPlan planWindows(DBReader<DBKeyType> &alnDbr, DBReader<DBKeyType> *
 }
 
 int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &alnDbr, DBWriter *alnWriter) {
+    Timer timer;
     // load the indexes after planning the memory
     DBReader<DBKeyType> *seqDbr = new DBReader<DBKeyType>(
         par.db1.c_str(), par.db1Index.c_str(), par.threads,
@@ -1401,6 +1404,8 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
             keyCount += __builtin_popcountll(keyBits[i].keyMask);
         }
     }
+    Debug(Debug::INFO) << "Time for loading the indexes: " << timer.lap() << "\n";
+    timer.reset();
 
     // computeMemory counts the loaded indexes
     size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
@@ -1459,7 +1464,6 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
 
     std::thread clusterThread(clusterThreadFunc, assignedCluster);
     
-    Timer timer;
     timer.reset();
     // sort a windowed sequence index by id
     int seqIndexFd = -1;
@@ -1472,6 +1476,8 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         FileUtil::remove(seqIndexFile.c_str());
         writeIndexByPosition(*seqDbr, seqIndexText, seqIndexTextSize, dbSize, keyBits, seqDbr, NULL, seqLengths, splitMemory, par.threads, seqIndexFd, seqIndexFile);
         seqIndexData.close();
+        Debug(Debug::INFO) << "Time for ordering the sequence index: " << timer.lap() << "\n";
+        timer.reset();
     }
     const auto getSeqLen = [&](size_t id) -> size_t {
         return (seqLengths != NULL) ? seqLengths[id] : seqDbr->getSeqLen(id);
@@ -1504,6 +1510,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                           });
         }
         Debug(Debug::INFO) << "Time for length sort" << (lengthOrder == NULL ? " (already sorted)" : "") << ": " << timer.lap() << "\n";
+        timer.reset();
     }
     
     MemoryMapped prefIndexData;
@@ -1513,6 +1520,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         prefRepSizePair = new(std::nothrow) PrefInfo[dbSize];
         Util::checkAllocation(prefRepSizePair, "Can not allocate prefRepSizePair memory in ClusteringAlgorithms::execute");
         
+        Debug::Progress prefProgress((prefIndexTextSize + pageSize - 1) / pageSize);
 #pragma omp parallel
         {
             int thread_idx = 0;
@@ -1533,6 +1541,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 std::vector<DBReader<DBKeyType>::Index> entries;
 #pragma omp for schedule(dynamic, 16)
                 for (size_t page = 0; page < prefIndexTextSize; page += pageSize) {
+                    prefProgress.updateProgress();
                     alnDbr.readIndexLines(prefIndexText, page, std::min(prefIndexTextSize, page + pageSize), entries);
                     for (size_t j = 0; j < entries.size(); j++) {
                         if (isSeqKey(keyBits, seqDbr, entries[j].id)) {
@@ -1543,6 +1552,8 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
             }
         }
         SORT_PARALLEL(prefRepSizePair, prefRepSizePair + dbSize, PrefInfo::compareBySizeLengthAndId);
+        Debug(Debug::INFO) << "Time for ordering the representatives by prefilter size: " << timer.lap() << "\n";
+        timer.reset();
     }
 
     delete[] seqLengths;
@@ -1563,6 +1574,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         writeIndexByPosition(alnDbr, prefIndexText, prefIndexTextSize, dbSize, keyBits, seqDbr, positions, NULL, splitMemory, par.threads, prefIndexFd, prefIndexFile);
         delete[] positions;
         prefIndexData.close();
+        Debug(Debug::INFO) << "Time for ordering the prefilter index: " << timer.lap() << "\n";
     }
 
     timer.reset();
@@ -2138,6 +2150,8 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
     if (clusterThread.joinable()) {
         clusterThread.join(); 
     }
+    Debug(Debug::INFO) << "Time for aligning and clustering: " << timer.lap() << "\n";
+    timer.reset();
 
 #pragma omp parallel for schedule(static)
     for (size_t i = 0; i < dbSize; ++i) {
@@ -2204,6 +2218,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
     Debug(Debug::INFO) << "Number of clusters: " << clusterCount << "\n";
     
     writeClustering(&resultWriter, assignment, dbSize);
+    Debug(Debug::INFO) << "Time for writing the clusters: " << timer.lap() << "\n";
     
     delete[] assignedCluster;
     delete[] assignment;

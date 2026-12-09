@@ -29,6 +29,6 @@ Debug::~Debug(){
         std::cout << std::flush;
     } else if(level > WARNING && level <= debugLevel) {
         std::cout << buffer;
-//            std::cout << std::flush;
+        std::cout << std::flush;
     }
 }

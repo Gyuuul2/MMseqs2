@@ -2919,6 +2919,7 @@ void mergeKmerFilesAndOutput(DBWriter &dbw,
                              std::vector<char> &repSequence,
                              int numThreads, int maxIter, bool isStrandMask) {
     Debug(Debug::INFO) << "Merge splits ... ";
+    Timer timer;
 
     std::vector<std::vector<std::string>> threadedFiles;
     threadedFiles.resize(numThreads);
@@ -3088,6 +3089,7 @@ void mergeKmerFilesAndOutput(DBWriter &dbw,
             FileUtil::remove(file.c_str());
         }
     }
+    Debug(Debug::INFO) << timer.lap() << "\n";
 }
 
 template <int TYPE, typename T, typename posType, typename KmerPositionType>

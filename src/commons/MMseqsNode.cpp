@@ -879,6 +879,7 @@ void MMseqsNode::addPhaseValue(std::string &content, const std::string &name, co
 }
 
 void MMseqsNode::addPhaseTime(std::string &content, const std::string &phase, Timer &timer) {
+    Debug(Debug::INFO) << "Time for " << phase << ": " << timer.lap() << "\n";
     addPhaseSeconds(content, phase, timer.getTimediff());
     timer.reset();
 }
