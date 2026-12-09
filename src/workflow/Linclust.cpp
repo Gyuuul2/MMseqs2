@@ -226,12 +226,8 @@ int linclust(int argc, const char **argv, const Command& command) {
         MultiParam<NuclAA<float> > prevKmersPerSequenceScale = par.kmersPerSequenceScale;
         int prevKmerScoreMode = par.kmerScoreMode;
         int prevSeedMemberPerRep = par.seedMemberPerRep;
-        if (par.PARAM_SPACED_KMER_MODE.wasSet == false) {
-            par.spacedKmer = false;
-        }
-        if (par.PARAM_MASK_RESIDUES.wasSet == false) {
-            par.maskMode = false;
-        }
+        par.spacedKmer = false;
+        par.maskMode = false;
         cmd.addVariable("KMERMATCHER_PAR", par.createParameterString(par.kmermatcher).c_str());
         
         cmd.addVariable("VERBOSITY", par.createParameterString(par.onlyverbosity).c_str());
@@ -240,9 +236,7 @@ int linclust(int argc, const char **argv, const Command& command) {
         cmd.addVariable("LINCLUST_ITERATIONS", SSTR(par.linclustIterations).c_str());
 
         if (par.linclustIterations > 1) {
-            if (par.PARAM_SPACED_KMER_MODE.wasSet == false) {
-                par.spacedKmer = true;
-            }
+            par.spacedKmer = true;
             par.kmersPerSequenceScale.values.first += 0.1f;
             par.kmersPerSequenceScale.values.second += 0.1f;
             // up to seq. id 0.5 self score k-mers and seed members
