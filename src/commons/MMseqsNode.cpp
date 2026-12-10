@@ -131,6 +131,7 @@ static std::string readPolledFile(const std::string &file) {
 
 static const size_t WAIT_WARNING_SECONDS = 600;
 static const double PROGRESS_LINE_SECONDS = 60;
+static const double PROGRESS_STALL_SECONDS = 600;
 
 MMseqsNode::WaitWarning::WaitWarning() : start(time(NULL)), nextSeconds(WAIT_WARNING_SECONDS) {}
 
@@ -914,22 +915,23 @@ void MMseqsNode::writeNodeLog(const std::string &file) {
 }
 
 void MMseqsNode::printProgress(Progress &progress, size_t before, size_t after, size_t total) {
-    size_t from = std::min(before, total) * 100 / std::max(total, (size_t) 1);
-    size_t to = std::min(after, total) * 100 / std::max(total, (size_t) 1);
+    size_t from = std::min(before, total) * 1000 / std::max(total, (size_t) 1);
+    size_t to = std::min(after, total) * 1000 / std::max(total, (size_t) 1);
     if (from >= to) {
         return;
     }
     std::lock_guard<std::mutex> lock(progressMutex);
     double seconds = progress.timer.getTimediff();
-    if (to <= progress.printedPercent || (to < 100 && seconds < progress.printedSeconds + PROGRESS_LINE_SECONDS)) {
+    double lineSeconds = (to / 10 > progress.printedPermille / 10) ? PROGRESS_LINE_SECONDS : PROGRESS_STALL_SECONDS;
+    if (to <= progress.printedPermille || (to < 1000 && seconds < progress.printedSeconds + lineSeconds)) {
         return;
     }
-    progress.printedPercent = to;
+    progress.printedPermille = to;
     progress.printedSeconds = seconds;
     const size_t barWidth = 65;
-    std::string bar(to * barWidth / 100, '=');
+    std::string bar(to * barWidth / 1000, '=');
     bar.append(barWidth - bar.size(), ' ');
-    Debug(Debug::INFO) << "[" << bar << "] " << to << "% " << progress.timer.lapProgress() << "\n";
+    Debug(Debug::INFO) << "[" << bar << "] " << to / 10 << "." << to % 10 << "% " << progress.timer.lapProgress() << "\n";
 }
 
 std::string MMseqsNode::formatBytes(size_t bytes) {

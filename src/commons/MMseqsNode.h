@@ -169,9 +169,9 @@ public:
     static void printPhaseValues(const std::string &values);
     static void writeNodeLog(const std::string &file);
     struct Progress {
-        Progress() : printedPercent(0), printedSeconds(0) {}
+        Progress() : printedPermille(0), printedSeconds(0) {}
         Timer timer;
-        size_t printedPercent;
+        size_t printedPermille;
         double printedSeconds;
     };
     static void printProgress(Progress &progress, size_t before, size_t after, size_t total);

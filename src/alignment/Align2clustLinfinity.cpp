@@ -2012,6 +2012,8 @@ struct TargetAligners {
     SwipeTargets swipeTargets;
     NucleotideAligners *nucleotideAligners;
     UngappedLanes ungappedLanes;
+    DBKeyType mappedRepKey;
+    std::string querySeqBuffer;
 
     TargetAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen)
         : query(maxSeqLen, scoring.seqType, scoring.subMat, 0, false, par.compBiasCorrection),
@@ -2021,7 +2023,7 @@ struct TargetAligners {
                        -scoring.alignerGapOpen, -scoring.gapExtend, scoring.memoryLimit, scoring.threads),
           swipeTargets(scoring),
           nucleotideAligners(scoring.isNucleotide ? new NucleotideAligners(par, scoring, maxSeqLen, 2) : NULL),
-          ungappedLanes(par, scoring, blockAligner, query, maxSeqLen) {}
+          ungappedLanes(par, scoring, blockAligner, query, maxSeqLen), mappedRepKey(DB_KEY_INVALID) {}
 
     ~TargetAligners() {
         delete nucleotideAligners;
@@ -4979,6 +4981,10 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         for (size_t i = 0; i < fetchBuffers.size(); i++) {
             fetchMemory += fetchBuffers[i].memorySize();
         }
+        // the next fetch refills the last idle buffer in place
+        if (idleFetches.empty() == false) {
+            fetchMemory -= std::min(idleFetches.back()->memorySize(), limitedFetchSize);
+        }
         for (size_t i = 0; i + 1 < idleFetches.size() && fetchMemory + limitedFetchSize > fetchBudget; i++) {
             FetchedSequences &idle = *idleFetches[i];
             fetchMemory -= idle.memorySize();
@@ -5176,11 +5182,17 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                             threadTargetAligners[thread_idx] = aligners;
                         }
                         if (isRepMapped == false) {
+                            // a long rep spans several batches, map a copy once per thread
+                            bool isSameRep = aligners->mappedRepKey == repKey;
                             if (scoring.isNucleotide) {
-                                aligners->nucleotideAligners->startRep();
+                                aligners->nucleotideAligners->startRep(isSameRep);
                             }
-                            aligners->query.mapSequence(repKey, repKey, repData, repLength);
-                            aligners->blockAligner.setQuery(&aligners->query);
+                            if (isSameRep == false) {
+                                aligners->querySeqBuffer.assign(repData, repLength);
+                                aligners->query.mapSequence(repKey, repKey, aligners->querySeqBuffer.c_str(), repLength);
+                                aligners->blockAligner.setQuery(&aligners->query);
+                                aligners->mappedRepKey = repKey;
+                            }
                             aligners->swipeTargets.startRep(record.repOrderKeyFirstTarget.repKey);
                             aligners->ungappedLanes.clear(0);
                             isRepMapped = true;
@@ -6156,7 +6168,8 @@ int align2clustLinfinity(Parameters &par) {
     // member key 7 words + 2 flags, pending part 9 + 2, accepted pair 25 + 1
     size_t memberKeyBudget = std::max((size_t) 1, 2 * std::min(memoryLimit, smallestMemoryLimit) / MEMBER_SPLIT_MEMORY_DIVISOR / ((7 + 9 + 25) * sizeof(uint64_t) + 5));
     if (MMseqsNode::isMaster()) {
-        Debug(Debug::INFO) << "Aligning the candidate pairs on " << alignNodeCount << " of " << MMseqsNode::count << " nodes and clustering the accepted pairs on node 0\n";
+        Debug(Debug::INFO) << "Aligning the candidate pairs on " << alignNodeCount << " of " << MMseqsNode::count << " nodes and clustering the accepted pairs on node 0"
+                           << ((par.clusteringMode == Parameters::SET_COVER) ? "" : "; the longest representatives come first, so the progress bar starts slowly and then speeds up") << "\n";
         std::string layout;
         MMseqsNode::addPhaseValue(layout, "Layout", "the aligning nodes share " + SSTR(targetSplitCount) + " target splits with " + MMseqsNode::formatBytes(totalSize) + " of sequences and read "
                                   + SSTR(prefEntryCount) + " candidate pair entries in " + SSTR(windows.size()) + " windows; node 0 clusters ("

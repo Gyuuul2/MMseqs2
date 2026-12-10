@@ -1509,7 +1509,8 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                               return first < second;
                           });
         }
-        Debug(Debug::INFO) << "Time for length sort" << (lengthOrder == NULL ? " (already sorted)" : "") << ": " << timer.lap() << "\n";
+        Debug(Debug::INFO) << "Time for length sort" << (lengthOrder == NULL ? " (already sorted)" : "") << ": " << timer.lap()
+                           << "; the longest representatives come first, so the progress bar starts slowly and then speeds up\n";
         timer.reset();
     }
     
@@ -1581,7 +1582,8 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
 
     size_t endRange = (mode == Parameters::SET_COVER) ? dbSize : alnDbr.getSize();
     unsigned int swMode = Alignment::initSWMode(par.alignmentMode, par.covThr, par.seqIdThr);
-    Debug::Progress progress(endRange);
+    MMseqsNode::Progress progress;
+    size_t startedReps = 0;
     // read the next prefilter window ahead
     size_t windowEnd = plan.isPrefBatched ? 0 : endRange;
     size_t nextWindowEnd = 0;
@@ -1947,7 +1949,8 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
             }
 #pragma omp for schedule(dynamic, 1) nowait
             for (size_t i = windowBegin; i < windowEnd; i++) {
-                progress.updateProgress();
+                size_t started = __sync_add_and_fetch(&startedReps, 1);
+                MMseqsNode::printProgress(progress, started - 1, started, endRange);
                 if (swipeTargets.targetKeys.empty() || swipeTargets.targetKeys.size() + acceptedTargets.size() + pendingResults.size() >= SwipeExtender::LANES * SwipeExtender::LANES) {
                     alignPendingResults(false);
                 }
