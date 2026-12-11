@@ -34,9 +34,9 @@ int linclust(int argc, const char **argv, const Command& command) {
     par.parseParameters(argc, argv, command, false, 0, 0);
     const int dbType = FileUtil::parseDbType(par.db1.c_str());
     const bool isNucleotide = Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES);
-    // ungapped scans of long nucleotide pairs are slow
-    if (isNucleotide && par.linclustVersion == Parameters::LINCLUST_VERSION2 && par.PARAM_DIAGONAL_MODE.wasSet == false) {
-        par.diagonalMode = Parameters::DIAGONAL_MODE_KMER;
+    // linclust2 aligns amino acids on the best ungapped diagonal
+    if (isNucleotide == false && par.linclustVersion == Parameters::LINCLUST_VERSION2 && par.PARAM_DIAGONAL_MODE.wasSet == false) {
+        par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
     }
     std::string tmpDir = par.db3;
     std::string hash = SSTR(par.hashParameter(command.databases, par.filenames, par.linclustworkflow));

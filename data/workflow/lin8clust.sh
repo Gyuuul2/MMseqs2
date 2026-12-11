@@ -198,7 +198,7 @@ if [ "$LINCLUST_ITERATIONS" -ge 2 ]; then
 fi
 
 for PID in $PIDS; do
-    wait "$PID"
+    wait "$PID" || fail "rmdb died"
 done
 
 if [ -n "$REMOVE_TMP" ]; then
