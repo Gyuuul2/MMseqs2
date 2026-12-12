@@ -650,6 +650,7 @@ public:
     bool useHeaderFile;
     int writeLookup;
     int compressHeaders;
+    int parallelRead;
 
     // result2flat
     bool useHeader;
@@ -1059,6 +1060,7 @@ public:
     PARAMETER(PARAM_SHUFFLE)
     PARAMETER(PARAM_WRITE_LOOKUP)
     PARAMETER(PARAM_COMPRESS_HEADERS)
+    PARAMETER(PARAM_PARALLEL_READ)
 
     // convert2fasta
     PARAMETER(PARAM_USE_HEADER_FILE)

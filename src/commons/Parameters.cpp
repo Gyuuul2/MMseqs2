@@ -233,6 +233,7 @@ Parameters::Parameters():
         PARAM_SHUFFLE(PARAM_SHUFFLE_ID, "--shuffle", "Shuffle input database", "Shuffle input database", typeid(bool), (void *) &shuffleDatabase, ""),
         PARAM_WRITE_LOOKUP(PARAM_WRITE_LOOKUP_ID, "--write-lookup", "Write lookup file", "write .lookup file containing mapping from internal id, fasta id and file number", typeid(int), (void *) &writeLookup, "^[0-1]{1}", MMseqsParameter::COMMAND_EXPERT),
         PARAM_COMPRESS_HEADERS(PARAM_COMPRESS_HEADERS_ID, "--compress-headers", "Compress headers", "Compress the header data into seekable zstd frames (linfinity databases only, --createdb-mode 3)", typeid(int), (void *) &compressHeaders, "^[0-1]{1}$", MMseqsParameter::COMMAND_EXPERT),
+        PARAM_PARALLEL_READ(PARAM_PARALLEL_READ_ID, "--parallel-read", "Read input files in parallel", "Read the input files in parallel with one thread per file, each file is read twice (--createdb-mode 0 and 4, regular files only)", typeid(int), (void *) &parallelRead, "^[0-1]{1}$", MMseqsParameter::COMMAND_EXPERT),
         PARAM_USE_HEADER_FILE(PARAM_USE_HEADER_FILE_ID, "--use-header-file", "Use header DB", "use the sequence header DB instead of the body to map the entry keys", typeid(bool), (void *) &useHeaderFile, ""),
         // setextendeddbtype
         PARAM_EXTENDED_DBTYPE(PARAM_EXTENDED_DBTYPE_ID, "--extended-dbtype", "Extended dbtype", "Set extended dbtype 1: compressed, 2: need src, 4: context pseudoe cnts", typeid(int), (void *) &extendedDbtype, "^[0-4]{1}"),
@@ -939,6 +940,7 @@ Parameters::Parameters():
     createdb.push_back(&PARAM_CREATEDB_MODE);
     createdb.push_back(&PARAM_WRITE_LOOKUP);
     createdb.push_back(&PARAM_COMPRESS_HEADERS);
+    createdb.push_back(&PARAM_PARALLEL_READ);
     createdb.push_back(&PARAM_ID_OFFSET);
     createdb.push_back(&PARAM_SPLIT_MEMORY_LIMIT);
     createdb.push_back(&PARAM_LOCAL_TMP);
@@ -2711,6 +2713,7 @@ void Parameters::setDefaults() {
     shuffleDatabase = true;
     writeLookup = true;
     compressHeaders = 1;
+    parallelRead = 0;
 
     // format alignment
     formatAlignmentMode = FORMAT_ALIGNMENT_BLAST_TAB;
