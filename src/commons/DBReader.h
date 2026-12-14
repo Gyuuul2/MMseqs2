@@ -303,15 +303,16 @@ public:
 
     void remapData();
 
-    // linfinity sequences
+    // linfinity, or a standard database after openBatchReader (key ranges are ids and need offsets in id order)
     void loadData(size_t keyBegin, size_t keyEnd);
     void prefetchData(size_t keyBegin, size_t keyEnd);
-    void startLoadData(size_t keyBegin, size_t keyEnd, size_t readSize);
-    size_t waitForLoadedData();
-    size_t getPrefetchBufferSize(size_t keyBegin, size_t keyEnd);
     void loadData(const std::vector<DBKeyType> &keys, size_t freeKeyEnd = SIZE_MAX);
     void prefetchData(const std::vector<DBKeyType> &keys);
     void openBatchReader();
+    // linfinity
+    void startLoadData(size_t keyBegin, size_t keyEnd, size_t readSize);
+    size_t waitForLoadedData();
+    size_t getPrefetchBufferSize(size_t keyBegin, size_t keyEnd);
     void setBlockCacheSize(size_t cacheSize);
     size_t getKeyBlock(size_t key) const;
     const std::vector<size_t> &getBlockKeyOffsets() const { return blockKeyOffsets; }
@@ -612,6 +613,7 @@ public:
     // linfinity
     std::vector<size_t> getFileKeyOffsets(size_t fileCount);
     std::vector<size_t> getEvenNodeKeyOffsets(size_t nodeCount);
+    // at most splitSize bytes, a longer entry alone (also standard databases with offsets in id order, without keySize)
     std::vector<size_t> getSplitKeyOffsets(size_t keyBegin, size_t keyEnd, size_t splitSize, size_t keySize);
     size_t findIdRange(size_t id);
     size_t getRangeEndId(size_t range);
@@ -637,6 +639,7 @@ private:
         }
         return pos;
     }
+    size_t findEntryInDataFile(const Index &entry, size_t &fileOffset, size_t &readLength);
     size_t findEntryByIndexColumn(size_t column, size_t value);
     size_t planReadRequests(size_t keyBegin, size_t keyEnd, bool isReadingOffsets, std::vector<BatchReader::ReadRequest> &readRequests,
                             std::vector<size_t> &entryOffsets, std::vector<size_t> &keys,

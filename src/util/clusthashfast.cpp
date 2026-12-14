@@ -79,7 +79,7 @@ static size_t findHashStart(const HashEntry *hashIdPairs, size_t pos, size_t end
 static void cutThreadOffsets(const HashEntry *hashIdPairs, size_t begin, size_t end, std::vector<size_t> &threadOffsets) {
     size_t threads = threadOffsets.size() - 1;
     for (size_t thread = 0; thread < threads; thread++) {
-        threadOffsets[thread] = findHashStart(hashIdPairs, begin + (end - begin) / threads * thread, end);
+        threadOffsets[thread] = findHashStart(hashIdPairs, begin + (end - begin) * thread / threads, end);
     }
     threadOffsets[threads] = end;
 }
@@ -167,22 +167,22 @@ static size_t removeSingletons(HashEntry *hashIdPairs, size_t seqCount, uint64_t
     return candidateCount;
 }
 
-static size_t loadReadChunk(DBReader<DBKeyType> &reader, size_t firstKey, size_t seqCount, size_t readChunkSeqCount, size_t readChunkBegin) {
-    size_t readChunkEnd = std::min(readChunkBegin + readChunkSeqCount, seqCount);
-    reader.loadData(firstKey + readChunkBegin, firstKey + readChunkEnd);
-    if (readChunkEnd < seqCount) {
-        reader.prefetchData(firstKey + readChunkEnd, firstKey + std::min(readChunkEnd + readChunkSeqCount, seqCount));
+static void loadReadChunk(DBReader<DBKeyType> &reader, size_t firstKey, const std::vector<size_t> &readChunkOffsets, size_t chunk) {
+    reader.loadData(firstKey + readChunkOffsets[chunk], firstKey + readChunkOffsets[chunk + 1]);
+    if (chunk + 2 < readChunkOffsets.size()) {
+        reader.prefetchData(firstKey + readChunkOffsets[chunk + 1], firstKey + readChunkOffsets[chunk + 2]);
     }
-    return readChunkEnd;
 }
 
 static std::vector<std::pair<size_t, size_t>> setupHashRanges(DBReader<DBKeyType> &reader, const BaseMatrix *subMat, size_t maxSeqLen,
-                                                              size_t firstKey, size_t seqCount, size_t readChunkSeqCount, size_t maxRangeSeqCount) {
+                                                              size_t firstKey, const std::vector<size_t> &readChunkOffsets, size_t maxRangeSeqCount) {
     size_t *hashDist = new(std::nothrow) size_t[USHRT_MAX + 1];
     Util::checkAllocation(hashDist, "Can not allocate hashDist memory in clusthashfast");
     memset(hashDist, 0, sizeof(size_t) * (USHRT_MAX + 1));
-    for (size_t readChunkBegin = 0; readChunkBegin < seqCount; readChunkBegin += readChunkSeqCount) {
-        size_t readChunkEnd = loadReadChunk(reader, firstKey, seqCount, readChunkSeqCount, readChunkBegin);
+    for (size_t chunk = 0; chunk + 1 < readChunkOffsets.size(); chunk++) {
+        size_t readChunkBegin = readChunkOffsets[chunk];
+        size_t readChunkEnd = readChunkOffsets[chunk + 1];
+        loadReadChunk(reader, firstKey, readChunkOffsets, chunk);
 #pragma omp parallel
         {
             unsigned int thread_idx = 0;
@@ -220,11 +220,13 @@ static std::vector<std::pair<size_t, size_t>> setupHashRanges(DBReader<DBKeyType
     return hashRanges;
 }
 
-static size_t fillHashRange(DBReader<DBKeyType> &reader, const BaseMatrix *subMat, size_t maxSeqLen, size_t firstKey, size_t seqCount, size_t readChunkSeqCount,
+static size_t fillHashRange(DBReader<DBKeyType> &reader, const BaseMatrix *subMat, size_t maxSeqLen, size_t firstKey, const std::vector<size_t> &readChunkOffsets,
                             const std::pair<size_t, size_t> &hashRange, HashEntry *hashIdPairs, MemberBits *memberBits) {
     size_t rangeSeqCount = 0;
-    for (size_t readChunkBegin = 0; readChunkBegin < seqCount; readChunkBegin += readChunkSeqCount) {
-        size_t readChunkEnd = loadReadChunk(reader, firstKey, seqCount, readChunkSeqCount, readChunkBegin);
+    for (size_t chunk = 0; chunk + 1 < readChunkOffsets.size(); chunk++) {
+        size_t readChunkBegin = readChunkOffsets[chunk];
+        size_t readChunkEnd = readChunkOffsets[chunk + 1];
+        loadReadChunk(reader, firstKey, readChunkOffsets, chunk);
 #pragma omp parallel
         {
             unsigned int thread_idx = 0;
@@ -264,8 +266,18 @@ static size_t fillHashRange(DBReader<DBKeyType> &reader, const BaseMatrix *subMa
     return rangeSeqCount;
 }
 
-static void copyBatchSeqs(DBReader<DBKeyType> &reader, size_t firstKey, size_t seqCount, size_t readChunkSeqCount, const HashEntry *batchHashIdPairs, size_t batchSeqCount,
-                          MemberBits *memberBits, char *batchSeqs) {
+static bool isSingleton(const HashEntry *hashIdPairs, size_t seqCount, size_t pos) {
+    return (pos == 0 || hashIdPairs[pos - 1].hash != hashIdPairs[pos].hash) && (pos + 1 == seqCount || hashIdPairs[pos + 1].hash != hashIdPairs[pos].hash);
+}
+
+static const char *getBatchSeq(const MemberBits *memberBits, const char *batchSeqs, const size_t *batchSeqOffsets, size_t pos, size_t length) {
+    size_t member = getMemberIndex(memberBits, pos);
+    return batchSeqs + ((batchSeqOffsets != NULL) ? batchSeqOffsets[member] : member * length);
+}
+
+// batchSeqOffsets is the start of batchSeqs, NULL if all sequences have one length and no singletons are left
+static void copyBatchSeqs(DBReader<DBKeyType> &reader, size_t firstKey, size_t seqCount, const std::vector<size_t> &readChunkOffsets, const HashEntry *batchHashIdPairs, size_t batchSeqCount,
+                          MemberBits *memberBits, char *batchSeqs, size_t *batchSeqOffsets) {
     if (batchSeqCount == 0) {
         reader.releaseDataPages();
         return;
@@ -274,6 +286,9 @@ static void copyBatchSeqs(DBReader<DBKeyType> &reader, size_t firstKey, size_t s
     memset(memberBits, 0, sizeof(MemberBits) * (seqCount / 64 + 1));
 #pragma omp parallel for
     for (size_t i = 0; i < batchSeqCount; i++) {
+        if (batchSeqOffsets != NULL && isSingleton(batchHashIdPairs, batchSeqCount, i)) {
+            continue;
+        }
         size_t pos = batchHashIdPairs[i].id - firstKey;
         __sync_fetch_and_or(&memberBits[pos / 64].memberMask, 1ull << (pos % 64));
     }
@@ -284,11 +299,28 @@ static void copyBatchSeqs(DBReader<DBKeyType> &reader, size_t firstKey, size_t s
         memberCount += __builtin_popcountll(memberBits[i].memberMask);
     }
 
+    if (batchSeqOffsets != NULL) {
+#pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < seqCount / 64 + 1; i++) {
+            size_t member = memberBits[i].membersBefore;
+            for (uint64_t memberMask = memberBits[i].memberMask; memberMask != 0; memberMask &= memberMask - 1) {
+                batchSeqOffsets[member++] = reader.getSeqLen(firstKey + i * 64 + __builtin_ctzll(memberMask));
+            }
+        }
+        size_t offset = memberCount * sizeof(size_t);
+        for (size_t member = 0; member < memberCount; member++) {
+            size_t seqLength = batchSeqOffsets[member];
+            batchSeqOffsets[member] = offset;
+            offset += seqLength;
+        }
+    }
+
     // free the prefetched read chunk for the key list
     reader.releaseDataPages();
     std::vector<DBKeyType> readChunkKeys;
-    for (size_t readChunkBegin = 0; readChunkBegin < seqCount; readChunkBegin += readChunkSeqCount) {
-        size_t readChunkEnd = std::min(readChunkBegin + readChunkSeqCount, seqCount);
+    for (size_t chunk = 0; chunk + 1 < readChunkOffsets.size(); chunk++) {
+        size_t readChunkBegin = readChunkOffsets[chunk];
+        size_t readChunkEnd = readChunkOffsets[chunk + 1];
         size_t firstMember = memberBits[readChunkBegin / 64].membersBefore;
         size_t endMember = (readChunkEnd < seqCount) ? memberBits[readChunkEnd / 64].membersBefore : memberCount;
         if (firstMember == endMember) {
@@ -314,7 +346,11 @@ static void copyBatchSeqs(DBReader<DBKeyType> &reader, size_t firstKey, size_t s
                 size_t member = memberBits[i].membersBefore;
                 for (uint64_t memberMask = memberBits[i].memberMask; memberMask != 0; memberMask &= memberMask - 1) {
                     size_t id = firstKey + i * 64 + __builtin_ctzll(memberMask);
-                    memcpy(batchSeqs + member * length, reader.getData(id, thread_idx), length);
+                    if (batchSeqOffsets != NULL) {
+                        memcpy(batchSeqs + batchSeqOffsets[member], reader.getData(id, thread_idx), reader.getSeqLen(id));
+                    } else {
+                        memcpy(batchSeqs + member * length, reader.getData(id, thread_idx), length);
+                    }
                     member++;
                 }
             }
@@ -340,9 +376,6 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     // compressed or padded entries share one buffer per thread
     const bool isCopyingRepSeq = reader.isCompressed() || (DBReader<DBKeyType>::getExtendedDbtype(reader.getDbtype()) & Parameters::DBTYPE_EXTENDED_GPU);
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(reader.getDbtype()) & Parameters::DBTYPE_EXTENDED_LINFINITY;
-    if (isLinfinity == false && par.preloadMode != Parameters::PRELOAD_MODE_MMAP) {
-        reader.readMmapedDataInMemory();
-    }
 
     std::vector<LengthRange> nodeLengthRanges;
     if (isLinfinity) {
@@ -443,6 +476,33 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
         }
     }
     splitRangeOffsets.push_back(nodeLengthRanges.size() - 1);
+
+    // compare hash groups of a standard database in batches if its sequences do not fit next to the hash entries
+    bool isReadingBatches = false;
+    size_t batchLimit = 0;
+    if (isLinfinity == false && par.preloadMode == Parameters::PRELOAD_MODE_AUTO) {
+        // a subset maps about one page more than its length per entry, at most the whole files
+        size_t neededMemory = localKeyCount * hashEntrySize + std::min(reader.getTotalDataSize(), reader.getDataSize() + localKeyCount * Util::getPageSize());
+        if (neededMemory > splitMemoryLimit) {
+            size_t memberBitsSize = (localKeyCount / 64 + 1) * sizeof(MemberBits);
+            size_t freeMemory = splitMemoryLimit - std::min(splitMemoryLimit, localKeyCount * hashEntrySize + memberBitsSize);
+            // two read buffers take at most half
+            readChunkSize = std::min(readChunkSize, freeMemory / 4);
+            batchLimit = freeMemory - 2 * readChunkSize;
+            // each batch scans the member bits, do not scan more than a batch holds
+            isReadingBatches = isCopyingRepSeq == false && reader.isSortedByOffset() && batchLimit > memberBitsSize;
+            if (isReadingBatches == false) {
+                Debug(Debug::WARNING) << "The sequences and their hash entries need " << MMseqsNode::formatBytes(neededMemory) << ", more than the free memory of "
+                                      << MMseqsNode::formatBytes(splitMemoryLimit) << ", the sequences are mapped and read in random order. Please increase --split-memory-limit\n";
+            }
+        }
+    }
+    if (isReadingBatches) {
+        FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + reader.getDataFileCnt());
+        reader.openBatchReader();
+    } else if (isLinfinity == false && par.preloadMode != Parameters::PRELOAD_MODE_MMAP) {
+        reader.readMmapedDataInMemory();
+    }
     HashEntry *hashIdPairs = NULL;
     size_t allocatedHashEntryCount = 0;
 
@@ -481,9 +541,18 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
             splitPairCount = 0;
         }
 
-        size_t readChunkSeqCount = isCopyingSeqs ? std::min(readChunkSize / (length + 2) / 64 * 64, splitSeqCount) : splitSeqCount;
+        std::vector<size_t> readChunkOffsets;
+        if (isReadingBatches) {
+            readChunkOffsets = reader.getSplitKeyOffsets(0, splitSeqCount, readChunkSize, 0);
+        } else {
+            size_t readChunkSeqCount = isCopyingSeqs ? std::min(readChunkSize / (length + 2) / 64 * 64, splitSeqCount) : splitSeqCount;
+            for (size_t readChunkBegin = 0; readChunkBegin < splitSeqCount; readChunkBegin += readChunkSeqCount) {
+                readChunkOffsets.push_back(readChunkBegin);
+            }
+            readChunkOffsets.push_back(splitSeqCount);
+        }
         size_t hashedSeqCapacity = isLargeLength ? hashIdPairsCapacity[splitRangeOffsets[split]] : splitSeqCount;
-        bool canStoreHashIdPairs = hashedSeqCapacity >= splitSeqCount;
+        bool isSortedInBatches = isReadingBatches || (isCopyingSeqs && hashedSeqCapacity >= splitSeqCount);
         bool isNextPrefetched = false;
 
         if (allocatedHashEntryCount < hashedSeqCapacity) {
@@ -498,18 +567,59 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
         std::vector<size_t> copyBatchOffsets(1, 0);
         MemberBits *memberBits = NULL;
         char *batchSeqs = NULL;
-        if (isLargeLength) {
+        size_t *batchSeqOffsets = NULL;
+        if (isLargeLength || isReadingBatches) {
             memberBits = new(std::nothrow) MemberBits[splitSeqCount / 64 + 1];
             Util::checkAllocation(memberBits, "Can not allocate member bit memory in clusthashfast");
         }
 
-        if (isCopyingSeqs && canStoreHashIdPairs) {
-            for (size_t readChunkBegin = 0; readChunkBegin < splitSeqCount; readChunkBegin += readChunkSeqCount) {
-                size_t readChunkEnd = loadReadChunk(reader, splitFirstKey, splitSeqCount, readChunkSeqCount, readChunkBegin);
+        if (isSortedInBatches) {
+            for (size_t chunk = 0; chunk + 1 < readChunkOffsets.size(); chunk++) {
+                loadReadChunk(reader, splitFirstKey, readChunkOffsets, chunk);
                 fillHashIdPairs(reader, subMat, par.maxSeqLen, nodeLengthRanges.data() + splitRangeOffsets[split], splitRangeOffsets[split + 1] - splitRangeOffsets[split],
-                                splitFirstKey + readChunkBegin, splitFirstKey + readChunkEnd, hashIdPairs + readChunkBegin);
+                                splitFirstKey + readChunkOffsets[chunk], splitFirstKey + readChunkOffsets[chunk + 1], hashIdPairs + readChunkOffsets[chunk]);
             }
             SORT_PARALLEL(hashIdPairs, hashIdPairs + splitSeqCount, HashEntry::compareByHashAndId);
+        }
+        if (isReadingBatches) {
+            // threads copy whole words of member bits, so chunks start at a multiple of 64
+            for (size_t chunk = 1; chunk + 1 < readChunkOffsets.size(); chunk++) {
+                readChunkOffsets[chunk] = readChunkOffsets[chunk] / 64 * 64;
+            }
+            readChunkOffsets.erase(std::unique(readChunkOffsets.begin(), readChunkOffsets.end()), readChunkOffsets.end());
+
+            // cut the sorted entries at hash groups into parts and pack whole parts into batches
+            std::vector<size_t> partOffsets(16 * std::max(static_cast<size_t>(par.threads), reader.getDataSize() / batchLimit) + 1);
+            cutThreadOffsets(hashIdPairs, 0, splitSeqCount, partOffsets);
+            std::vector<size_t> partSizes(partOffsets.size() - 1);
+#pragma omp parallel for schedule(dynamic, 1) num_threads(par.threads)
+            for (size_t part = 0; part < partSizes.size(); part++) {
+                size_t partSize = 0;
+                for (size_t i = partOffsets[part]; i < partOffsets[part + 1]; i++) {
+                    partSize += isSingleton(hashIdPairs, splitSeqCount, i) ? 0 : reader.getSeqLen(hashIdPairs[i].id) + sizeof(size_t);
+                }
+                partSizes[part] = partSize;
+            }
+            size_t batchSize = 0;
+            size_t largestBatchSize = 0;
+            for (size_t part = 0; part < partSizes.size(); part++) {
+                if (batchSize > 0 && batchSize + partSizes[part] > batchLimit) {
+                    copyBatchOffsets.push_back(partOffsets[part]);
+                    batchSize = 0;
+                }
+                batchSize += partSizes[part];
+                largestBatchSize = std::max(largestBatchSize, batchSize);
+            }
+            copyBatchOffsets.push_back(splitSeqCount);
+            Debug(Debug::INFO) << "Sequences do not fit into memory and are compared in " << copyBatchOffsets.size() - 1 << " batches\n";
+            if (largestBatchSize > batchLimit) {
+                Debug(Debug::WARNING) << "The largest batch of hash groups needs " << MMseqsNode::formatBytes(largestBatchSize) << ", more than the free memory of "
+                                      << MMseqsNode::formatBytes(batchLimit) << ". Please increase --split-memory-limit\n";
+            }
+            batchSeqs = new(std::nothrow) char[largestBatchSize];
+            Util::checkAllocation(batchSeqs, "Can not allocate sequence memory in clusthashfast");
+            batchSeqOffsets = (size_t *) batchSeqs;
+        } else if (isSortedInBatches) {
             size_t candidateCount = removeSingletons(hashIdPairs, splitSeqCount, representativeBits, localFirstKey, taskOffsets);
             // cut the candidates at hash groups into copy batches
             size_t copyCapacity = (hashedSeqCapacity - candidateCount) * sizeof(HashEntry) / length;
@@ -520,7 +630,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                 }
                 // a hash group does not fit, use hash ranges
                 if (hashGroupEnd - hashGroupBegin > copyCapacity) {
-                    canStoreHashIdPairs = false;
+                    isSortedInBatches = false;
                     break;
                 }
                 if (hashGroupEnd - copyBatchOffsets.back() > copyCapacity) {
@@ -534,12 +644,12 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
             batchSeqs = (char *) (hashIdPairs + candidateCount);
         }
 
-        if (isLargeLength && canStoreHashIdPairs == false) {
+        if (isLargeLength && isSortedInBatches == false) {
             // copy the sequences of a hash range after its hashIdPairs
             size_t maxRangeSeqCount = hashedSeqCapacity * sizeof(HashEntry) / (sizeof(HashEntry) + length);
-            hashRanges = setupHashRanges(reader, subMat, par.maxSeqLen, splitFirstKey, splitSeqCount, readChunkSeqCount, maxRangeSeqCount);
+            hashRanges = setupHashRanges(reader, subMat, par.maxSeqLen, splitFirstKey, readChunkOffsets, maxRangeSeqCount);
             batchSeqs = isCopyingSeqs ? (char *) (hashIdPairs + maxRangeSeqCount) : NULL;
-        } else if (isLargeLength == false) {
+        } else if (isSortedInBatches == false) {
             // hash while the rest of the split is read
             reader.startLoadData(splitFirstKey, splitFirstKey + splitSeqCount, readChunkSize);
             for (size_t readChunkBegin = splitFirstKey; readChunkBegin < splitFirstKey + splitSeqCount;) {
@@ -561,27 +671,27 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
             }
         }
 
-        size_t rangeCount = (isCopyingSeqs && canStoreHashIdPairs) ? copyBatchOffsets.size() - 1 : hashRanges.size();
-        needsSort |= rangeCount > 1;
+        size_t rangeCount = isSortedInBatches ? copyBatchOffsets.size() - 1 : hashRanges.size();
+        needsSort |= hashRanges.size() > 1;
         for (size_t range = 0; range < rangeCount; range++) {
             HashEntry *rangeHashIdPairs = hashIdPairs;
             size_t hashedSeqCount = 0;
-            if (isCopyingSeqs && canStoreHashIdPairs) {
+            if (isSortedInBatches) {
                 // already sorted by hash and id
                 rangeHashIdPairs = hashIdPairs + copyBatchOffsets[range];
                 hashedSeqCount = copyBatchOffsets[range + 1] - copyBatchOffsets[range];
             } else {
                 hashedSeqCount = splitSeqCount;
                 if (isLargeLength) {
-                    hashedSeqCount = fillHashRange(reader, subMat, par.maxSeqLen, splitFirstKey, splitSeqCount, readChunkSeqCount, hashRanges[range], hashIdPairs, memberBits);
+                    hashedSeqCount = fillHashRange(reader, subMat, par.maxSeqLen, splitFirstKey, readChunkOffsets, hashRanges[range], hashIdPairs, memberBits);
                 }
                 SORT_PARALLEL(hashIdPairs, hashIdPairs + hashedSeqCount, HashEntry::compareByHashAndId);
                 if (isLinfinity) {
                     hashedSeqCount = removeSingletons(hashIdPairs, hashedSeqCount, representativeBits, localFirstKey, taskOffsets);
                 }
             }
-            if (isCopyingSeqs) {
-                copyBatchSeqs(reader, splitFirstKey, splitSeqCount, readChunkSeqCount, rangeHashIdPairs, hashedSeqCount, memberBits, batchSeqs);
+            if (batchSeqs != NULL) {
+                copyBatchSeqs(reader, splitFirstKey, splitSeqCount, readChunkOffsets, rangeHashIdPairs, hashedSeqCount, memberBits, batchSeqs, batchSeqOffsets);
             }
 
             // cut tasks before hash becomes the representative id
@@ -619,7 +729,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                             break;
                         }
                         unsigned int repLength = isCopyingSeqs ? length : reader.getSeqLen(repId);
-                        const char *repSeq = (batchSeqs == NULL) ? reader.getData(repId, thread_idx) : batchSeqs + getMemberIndex(memberBits, repId - splitFirstKey) * length;
+                        const char *repSeq = (batchSeqs == NULL) ? reader.getData(repId, thread_idx) : getBatchSeq(memberBits, batchSeqs, batchSeqOffsets, repId - splitFirstKey, length);
                         if (isCopyingRepSeq) {
                             repSeqCopy.assign(repSeq, repLength);
                             repSeq = repSeqCopy.data();
@@ -629,7 +739,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                             if (isCopyingSeqs == false && reader.getSeqLen(memberId) != repLength) {
                                 continue;
                             }
-                            const char *memberSeq = (batchSeqs == NULL) ? reader.getData(memberId, thread_idx) : batchSeqs + getMemberIndex(memberBits, memberId - splitFirstKey) * length;
+                            const char *memberSeq = (batchSeqs == NULL) ? reader.getData(memberId, thread_idx) : getBatchSeq(memberBits, batchSeqs, batchSeqOffsets, memberId - splitFirstKey, length);
                             unsigned int distance = DistanceCalculator::computeInverseHammingDistance(repSeq, memberSeq, repLength);
                             if (static_cast<float>(distance) / static_cast<float>(repLength) >= par.seqIdThr) {
                                 std::swap(rangeHashIdPairs[i], rangeHashIdPairs[j]);
@@ -660,7 +770,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                         candidates++;
                         DBLocalId id = rangeHashIdPairs[i].id;
                         size_t seqLength = isCopyingSeqs ? length : reader.getSeqLen(id);
-                        const char *seq = (batchSeqs == NULL) ? reader.getData(id, 0) : batchSeqs + getMemberIndex(memberBits, id - splitFirstKey) * length;
+                        const char *seq = (batchSeqs == NULL) ? reader.getData(id, 0) : getBatchSeq(memberBits, batchSeqs, batchSeqOffsets, id - splitFirstKey, length);
                         size_t rep = findRepresentative(repSeqs, seq, seqLength, par.seqIdThr);
                         if (rep == repSeqs.size()) {
                             reps.push_back(id);
@@ -679,7 +789,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                         }
                         DBLocalId id = rangeHashIdPairs[j].id;
                         size_t seqLength = isCopyingSeqs ? length : reader.getSeqLen(id);
-                        const char *seq = (batchSeqs == NULL) ? reader.getData(id, thread_idx) : batchSeqs + getMemberIndex(memberBits, id - splitFirstKey) * length;
+                        const char *seq = (batchSeqs == NULL) ? reader.getData(id, thread_idx) : getBatchSeq(memberBits, batchSeqs, batchSeqOffsets, id - splitFirstKey, length);
                         size_t rep = findRepresentative(repSeqs, seq, seqLength, par.seqIdThr);
                         if (rep < repSeqs.size()) {
                             rangeHashIdPairs[j].hash = reps[rep];
@@ -687,6 +797,17 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                         }
                     }
                 }
+            }
+
+            if (isReadingBatches) {
+                if (range + 1 < rangeCount) {
+                    continue;
+                }
+                // write all batches in one order
+                delete[] batchSeqs;
+                batchSeqs = NULL;
+                rangeHashIdPairs = hashIdPairs;
+                hashedSeqCount = splitSeqCount;
             }
 
             // gather each cluster, representative first

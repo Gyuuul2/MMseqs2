@@ -1098,6 +1098,20 @@ template <typename T> size_t DBReader<T>::findLoadedEntryOffsetsPos(size_t id) {
     return id - loadedBuffer.keyBegin + findIdRange(id) - findIdRange(loadedBuffer.keyBegin);
 }
 
+// data file of a standard database entry
+template <typename T> size_t DBReader<T>::findEntryInDataFile(const Index &entry, size_t &fileOffset, size_t &readLength) {
+    size_t fileIdx = std::upper_bound(dataSizeOffset, dataSizeOffset + dataFileCnt, entry.offset) - dataSizeOffset - 1;
+    size_t fileEnd = dataSizeOffset[fileIdx + 1];
+    // only the null byte after the last line of a soft linked fasta may be missing
+    if (entry.offset >= fileEnd || entry.length > fileEnd - entry.offset + 1) {
+        Debug(Debug::ERROR) << "Entry " << entry.id << " ends after the end of data file " << dataFileNames[fileIdx] << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    fileOffset = entry.offset - dataSizeOffset[fileIdx];
+    readLength = std::min(entry.length, fileEnd - entry.offset);
+    return fileIdx;
+}
+
 template <typename T> size_t DBReader<T>::planReadRequests(size_t keyBegin, size_t keyEnd, bool isReadingOffsets, std::vector<BatchReader::ReadRequest> &readRequests,
                                                            std::vector<size_t> &entryOffsets, std::vector<size_t> &keys,
                                                            std::vector<BatchReader::ReadRequest> &compressedReadRequests, std::vector<size_t> &requestFirstKeys) {
@@ -1114,6 +1128,27 @@ template <typename T> size_t DBReader<T>::planReadRequests(size_t keyBegin, size
     }
 
     size_t pageSize = Util::getPageSize();
+    size_t bytes = 0;
+    if (index2dbfile == NULL) {
+        // one request per data file
+        for (size_t id = keyBegin; id < keyEnd;) {
+            size_t begin;
+            size_t end;
+            size_t readLength;
+            size_t fileIdx = findEntryInDataFile(index[id], begin, readLength);
+            Index fileEnd = { T(), dataSizeOffset[fileIdx + 1], 0 };
+            size_t endId = std::lower_bound(index + id + 1, index + keyEnd, fileEnd, Index::compareByOffset) - index;
+            findEntryInDataFile(index[endId - 1], end, readLength);
+            begin = begin / pageSize * pageSize;
+            BatchReader::ReadRequest request = { dataFds[fileIdx], dataFileNames[fileIdx].c_str(), NULL, begin, roundUp(end + index[endId - 1].length, pageSize) - begin, end + readLength - begin };
+            readRequests.push_back(request);
+            requestFirstKeys.push_back(id);
+            bytes += request.bytesToRead;
+            id = endId;
+        }
+        return bytes;
+    }
+
     size_t firstRange = findIdRange(keyBegin);
     if (entryOffsetsFileNames.empty() == false && isReadingOffsets == false) {
         // one more offset per range
@@ -1220,7 +1255,6 @@ template <typename T> size_t DBReader<T>::planReadRequests(size_t keyBegin, size
         }
     }
 
-    size_t bytes = 0;
     for (size_t i = 0; i < readRequests.size(); i++) {
         bytes += readRequests[i].bytesToRead;
     }
@@ -1264,16 +1298,17 @@ template <typename T> size_t DBReader<T>::planKeyReadRequests(const std::vector<
         size_t fileIdx;
         size_t begin;
         size_t end;
+        size_t readLength;
         if (index2dbfile == NULL) {
             const Index &entry = index[findLoadedIndexPos(keys[i])];
-            fileIdx = std::upper_bound(dataSizeOffset, dataSizeOffset + dataFileCnt, entry.offset) - dataSizeOffset - 1;
-            begin = entry.offset - dataSizeOffset[fileIdx];
+            fileIdx = findEntryInDataFile(entry, begin, readLength);
             end = begin + entry.length;
         } else {
             size_t range = findIdRange(keys[i]);
             fileIdx = index2dbfile[range];
             begin = getKeyOffset(range, keys[i]);
-            end = begin + index[range].length;
+            readLength = index[range].length;
+            end = begin + readLength;
         }
         int fd = bufferedFds[fileIdx];
         if (localBlocks.empty() == false) {
@@ -1294,8 +1329,8 @@ template <typename T> size_t DBReader<T>::planKeyReadRequests(const std::vector<
             requestFirstKeys.push_back(keys[i]);
         }
         BatchReader::ReadRequest &request = readRequests.back();
-        request.minBytesToRead = std::max(request.minBytesToRead, end - request.fileOffset);
-        request.bytesToRead = roundUp(request.fileOffset + request.minBytesToRead, pageSize) - request.fileOffset;
+        request.minBytesToRead = std::max(request.minBytesToRead, begin + readLength - request.fileOffset);
+        request.bytesToRead = std::max(request.bytesToRead, roundUp(end, pageSize) - request.fileOffset);
     }
     if (readRequests.empty() == false) {
         bytes += readRequests.back().bytesToRead;
@@ -1381,6 +1416,10 @@ template <typename T> bool DBReader<T>::prepareBufferToLoad(EntryReadBuffer &buf
         for (size_t i = 0; i < readRequests.size(); i++) {
             readRequests[i].destination = destination;
             destination += readRequests[i].bytesToRead;
+            // the null byte missing at the end of a soft linked fasta, other reads overwrite it
+            if (index2dbfile == NULL && readRequests[i].minBytesToRead < readRequests[i].bytesToRead) {
+                readRequests[i].destination[readRequests[i].minBytesToRead] = '\0';
+            }
         }
         for (size_t i = 0; i < compressedReadRequests.size(); i++) {
             compressedReadRequests[i].destination = destination;
@@ -1682,10 +1721,7 @@ template <typename T> char* DBReader<T>::getDataFromLoadedBuffer(size_t key, Loa
         size_t fileOffset;
         size_t length;
         if (index2dbfile == NULL) {
-            const Index &entry = index[findLoadedIndexPos(key)];
-            fileIdx = std::upper_bound(dataSizeOffset, dataSizeOffset + dataFileCnt, entry.offset) - dataSizeOffset - 1;
-            fileOffset = entry.offset - dataSizeOffset[fileIdx];
-            length = entry.length;
+            fileIdx = findEntryInDataFile(index[findLoadedIndexPos(key)], fileOffset, length);
         } else {
             size_t &range = cursor.range;
             if (range >= indexSize || key < indexIdToNum(&index[range].id) || (range + 1 < indexSize && indexIdToNum(&index[range + 1].id) <= key)) {
@@ -2334,6 +2370,15 @@ std::vector<size_t> DBReader<T>::getEvenNodeKeyOffsets(size_t nodeCount) {
 template<typename T>
 std::vector<size_t> DBReader<T>::getSplitKeyOffsets(size_t keyBegin, size_t keyEnd, size_t splitSize, size_t keySize) {
     std::vector<size_t> offsets(1, keyBegin);
+    if (index2dbfile == NULL) {
+        for (size_t id = keyBegin; id < keyEnd; id = offsets.back()) {
+            Index splitEnd = { T(), index[id].offset + splitSize, 0 };
+            size_t endId = std::lower_bound(index + id + 1, index + keyEnd, splitEnd, Index::compareByOffset) - index;
+            bool isLastEntryCut = endId > id + 1 && index[endId - 1].offset + index[endId - 1].length > splitEnd.offset;
+            offsets.push_back(isLastEntryCut ? endId - 1 : endId);
+        }
+        return offsets;
+    }
     size_t splitFill = 0;
     for (size_t key = keyBegin; key < keyEnd;) {
         size_t range = findIdRange(key);

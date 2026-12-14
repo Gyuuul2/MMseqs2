@@ -1589,6 +1589,8 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
     size_t nextWindowEnd = 0;
     std::vector<DBKeyType> nextWindowIds;
     if (plan.isPrefBatched) {
+        size_t sequenceFiles = isSequenceWindowed ? seqDbr->getDataFileCnt() + ((cluSeqDbr != NULL) ? cluSeqDbr->getDataFileCnt() : 0) : 0;
+        FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + alnDbr.getDataFileCnt() + sequenceFiles + ((alnWriter != NULL) ? 2 * par.threads : 0));
         alnDbr.openBatchReader();
     }
     // grow the sequence window at most 2x
