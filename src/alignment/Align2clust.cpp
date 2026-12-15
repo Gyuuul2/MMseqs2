@@ -610,6 +610,7 @@ bool isSwipeLaneMember(size_t position, size_t memberCount) {
 
 void prepareMemberChecks(const Parameters &par, Sequence &query, DBReader<DBKeyType> *cluSeqDbr, bool withRecords, MemberChecks &memberChecks, size_t checkBegin, size_t checkEnd) {
     int queryLength = query.L;
+    memberChecks.blockAlignerInitialized = false;
     for (size_t g = checkBegin; g < checkEnd; g++) {
         MemberCheck &check = memberChecks.checks[g];
         check.nextMember = 0;
@@ -733,11 +734,11 @@ bool alignNextMembers(const Parameters &par, BlockAligner &blockAligner, Matcher
                         SwipeSeed seed = { 0, isReverse ? -seedQuery : seedQuery, seedTarget };
                         seeds[seedCount++] = seed;
                     }
-                } else if (nucleotideAligners != NULL) {
+                } else {
                     int seedQuery, seedTarget;
-                    bool &blockAlignerInitialized = isReverse ? nucleotideAligners->reverseBlockAlignerInitialized : nucleotideAligners->memberBlockAlignerInitialized;
+                    bool &blockAlignerInitialized = isReverse ? nucleotideAligners->reverseBlockAlignerInitialized : memberChecks.blockAlignerInitialized;
                     isAccepted = findMatchSeed(querySequence, elementSequence, elementUngappedAlignment, seedQuery, seedTarget)
-                                 && extendSeed(par, aligner, blockAlignerInitialized, strandQuery, element, nucleotideAligners->scoring, seedQuery, seedTarget, elementResult);
+                                 && extendSeed(par, aligner, blockAlignerInitialized, strandQuery, element, memberChecks.scoring, seedQuery, seedTarget, elementResult);
                 }
             }
             if (isAccepted) {
@@ -1730,7 +1731,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         SwipeBatch swipeMembers(par, scoring, db_maxseqlen);
         SwipeTargets swipeTargets(scoring);
         SwipeTargets memberTargets(scoring);
-        MemberChecks memberChecks(isSwipeEnabled ? &swipeMembers : NULL, isSwipeEnabled && cluDbr != NULL, isSwipeEnabled ? &memberTargets : NULL, nucleotideAligners);
+        MemberChecks memberChecks(scoring, isSwipeEnabled ? &swipeMembers : NULL, isSwipeEnabled && cluDbr != NULL, isSwipeEnabled ? &memberTargets : NULL, nucleotideAligners);
         std::vector<ClusterPair> swipePairs;
         std::vector<Matcher::result_t> swipeResults;
         std::vector<size_t> repMemberCheckOffsets;

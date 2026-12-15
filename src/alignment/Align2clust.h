@@ -299,9 +299,7 @@ struct NucleotideAligners {
     BlockAligner reverseBlockAligner;
     int strandCount;
     bool isReverseQueryMapped;
-    bool memberBlockAlignerInitialized;
     bool reverseBlockAlignerInitialized;
-    const AlignmentScoring &scoring;
     std::string reverseQuerySeqBuffer;
 
     NucleotideAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen, int strandCount)
@@ -309,12 +307,10 @@ struct NucleotideAligners {
           reverseBlockAligner(Parameters::DBTYPE_NUCLEOTIDES, scoring.subMat, &scoring.fastMatrix, &scoring.biasTable,
                               &scoring.evaluer, par.compBiasCorrection, -scoring.alignerGapOpen, -scoring.gapExtend,
                               scoring.memoryLimit, scoring.threads),
-          strandCount(strandCount), isReverseQueryMapped(false), memberBlockAlignerInitialized(false), reverseBlockAlignerInitialized(false),
-          scoring(scoring) {}
+          strandCount(strandCount), isReverseQueryMapped(false), reverseBlockAlignerInitialized(false) {}
 
     void startRep(bool isSameRep = false) {
         isReverseQueryMapped = isReverseQueryMapped && isSameRep;
-        memberBlockAlignerInitialized = false;
         reverseBlockAlignerInitialized = false;
     }
 
@@ -384,9 +380,12 @@ struct MemberChecks {
     std::vector<Matcher::result_t> extendedResults;
     std::vector<size_t> openMembers;
     NucleotideAligners *nucleotideAligners;
+    const AlignmentScoring &scoring;
+    bool blockAlignerInitialized;
 
-    MemberChecks(SwipeBatch *swipeMembers, bool isMemberCheckDeferred, SwipeTargets *swipeTargets = NULL, NucleotideAligners *nucleotideAligners = NULL)
-        : checkCount(0), swipeMembers(swipeMembers), isMemberCheckDeferred(isMemberCheckDeferred), swipeTargets(swipeTargets), nucleotideAligners(nucleotideAligners) {}
+    MemberChecks(const AlignmentScoring &scoring, SwipeBatch *swipeMembers, bool isMemberCheckDeferred, SwipeTargets *swipeTargets = NULL, NucleotideAligners *nucleotideAligners = NULL)
+        : checkCount(0), swipeMembers(swipeMembers), isMemberCheckDeferred(isMemberCheckDeferred), swipeTargets(swipeTargets), nucleotideAligners(nucleotideAligners),
+          scoring(scoring), blockAlignerInitialized(false) {}
 
     MemberCheck &addCheck(size_t targetId, short startDiagonal) {
         if (checkCount == checks.size()) {

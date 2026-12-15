@@ -2051,7 +2051,7 @@ struct MemberAligners {
           swipeMembers(par, scoring, maxSeqLen),
           memberTargets(scoring),
           nucleotideAligners(scoring.isNucleotide ? new NucleotideAligners(par, scoring, maxSeqLen, 2) : NULL),
-          memberChecks(isSwipeEnabled ? &swipeMembers : NULL, true, isSwipeEnabled ? &memberTargets : NULL, nucleotideAligners) {}
+          memberChecks(scoring, isSwipeEnabled ? &swipeMembers : NULL, true, isSwipeEnabled ? &memberTargets : NULL, nucleotideAligners) {}
 
     ~MemberAligners() {
         delete nucleotideAligners;
