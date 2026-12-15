@@ -69,6 +69,18 @@ int easylinclust(int argc, const char **argv, const Command &command) {
     cmd.addVariable("TMP_PATH", tmpDir.c_str());
     cmd.addVariable("RESULTS", par.filenames.back().c_str());
     par.filenames.pop_back();
+    if (par.linclustVersion == Parameters::LINCLUST_VERSION2 && (par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_HARD || par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_SOFT)) {
+        size_t inputSize = 0;
+        for (size_t i = 0; i < par.filenames.size(); i++) {
+            if (FileUtil::fileExists(par.filenames[i].c_str())) {
+                inputSize += FileUtil::getFileSize(par.filenames[i]);
+            }
+        }
+        if (inputSize > Util::computeMemory(par.splitMemoryLimit)) {
+            Debug(Debug::WARNING) << "The input is larger than the memory limit. Consider --createdb-mode 4, which orders the sequences by length so that the alignment rereads fewer of them.\n"
+                                  << "On 127 million sequences this was 1.2-1.5 times faster and read 1.8-2.9 times less data. The clusters can differ slightly\n";
+        }
+    }
     cmd.addVariable("REMOVE_TMP", par.removeTmpFiles ? "TRUE" : NULL);
 
     cmd.addVariable("RUNNER", par.runner.c_str());

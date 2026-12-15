@@ -233,6 +233,7 @@ int linclust(int argc, const char **argv, const Command& command) {
         cmd.addVariable("VERBOSITY", par.createParameterString(par.onlyverbosity).c_str());
         cmd.addVariable("ALIGN2CLUST_PAR", par.createParameterString(par.align2clust).c_str());
         cmd.addVariable("CLUSTER_PAR", par.createParameterString(par.clust).c_str());
+        cmd.addVariable("MERGECLU_PAR", par.createParameterString(par.mergeclusters).c_str());
         cmd.addVariable("LINCLUST_ITERATIONS", SSTR(par.linclustIterations).c_str());
 
         if (par.linclustIterations > 1) {
