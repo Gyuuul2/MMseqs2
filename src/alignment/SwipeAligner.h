@@ -35,8 +35,14 @@ public:
 
     void release();
 
+    // narrowest band fits in the trace buffer
+    static bool canTraceBack(int queryLength) {
+        return static_cast<size_t>(queryLength + 1) * (2 * MIN_BAND_WIDTH + 1) <= MAX_TRACE_CELLS;
+    }
+
 private:
     static const int MIN_BAND_WIDTH = 16;
+    static const size_t MAX_TRACE_CELLS = 1024 * 1024;
 
     struct BandJob {
         size_t id;
