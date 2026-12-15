@@ -493,7 +493,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
             isReadingBatches = isCopyingRepSeq == false && reader.isSortedByOffset() && batchLimit > memberBitsSize;
             if (isReadingBatches == false) {
                 Debug(Debug::WARNING) << "The sequences and their hash entries need " << MMseqsNode::formatBytes(neededMemory) << ", more than the free memory of "
-                                      << MMseqsNode::formatBytes(splitMemoryLimit) << ", the sequences are mapped and read in random order. Please increase --split-memory-limit\n";
+                                      << MMseqsNode::formatBytes(splitMemoryLimit) << ", the sequences are mapped and read in random order. If they do not fit into the page cache, this can take days. Stop the run and rerun it on a machine with more memory or with a larger --split-memory-limit\n";
             }
         }
     }
