@@ -307,6 +307,13 @@ s_align BlockAligner::gappedLocalAlign(
         return local_aln;
     }
     block_cigar_aa_trace_xdrop(blockTrace, res.query_idx, res.reference_idx, cigar);
+    if (block_len_cigar(cigar) == 0) { // invalid trace
+        local_aln.score1 = 0.0f;
+        local_aln.qCov = 0.0f;
+        local_aln.tCov = 0.0f;
+        local_aln.evalue = -1.0f;
+        return local_aln;
+    }
 
     int score = res.score;
     double evalue = evaluer->computeEvalue(score, qLen);
@@ -961,6 +968,13 @@ s_align BlockAligner::gappedLocalAlignForward(
     }
 
     block_cigar_aa_trace_xdrop(blockTrace, res.query_idx, res.reference_idx, cigar);
+    if (block_len_cigar(cigar) == 0) { // invalid trace
+        local_aln.score1 = 0.0f;
+        local_aln.qCov = 0.0f;
+        local_aln.tCov = 0.0f;
+        local_aln.evalue = -1.0f;
+        return local_aln;
+    }
 
     // res.query_idx / res.reference_idx are counts, so the last aligned index is start + count - 1
     local_aln.qEndPos1 = qIdx + res.query_idx - 1;
@@ -1011,6 +1025,13 @@ s_align BlockAligner::gappedLocalAlignBackward(
     }
 
     block_cigar_aa_trace_xdrop(blockTrace, res.query_idx, res.reference_idx, cigar);
+    if (block_len_cigar(cigar) == 0) { // invalid trace
+        local_aln.score1 = 0.0f;
+        local_aln.qCov = 0.0f;
+        local_aln.tCov = 0.0f;
+        local_aln.evalue = -1.0f;
+        return local_aln;
+    }
     local_aln.score1 = res.score;
     return local_aln;
 }
