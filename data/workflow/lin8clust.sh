@@ -33,6 +33,8 @@ removeMergedClusterDb() {
 
 # end all tasks of a srun step if one fails
 export SLURM_KILL_BAD_EXIT=1
+# nodes may finish a step at different times
+export SLURM_WAIT=0
 
 [ "$#" -ne 3 ] && echo "Please provide <sequenceDB> <outDB> <tmp>" && exit 1;
 # check if files exist

@@ -731,7 +731,8 @@ size_t Util::computeMemory(size_t limit) {
 }
 
 static std::mutex reservedMemoryMutex;
-static std::condition_variable reservedMemoryReleased;
+// never freed, threads may still wait at exit
+static std::condition_variable &reservedMemoryReleased = *new std::condition_variable();
 static size_t reservedMemory = 0;
 
 void Util::reserveMemory(size_t bytes, size_t memoryLimit) {

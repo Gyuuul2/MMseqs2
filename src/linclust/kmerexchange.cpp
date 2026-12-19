@@ -761,7 +761,6 @@ struct KeySplitPref {
     NeededSpill spill;
     SequenceCopy sequenceCopy;
     LocalExchange localExchange;
-    size_t passLimit;
     char *writeBuffers;
     size_t hashRangeGroups;
     std::string progress;
@@ -4003,24 +4002,17 @@ static std::string writeSizeClasses(const Parameters &par, const KmerExchange &e
     readTables(parts, countFiles, firstPartition, ownPartitions + 1, tables, checksums);
     partitionSizes.assign(allPartitionSizes.begin() + firstPartition, allPartitionSizes.begin() + firstPartition + ownPartitions);
 
-    // class data is at most 1.5 times the piece counts
+    // class data is at most 1.5 times the piece counts, which have at least 2 bytes each
     std::vector<size_t> classOffsets(ownPartitions + 1, 0);
-    std::vector<size_t> classSizes(ownPartitions);
-    size_t maxPartitionSize = 0;
+    std::vector<size_t> partitionMemory(ownPartitions);
     for (size_t partition = 0; partition < ownPartitions; partition++) {
         classOffsets[partition + 1] = classOffsets[partition] + partitionSizes[partition] + partitionSizes[partition] / 2 + targetSplitCount;
-        classSizes[partition] = classOffsets[partition + 1] - classOffsets[partition] + targetSplitCount * 3 * sizeof(size_t);
-        maxPartitionSize = std::max(maxPartitionSize, partitionSizes[partition]);
+        partitionMemory[partition] = 2 * partitionSizes[partition] + classOffsets[partition + 1] - classOffsets[partition] + targetSplitCount * 3 * sizeof(size_t)
+                                     + partitionSizes[partition] / 2 * sizeof(PieceCount);
     }
-    std::vector<std::vector<PieceCount> > threadPieceCounts(par.threads);
-    for (size_t thread = 0; thread < threadPieceCounts.size(); thread++) {
-        threadPieceCounts[thread].reserve(maxPartitionSize / 2);
-    }
-    size_t pieceCountReserve = threadPieceCounts.size() * (maxPartitionSize / 2) * sizeof(PieceCount);
-    // class data 3/7 of a pass, each count buffer at most 2/7
     std::vector<size_t> passOffsets;
     std::vector<size_t> passSizes;
-    planPasses(classSizes, (pref.passLimit - std::min(pref.passLimit, pieceCountReserve)) / 7 * 3, passOffsets, passSizes);
+    planPasses(partitionMemory, exchange.keySplitMemoryLimit - std::min(exchange.keySplitMemoryLimit, getHeldMemory(pref)), passOffsets, passSizes);
     size_t countBufferSize = 0;
     size_t classBufferSize = 0;
     for (size_t pass = 0; pass + 1 < passOffsets.size(); pass++) {
@@ -4088,15 +4080,12 @@ static std::string writeSizeClasses(const Parameters &par, const KmerExchange &e
         std::vector<size_t> splitOffsets(passPartitions * (targetSplitCount + 1));
 #pragma omp parallel num_threads(par.threads)
         {
-            unsigned int thread_idx = 0;
-#ifdef OPENMP
-            thread_idx = static_cast<unsigned int>(omp_get_thread_num());
-#endif
-            std::vector<PieceCount> &pieceCounts = threadPieceCounts[thread_idx];
+            std::vector<PieceCount> pieceCounts;
 #pragma omp for schedule(dynamic, 1)
             for (size_t order = 0; order < passPartitions; order++) {
                 size_t partition = partitionOrder[order];
                 pieceCounts.clear();
+                pieceCounts.reserve(partitionSizes[passFirst + partition] / 2);
                 for (size_t node = 0, k = 0; node < nodeCount; node++) {
                     size_t flushCount = countFiles[node].flushCount;
                     const size_t *table = tables[node].data();
@@ -4180,10 +4169,6 @@ static std::string writeSizeClasses(const Parameters &par, const KmerExchange &e
     delete[] classes;
     Util::releasePages(countBuffers, 2 * countBufferSize);
     delete[] countBuffers;
-#pragma omp parallel for schedule(static, 1) num_threads(par.threads)
-    for (size_t thread = 0; thread < threadPieceCounts.size(); thread++) {
-        std::vector<PieceCount>().swap(threadPieceCounts[thread]);
-    }
     batchWriter.waitWrites();
     classSize = 0;
     for (size_t split = 0; split < targetSplitCount; split++) {
@@ -4246,7 +4231,6 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
 
     size_t keySplitMemory = exchange.keySplitMemoryLimit - std::min(exchange.keySplitMemoryLimit, exchange.readBufferSize);
     pref.keySplitKmerCapacity = keySplitMemory / 3 * 2 / sizeof(PackedKmerPosition);
-    pref.passLimit = std::max((size_t) 1, getPassLimit(exchange.keySplitMemoryLimit));
     pref.writeBuffers = new(std::nothrow) char[par.threads * KMER_FILE_BUFFER_SIZE];
     Util::checkAllocation(pref.writeBuffers, "Can not allocate writeBuffers memory in kmermatcherKeySplitPref");
     pref.keptSize = 0;
@@ -4501,7 +4485,7 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
     std::vector<SeedMemberFlush>().swap(seedMemberFlushes);
     seedMemberSendSplit = SIZE_MAX;
     freeKeptKeySplits(pref);
-    delete[] pref.extractedKeySplit.kmers;
+    freeExtractedKeySplit(pref);
     Util::releasePages(pref.writeBuffers, par.threads * KMER_FILE_BUFFER_SIZE);
     delete[] pref.writeBuffers;
     MMseqsNode::addPhaseTime(values, "writing candidate pairs", phaseTimer);

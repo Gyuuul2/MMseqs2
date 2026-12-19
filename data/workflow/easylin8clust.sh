@@ -17,6 +17,8 @@ removeFiles() {
 
 # end all tasks of a srun step if one fails
 export SLURM_KILL_BAD_EXIT=1
+# nodes may finish a step at different times
+export SLURM_WAIT=0
 
 if notExists "${TMP_PATH}/input.dbtype"; then
     echo "Step 1 of 4: convert the input sequences into a database (createdb)"

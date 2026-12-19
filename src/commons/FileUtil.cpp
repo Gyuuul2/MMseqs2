@@ -111,12 +111,12 @@ void FileUtil::sleepBeforePoll(unsigned int polls, unsigned int maxShift) {
     usleep(10000u << std::min(polls, maxShift));
 }
 
-bool FileUtil::hasFailedTooLong(time_t &failedSince, unsigned int &attempts) {
+bool FileUtil::hasFailedTooLong(time_t &failedSince, unsigned int &attempts, time_t maxSeconds) {
     time_t now = time(NULL);
     if (attempts++ == 0) {
         failedSince = now;
     }
-    return attempts >= 100 && now - failedSince >= 300;
+    return attempts >= 100 && now - failedSince >= maxSeconds;
 }
 
 bool FileUtil::waitBeforeRetry(const char *file, const char *error, time_t &failedSince, unsigned int &attempts) {

@@ -380,8 +380,11 @@ bool MMseqsNode::readLog(LogReader &log, std::vector<uint64_t> &words, size_t ma
             }
             if (isVisible == false) {
                 words.resize(wordBegin);
-                if (error == 0 && log.failedReads++ == 0) {
-                    log.failedSince = time(NULL);
+                // a file server may stall the writer for minutes
+                if (error == 0 && FileUtil::hasFailedTooLong(log.failedSince, log.failedReads, 3600)) {
+                    Debug(Debug::ERROR) << "Cannot read " << log.file << ": the chunk at offset " << log.offset << " is still incomplete after " << log.failedReads << " reads\n"
+                                        << "Run the same command again to redo this step\n";
+                    EXIT(EXIT_FAILURE);
                 }
                 break;
             }
@@ -587,8 +590,14 @@ bool MMseqsNode::PolledFile::read(std::string &content) {
         }
     }
     if (header[0] > readSize - sizeof(header) || getRecordChecksum(buffer.data() + sizeof(header), header[0]) != header[1]) {
+        if (FileUtil::hasFailedTooLong(invalidLineSince, invalidLineAttempts, 3600)) {
+            Debug(Debug::ERROR) << "Cannot read " << file << ": it is still incomplete after " << invalidLineAttempts << " reads\n"
+                                << "Run the same command again to redo this step\n";
+            EXIT(EXIT_FAILURE);
+        }
         return false;
     }
+    invalidLineAttempts = 0;
     content.assign(buffer.data() + sizeof(header), header[0]);
     return true;
 }
@@ -1774,7 +1783,7 @@ std::string MMseqsNode::ClusterPairWriter::close(const uint64_t *singletonBits, 
 
     size_t ownPairCount = 0;
     if (pairCount > 0) {
-        ownPairCount = writePairs(pairs, pairCount, compare, (balancedKeyOffsets != NULL) ? *balancedKeyOffsets : nodeKeyOffsets, file, fileName, indexData, writtenSize, pairCount);
+        ownPairCount = writePairs(pairs, pairCount, compare, (balancedKeyOffsets != NULL) ? *balancedKeyOffsets : nodeKeyOffsets, file, fileName, indexData, writtenSize, pairCapacity - keptPairCount);
         pairCount = 0;
     }
     if (ownPairCount > 0) {

@@ -66,8 +66,9 @@ struct PrefInfo {
 };
 
 static std::mutex clusterMutex;
-static std::condition_variable clusterCondition;
-static std::condition_variable reorderSpaceCondition;
+// never freed, threads may still wait at exit
+static std::condition_variable &clusterCondition = *new std::condition_variable();
+static std::condition_variable &reorderSpaceCondition = *new std::condition_variable();
 static std::vector<ClusterResult> reorderSlots;
 static std::vector<std::atomic<unsigned char>> reorderFilled;
 static size_t reorderCapacity = 0;
@@ -88,7 +89,8 @@ static size_t finishBound = 0;
 static std::atomic<bool> hasSetsToFinish(false);
 static std::vector<ClusterResult> finishedSets;
 static bool areSetsFinished = false;
-static std::condition_variable finishCondition;
+// never freed, threads may still wait at exit
+static std::condition_variable &finishCondition = *new std::condition_variable();
 static std::atomic<size_t> deferredSetBytes(0);
 static size_t deferredSetLimit = 0;
 

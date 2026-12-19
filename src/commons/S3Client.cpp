@@ -69,7 +69,8 @@ static size_t maxHandles = 1;
 static const size_t CLEANUP_CONNECTIONS = 32;
 static size_t maxHandlesInUse = 0;
 static std::mutex handleMutex;
-static std::condition_variable handleCondition;
+// never freed, threads may still wait at exit
+static std::condition_variable &handleCondition = *new std::condition_variable();
 
 struct Upload {
     std::string objectPath;
