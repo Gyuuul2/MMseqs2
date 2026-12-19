@@ -4175,10 +4175,12 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             bool isLast = nextRequest->isLast;
             // fetch without records and pending pairs logs nothing, never waits
             bool canWait = isLast == false && (nextRequest->end > nextRequest->begin || nextRequest->pendingPairCount > 0);
-            // both values only grow, an old one waits longer
             waitRepKey = std::min(nextRequest->firstPendingRepKey, getFirstRepKey(*nextRequest));
+            // the master waits for this node once it has clustered the done key of this node
             const auto isMasterBehind = [&]() {
-                return waitRepKey > __atomic_load_n(&clusteredOrderKey, __ATOMIC_RELAXED) && nextAcceptedSize >= __atomic_load_n(&clusteredAcceptedSize, __ATOMIC_RELAXED) + maxAheadSize;
+                // clusteredOrderKey and clusteredAcceptedSize only grow, an old value waits longer
+                return std::min(waitRepKey, publishedDoneRepKey.load()) > __atomic_load_n(&clusteredOrderKey, __ATOMIC_RELAXED)
+                       && nextAcceptedSize >= __atomic_load_n(&clusteredAcceptedSize, __ATOMIC_RELAXED) + maxAheadSize;
             };
             mustWaitForMaster = canWait && isMasterBehind();
             if (mustWaitForMaster && serviceTimer.getTimediff() >= nextAssignedKeysRead) {
