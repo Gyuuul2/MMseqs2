@@ -158,7 +158,7 @@ Inside a SLURM allocation, pass the command that starts one task per node with `
 
     mmseqs easy-lin8clust *.fasta result /shared/tmp --node-runner "srun --kill-on-bad-exit=1 -N 4 --ntasks-per-node=1 -c 64"
 
-Without `--node-runner` everything runs on one node. Each node writes its own part of the result: `result_cluster.tsv.<node>` holds the clusters whose representative the node holds and `result_rep_seq.fasta.<node>` these representatives.
+Without `--node-runner` everything runs on one node. Each node writes its own part of the result: `result_cluster.tsv.<node>` and `result_rep_seq.fasta.<node>` are the parts of one table and one FASTA file. A cluster and its representative sequence can be in the parts of different nodes.
 
 The workflow can also be run step by step. `createdb --createdb-mode 3` writes a linfinity database with one data file per node, so every later step has to run on the same number of nodes (`lin8clust` stops with an error otherwise):
 
@@ -167,7 +167,7 @@ The workflow can also be run step by step. `createdb --createdb-mode 3` writes a
     mmseqs lin8clust sequenceDB clusterDB /shared/tmp --node-runner "$NODE_RUNNER"
     $NODE_RUNNER mmseqs createtsv sequenceDB sequenceDB clusterDB clu.tsv   # clu.tsv.<node>
 
-The input can be FASTA files, also compressed with `.gz`, `.bz2` or `.zst`. Large files are split over the threads and nodes only if they are uncompressed or compressed with `pzstd`. `.gz`, `.bz2` and other `.zst` files are each read by one thread on one node, and `createdb` warns about such large files.
+The input can be FASTA files, also compressed with `.gz`, `.bz2` or `.zst`. Large FASTA files are split over the threads and nodes only if they are uncompressed or compressed with `pzstd`. FASTQ, `.gz`, `.bz2` and other `.zst` files are each read by one thread on one node, and `createdb` warns about such large files.
 
 For nucleotide sequences, `clusthashfast` groups sequences of the same length by the smaller hash of both strands, like `clusthash`. `kmermatcher` stores each k-mer as the smaller of itself and its reverse complement and keeps its strand, and `align2clust` aligns a target to the strands of the representative that it shares k-mers with, the representative itself or its reverse complement. Before the gapped alignment, `align2clust` drops targets whose ungapped score per column is below a threshold that it looks up by `--min-seq-id` and `-c`. Nucleotide databases have their own tables for this, made from searches of a 10 % sample of NT (`data/resources/NuclCovSeqidQscPercMinDiag*.lib`).
 
@@ -175,9 +175,9 @@ A file on ext4 and a Lustre object are limited to 16 TiB. At about 1 trillion se
 
     lfs setstripe -c -1 /shared/tmp
 
-Pass `--remove-tmp-files 1` for large runs, the temporary files are kept by default. The nodes free the exchange files while they read them by punching holes. `lin8clust` warns at the start if the temporary folder does not support this, then the exchange files stay whole until each step ends and need more space.
+Pass `--remove-tmp-files 1` for large runs, the temporary files are kept by default. The nodes free the exchange files while they read them by punching holes. If the temporary folder does not support this, the first step that frees a file prints a warning. Then the exchange files stay whole until each step ends and need more space.
 
-The linfinity steps retry opening, reading and removing shared files for up to 300 s after transient file system errors (EIO, ESTALE, ESHUTDOWN, ENOTCONN, ETIMEDOUT). Writes are not retried after EIO or ESTALE, since the file system may have lost written data. If a step still fails, run the same command again: it skips the finished steps and starts the failed one over.
+The linfinity steps retry opening, reading and removing shared files for up to 300 s after transient file system errors (EIO, ESTALE, ESHUTDOWN, ENOTCONN, ETIMEDOUT). Data files are not written again after EIO or ESTALE, since the file system may have lost written data. If a step still fails, run the same command again: it skips the finished steps and starts the failed one over.
 
 Some advice for large runs: compress large inputs with `pzstd`, `zstd -T0` writes a single frame. Inputs in S3 can be read through Mountpoint for Amazon S3 (`mount-s3`) on every node. Point `--local-tmp` to node-local flash such as instance-store NVMe, not to a network volume. Copy the `mmseqs` binary to node-local disk and run it from there, the retries above cover the data files but not the binary.
 
@@ -185,7 +185,7 @@ The memory limits default to 90 % of the physical memory of the machine and do n
 
 The first node (rank 0) needs more memory than the others, about 480 GB or more at 1 trillion sequences. The largest prefilter entry at 1 billion sequences was 3.19 MB, and at 1 trillion the prefilter entries it holds can take up to about 335 GB on top of its other work.
 
-`align2clust` with the default `--cov-mode 1` is fast when each node that aligns holds its share of the sequence database in memory, that is the size of the sequences divided by the number of these nodes. Otherwise it reads the sequences one by one. With `--local-tmp` on node-local flash, each of these nodes first copies its share of the sequences there and reads them from there. Whether this pays off depends on the storage and on how much of its share each node can keep in memory. With two or more nodes the first node does not align, so choose the number of nodes such that (nodes - 1) x 0.6 x node memory is at least the size of the sequence database, which is about 190 bytes per sequence for MGnify-like data.
+`align2clust` with `--cov-mode 1` is fast when each node that aligns holds its share of the sequence database in memory, that is the size of the sequences divided by the number of these nodes. Otherwise it reads the sequences one by one. With `--local-tmp` on node-local flash, each of these nodes first copies its share of the sequences there and reads them from there. Whether this pays off depends on the storage and on how much of its share each node can keep in memory. With two or more nodes the first node does not align, so choose the number of nodes such that (nodes - 1) x 0.6 x node memory is at least the size of the sequence database, which is about 190 bytes per sequence for MGnify-like data.
 
 ## Contributors
 

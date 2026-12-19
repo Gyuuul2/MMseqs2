@@ -873,7 +873,7 @@ static void warnRemoveFailure(long status, const std::string &body) {
     if (warned.exchange(true) == false) {
         std::string code = getXmlValue(body, "Code");
         Debug(Debug::WARNING) << "Cannot delete temporary objects in s3://" << bucket << "/" << keyPrefix << " ("
-                              << ((status == 0) ? body : "HTTP " + SSTR(status) + (code.empty() ? "" : " " + code)) << "). They stay until the run deletes its --s3-tmp prefix\n";
+                              << ((status == 0) ? body : "HTTP " + SSTR(status) + (code.empty() ? "" : " " + code)) << "). Please delete them after the run\n";
     }
 }
 

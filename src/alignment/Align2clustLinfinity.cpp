@@ -180,7 +180,7 @@ private:
             file = FileUtil::openAndDelete(fileName.c_str(), "wb");
         }
         if (fwrite(pairs.data(), sizeof(ClusterPair), pairs.size(), file) != pairs.size()) {
-            Debug(Debug::ERROR) << "Cannot write " << fileName << "\n";
+            Debug(Debug::ERROR) << "Cannot write " << fileName << ". Please check the free disk space\n";
             EXIT(EXIT_FAILURE);
         }
         runs.add(pairs.size());
@@ -254,7 +254,7 @@ private:
             output.insert(output.end(), record, record + count);
             if (output.size() >= writeWords || i + 1 == recordCount) {
                 if (fwrite(output.data(), sizeof(DBKeyType), output.size(), setSizeFile.writer) != output.size()) {
-                    Debug(Debug::ERROR) << "Cannot write " << path << "\n";
+                    Debug(Debug::ERROR) << "Cannot write " << path << ". Please check the free disk space\n";
                     EXIT(EXIT_FAILURE);
                 }
                 output.clear();
@@ -488,7 +488,7 @@ private:
     }
     void flushWrites(FILE *file) {
         if (fwrite(writeBuffer.data(), sizeof(DBKeyType), writeBuffer.size(), file) != writeBuffer.size()) {
-            Debug(Debug::ERROR) << "Cannot write set cover files " << prefix << "\n";
+            Debug(Debug::ERROR) << "Cannot write set cover files " << prefix << ". Please check the free disk space\n";
             EXIT(EXIT_FAILURE);
         }
         writeBuffer.clear();
@@ -863,7 +863,7 @@ static size_t getPairPartEnd(const std::vector<unsigned char> &isLastPart, size_
     return partEnd;
 }
 
-// batches shrink at the end of a fetch (factoring)
+// batches shrink at the end of a fetch
 static uint128 getBatchEndCells(uint128 cells, uint128 fetchCells, uint128 batchCells, size_t threads) {
     return cells + std::max(batchCells / 8 + 1, std::min(batchCells, (fetchCells - cells) / (2 * threads)));
 }
@@ -2283,7 +2283,7 @@ struct AcceptedPairClustering {
                     }
                     if (waitWarning.isDue()) {
                         std::string inFlight = MMseqsNode::IoCall::describeOldest();
-                        waitWarning.check("the accepted pairs of the aligning nodes (clustered up to order key " + SSTR(clusteredOrderKey) + (inFlight.empty() ? std::string() : "; slow file call: " + inFlight) + ")");
+                        waitWarning.check("the accepted pairs of the aligning nodes (clustered up to position " + SSTR(clusteredOrderKey) + (inFlight.empty() ? std::string() : "; slow file call: " + inFlight) + ")");
                     }
                     usleep(10000);
                 }
@@ -2774,7 +2774,7 @@ struct AcceptedPairClustering {
                 ClusteredLog &nodeFile = nodeClusteredLogs[node];
                 size_t wordCount = nodeAcceptedLogs[node].readSize / sizeof(uint64_t) / 64 - nodeFile.firstBitsWord;
                 if (wordCount > 0 && fwrite(nodeFile.bits.data(), sizeof(uint64_t), wordCount, nodeFile.file) != wordCount) {
-                    Debug(Debug::ERROR) << "Cannot write " << clusteredLogPrefix << "." << node << "\n";
+                    Debug(Debug::ERROR) << "Cannot write " << clusteredLogPrefix << "." << node << ". Please check the free disk space\n";
                     EXIT(EXIT_FAILURE);
                 }
                 nodeFile.bits.erase(nodeFile.bits.begin(), nodeFile.bits.begin() + wordCount);
@@ -2888,7 +2888,7 @@ struct AcceptedPairClustering {
             const std::string clusteredLogFile = clusteredLogPrefix + "." + SSTR(node);
             const std::vector<uint64_t> &bits = nodeClusteredLogs[node].bits;
             if (bits.empty() == false && fwrite(bits.data(), sizeof(uint64_t), bits.size(), nodeClusteredLogs[node].file) != bits.size()) {
-                Debug(Debug::ERROR) << "Cannot write " << clusteredLogFile << "\n";
+                Debug(Debug::ERROR) << "Cannot write " << clusteredLogFile << ". Please check the free disk space\n";
                 EXIT(EXIT_FAILURE);
             }
             MMseqsNode::PolledFile clusteredProgress(clusteredLogFile + ".progress", true);
@@ -2988,7 +2988,7 @@ private:
         size_t node = (pageNode != UINT_MAX) ? pageNode : getKeyAlignNode(seqDbr, repKey);
         ClusteredLog &nodeFile = nodeClusteredLogs[node];
         if (fwrite(&pair, sizeof(ClusterPair), 1, nodeFile.file) != 1) {
-            Debug(Debug::ERROR) << "Cannot write " << clusteredLogPrefix << "." << node << "\n";
+            Debug(Debug::ERROR) << "Cannot write " << clusteredLogPrefix << "." << node << ". Please check the free disk space\n";
             EXIT(EXIT_FAILURE);
         }
         nodeFile.bytes += sizeof(ClusterPair);
@@ -4121,7 +4121,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         }
         nextStatusTime = now + STATUS_SECONDS;
         size_t doneRepKey = publishedDoneRepKey.load();
-        std::string value = SSTR(std::min(doneRepKey, orderKeyEnd) * 100 / orderKeyEnd) + "% aligned (representative order key " + SSTR(doneRepKey) + " of " + SSTR(orderKeyEnd) + ")";
+        std::string value = SSTR(std::min(doneRepKey, orderKeyEnd) * 100 / orderKeyEnd) + "% aligned (representative " + SSTR(doneRepKey) + " of " + SSTR(orderKeyEnd) + ")";
         {
             std::lock_guard<std::mutex> lock(serviceMutex);
             value += ", waited " + formatSeconds(sequenceWaitSeconds) + " for sequences and " + formatSeconds(waitSeconds) + " for the master";
@@ -4416,7 +4416,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                     EXIT(EXIT_FAILURE);
                 }
                 if (readError != 0 || closeError != 0) {
-                    failIfMissingTooLong(missingServedSince[node], missingServedAttempts[node], "Cannot read complete sequence exchange file " + fileName + " (error " + SSTR(error) + ")\n");
+                    failIfMissingTooLong(missingServedSince[node], missingServedAttempts[node], "Cannot read complete sequence exchange file " + fileName + ": " + ((error != 0) ? strerror(error) : "the file is too short") + "\n");
                     receivedNodes.erase(std::remove(receivedNodes.begin(), receivedNodes.end(), node), receivedNodes.end());
                     continue;
                 }

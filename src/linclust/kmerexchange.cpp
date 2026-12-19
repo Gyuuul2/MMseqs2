@@ -2181,7 +2181,7 @@ static void storeNeededGroups(const Parameters &par, const KmerExchange &exchang
         size_t freeSize = FileUtil::getAvailableSpace(neededSpill.directory.c_str());
         if (freeSize == SIZE_MAX || 2 * size * neededSpill.nodes > freeSize) {
             MMseqsNode::reportUnusableLocalTmp("Cannot keep k-mer groups in --local-tmp " + neededSpill.directory + ": "
-                                               + ((freeSize == SIZE_MAX) ? std::string("its free space is unknown") : "it has " + MMseqsNode::formatBytes(freeSize) + " free"));
+                                               + ((freeSize == SIZE_MAX) ? std::string("its free space is unknown") : "it has " + MMseqsNode::formatBytes(freeSize) + " free, but needs " + MMseqsNode::formatBytes(2 * size * neededSpill.nodes)));
             neededSpill.nodes = 0;
         }
     }
@@ -4681,7 +4681,7 @@ static void serveSeedMembers(const Parameters &par, DBReader<DBKeyType> &seqDbr,
             MMseqsNode::printProgress(progress, batchBegin, batchEnd, requestCount);
         }
         if (fwrite(data, 1, dataSize, served) != dataSize || fwrite(pairs.data(), sizeof(uint64_t), pairs.size(), served) != pairs.size()) {
-            Debug(Debug::ERROR) << "Cannot write " << servedFile << "\n";
+            Debug(Debug::ERROR) << "Cannot write " << servedFile << ". Please check the free disk space\n";
             EXIT(EXIT_FAILURE);
         }
         servedSize = pairsOffset + pairs.size() * sizeof(uint64_t);

@@ -2434,7 +2434,7 @@ std::vector<size_t> DBReader<T>::getFileKeyOffsets(size_t fileCount) {
     // files past the last length are empty
     size_t databaseFiles = FileUtil::findDatafiles(dataFileName).size();
     if (databaseFiles != fileCount) {
-        Debug(Debug::ERROR) << "Database " << dataFileName << " has " << databaseFiles << " data files, but runs on " << fileCount << " nodes\n";
+        Debug(Debug::ERROR) << "Database " << dataFileName << " was created on " << databaseFiles << " nodes, but this step runs on " << fileCount << ". Use the same number of nodes\n";
         EXIT(EXIT_FAILURE);
     }
     std::vector<size_t> offsets(fileCount + 1, 0);
