@@ -2977,11 +2977,6 @@ struct PartitionWriter {
     std::vector<std::pair<size_t, size_t> > piecePartitions;
 };
 
-static void putPrefKey(std::vector<char> &data, uint64_t key) {
-    char buffer[10];
-    data.insert(data.end(), buffer, buffer + Util::putPrefKey(buffer, key));
-}
-
 static void startPartition(const KeySplitPref &pref, PartitionWriter &writer, size_t partition) {
     for (; writer.nextPartition <= partition; writer.nextPartition++) {
         if (writer.isOpen) {

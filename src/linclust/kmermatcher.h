@@ -647,6 +647,11 @@ static inline void putPrefKey(KmerCodeWriter &writer, uint64_t key) {
     putBytes(writer, buffer, Util::putPrefKey(buffer, key));
 }
 
+static inline void putPrefKey(std::vector<char> &data, uint64_t key) {
+    char buffer[10];
+    data.insert(data.end(), buffer, buffer + Util::putPrefKey(buffer, key));
+}
+
 static inline size_t getPrefKeySize(uint64_t key) {
     return (std::max(1u, getBitWidth(key)) + 6) / 7;
 }

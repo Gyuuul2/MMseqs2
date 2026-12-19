@@ -89,7 +89,7 @@ STEP=$((STEP + 1))
 if notExistsBeforeRefinement "${CLUDB}.dbtype"; then
     echo "Clustering step $STEP of $STEPS: align the pairs and cluster the sequences (align2clust)"
     removeClusterDb "${CLUDB}"
-    removeFiles "${CLUDB}.memory" "${CLUDB}.memory."[0-9]* "${CLUDB}.merged" "${CLUDB}.merged."[0-9]* "${CLUDB}.merged.read."[0-9]* "${CLUDB}_accepted."[0-9]* "${CLUDB}_assigned_keys" "${CLUDB}_assigned_keys.progress" "${CLUDB}_assigned_keys.bits" "${CLUDB}_assigned_keys.bits.progress" "${CLUDB}_clustered."[0-9]* "${CLUDB}_clustered_pairsets."[0-9]* "${CLUDB}_clustered_sets."[0-9]* "${CLUDB}_clustered_large."[0-9]* "${CLUDB}_cluster_pairs."[0-9]* "${CLUDB}_cluster_pairs.index" "${CLUDB}_cluster_pairs.index."[0-9]* "${CLUDB}_cluster_pairs.bins" "${CLUDB}_cluster_pairs.bins."[0-9]* "${CLUDB}_cluster_pairs.bins.read."[0-9]* "${CLUDB}_sequence_requests."[0-9]* "${CLUDB}_served_sequences."[0-9]* "${CLUDB}_sequence_requests/"[0-9]* "${CLUDB}_served_sequences/"[0-9]*
+    removeFiles "${CLUDB}.memory" "${CLUDB}.memory."[0-9]* "${CLUDB}.merged" "${CLUDB}.merged."[0-9]* "${CLUDB}.merged.read."[0-9]* "${CLUDB}_accepted."[0-9]* "${CLUDB}_assigned_keys" "${CLUDB}_assigned_keys.progress" "${CLUDB}_assigned_keys.bits" "${CLUDB}_assigned_keys.bits.progress" "${CLUDB}_clustered."[0-9]* "${CLUDB}_clustered_pairsets."[0-9]* "${CLUDB}_clustered_sets."[0-9]* "${CLUDB}_clustered_large."[0-9]* "${CLUDB}_size_classes_"[0-9]* "${CLUDB}_cluster_pairs."[0-9]* "${CLUDB}_cluster_pairs.index" "${CLUDB}_cluster_pairs.index."[0-9]* "${CLUDB}_cluster_pairs.bins" "${CLUDB}_cluster_pairs.bins."[0-9]* "${CLUDB}_cluster_pairs.bins.read."[0-9]* "${CLUDB}_sequence_requests."[0-9]* "${CLUDB}_served_sequences."[0-9]* "${CLUDB}_sequence_requests/"[0-9]* "${CLUDB}_served_sequences/"[0-9]*
     # shellcheck disable=SC2086
     $RUNNER "$MMSEQS" align2clust "$INPUT" "${TMP_PATH}/pref" "$CLUDB" ${ALIGN2CLUST_PAR} \
         || fail "align2clust died"
@@ -160,7 +160,7 @@ if [ "$LINCLUST_ITERATIONS" -ge 2 ]; then
     STEP=$((STEP + 1))
     if notExists "${TMP_PATH}/clu_rep.dbtype"; then
         echo "Clustering step $STEP of $STEPS: align these pairs and cluster the representatives (align2clust)"
-        removeFiles "${TMP_PATH}/clu_rep" "${TMP_PATH}/clu_rep."* "${TMP_PATH}/clu_rep_accepted"* "${TMP_PATH}/clu_rep_assigned_keys"* "${TMP_PATH}/clu_rep_cluster"* "${TMP_PATH}/clu_rep_member"*
+        removeFiles "${TMP_PATH}/clu_rep" "${TMP_PATH}/clu_rep."* "${TMP_PATH}/clu_rep_accepted"* "${TMP_PATH}/clu_rep_assigned_keys"* "${TMP_PATH}/clu_rep_cluster"* "${TMP_PATH}/clu_rep_member"* "${TMP_PATH}/clu_rep_size_classes_"*
         rm -rf "${TMP_PATH}/clu_rep_sequence_requests"* "${TMP_PATH}/clu_rep_served_sequences"*
         # shellcheck disable=SC2086
         $RUNNER "$MMSEQS" align2clust "${TMP_PATH}/input_rep" "${TMP_PATH}/pref_rep" "${TMP_PATH}/clu_rep" \

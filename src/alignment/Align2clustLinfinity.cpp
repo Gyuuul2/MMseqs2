@@ -1500,7 +1500,6 @@ struct PrefRead {
     size_t prefNode;
     size_t firstEntry;
     size_t endEntry;
-    uint64_t sizeClasses;
 };
 
 struct PrefReadParse {
@@ -1513,27 +1512,6 @@ struct PrefReadParse {
     size_t fetchSize;
     size_t alignCells;
 };
-
-static uint64_t addClassSizes(const RepTargetsRecord *records, size_t recordCount, size_t paddedDbSize, std::vector<size_t> &classSize) {
-    size_t sizeClassCount = classSize.size();
-    uint64_t sizeClasses = 0;
-#pragma omp parallel
-    {
-        std::vector<size_t> threadClassSize(sizeClassCount, 0);
-#pragma omp for schedule(dynamic, 100) reduction(|:sizeClasses)
-        for (size_t i = 0; i < recordCount; i++) {
-            const RepTargetsRecord &record = records[i];
-            size_t sizeClass = sizeClassCount - 1 - record.repOrderKeyFirstTarget.repKey / paddedDbSize;
-            sizeClasses |= 1ULL << sizeClass;
-            threadClassSize[sizeClass] += sizeof(RepTargetsRecord) + record.targetCount * sizeof(DBKeyType);
-        }
-#pragma omp critical
-        for (size_t sizeClass = 0; sizeClass < sizeClassCount; sizeClass++) {
-            classSize[sizeClass] += threadClassSize[sizeClass];
-        }
-    }
-    return sizeClasses;
-}
 
 struct PrefFile {
     size_t number;
@@ -1569,8 +1547,9 @@ struct TargetSplitReader {
     TargetSplitReader(const std::string &prefDb, int threads, bool isKmerDiagonal, DBReader<DBKeyType> &seqDbr, const std::vector<PrefWindow> &windows, size_t maxRecordSize,
                       size_t memoryLimit, size_t paddedDbSize, size_t sizeClassCount)
         : parseSeconds(0), maxRecordSize(maxRecordSize), maxPrefilterBufferSize(std::max((size_t) 1, memoryLimit / PREFILTER_BUFFER_MEMORY_DIVISOR)), prefReadPos(0),
-          passClasses((sizeClassCount > 1) ? ~0ULL : 1), endClass(0), classSize(sizeClassCount, 0), isLoaded(false), bufferFetchSize(0), bufferAlignmentCells(0), isFilling(false),
-          fillMaxAlignmentCells(0), prefDb(prefDb), threads(threads), isKmerDiagonal(isKmerDiagonal), seqDbr(seqDbr), windows(windows),
+          prefSize(0), isLoaded(false), bufferFetchSize(0), bufferAlignmentCells(0), isFilling(false),
+          fillMaxAlignmentCells(0), prefDb(prefDb), threads(threads), seqDbr(seqDbr),
+          targetShift(Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES) ? STRAND_BITS + (isKmerDiagonal ? getDiagonalBits(seqDbr.getMaxSeqLen()) : 0) : 0), windows(windows),
           targetSplitCount(targetSplitBlockOffsets.size() - 1), paddedDbSize(paddedDbSize), sizeClassCount(sizeClassCount),
           maxRecordTargetCount(std::min((size_t) UINT_MAX, std::max((size_t) 1, maxRecordSize / std::max(seqDbr.getMaxSeqLen() + 2, Util::getPageSize())))),
           windowPos(0), prefNode(SIZE_MAX), prefetchedRead(SIZE_MAX), partSize(0) {
@@ -1613,23 +1592,104 @@ struct TargetSplitReader {
         return isFilling == false;
     }
 
-    void countSizeClasses() {
+    // bytes of the target splits of this node
+    size_t takeWindows() {
+        while (takeWindow()) {
+        }
+        return prefSize;
+    }
+
+    // one file per size class, so that the larger classes come first
+    void splitSizeClasses(const std::string &classDb) {
+        std::vector<FILE *> files(sizeClassCount, NULL);
+        std::vector<size_t> fileSizes(sizeClassCount, 0);
+        std::vector<std::vector<uint64_t> > indexData(sizeClassCount);
+        std::vector<std::vector<std::vector<char> > > threadData(threads, std::vector<std::vector<char> >(sizeClassCount));
         RepTargetsBuffer buffer;
-        passClasses = ~0ULL;
-        endClass = sizeClassCount;
-        for (prefReadPos = 0; prefReadPos < prefReads.size() || takeWindow();) {
-            // loading takes the next window ahead
-            size_t prefRead = prefReadPos;
+        while (prefReadPos < prefReads.size()) {
             buffer.recordCount = 0;
             buffer.targetCount = 0;
             startPrefRead();
             parsePrefRead(buffer, NULL);
-            prefReads[prefRead].sizeClasses = addClassSizes(buffer.records, buffer.recordCount, paddedDbSize, classSize);
+#pragma omp parallel
+            {
+                unsigned int thread_idx = 0;
+#ifdef OPENMP
+                thread_idx = static_cast<unsigned int>(omp_get_thread_num());
+#endif
+                std::vector<DBKeyType> prevReps(sizeClassCount, 0);
+#pragma omp for schedule(static)
+                for (size_t i = 0; i < buffer.recordCount; i++) {
+                    const RepTargetsRecord &record = buffer.records[i];
+                    // files are numbered from the largest size class
+                    const size_t file = record.repOrderKeyFirstTarget.repKey / paddedDbSize;
+                    const DBKeyType repKey = record.repOrderKeyFirstTarget.repKey % paddedDbSize;
+                    std::vector<char> &data = threadData[thread_idx][file];
+                    // same format as the files of kmermatcher
+                    putPrefKey(data, repKey - prevReps[file]);
+                    putPrefKey(data, sizeClassCount - 1 - file);
+                    DBKeyType prevTarget = static_cast<DBKeyType>(0) - 1;
+                    for (const DBKeyType *target = buffer.targets + record.targetOffset; target < buffer.targets + record.targetOffset + record.targetCount; target++) {
+                        putPrefKey(data, *target - (prevTarget << targetShift));
+                        prevTarget = *target >> targetShift;
+                    }
+                    data.push_back('\0');
+                    prevReps[file] = repKey;
+                }
+#pragma omp for schedule(dynamic, 1)
+                for (size_t file = 0; file < sizeClassCount; file++) {
+                    const std::string classFile = classDb + "." + SSTR(file);
+                    for (int thread = 0; thread < threads; thread++) {
+                        std::vector<char> &data = threadData[thread][file];
+                        if (data.empty()) {
+                            continue;
+                        }
+                        if (files[file] == NULL) {
+                            files[file] = FileUtil::openAndDelete(classFile.c_str(), "w");
+                        }
+                        data.push_back('\0');
+                        FileUtil::pwriteAll(fileno(files[file]), classFile.c_str(), data.data(), data.size(), fileSizes[file]);
+                        // the first rep is a gap from 0
+                        indexData[file].push_back(0);
+                        indexData[file].push_back(fileSizes[file]);
+                        fileSizes[file] += data.size();
+                        data.clear();
+                    }
+                }
+            }
         }
+        closePrefDbs();
+        sizeClassDb = classDb;
+        prefReads.clear();
+        prefReadPos = 0;
+        for (size_t file = 0; file < sizeClassCount; file++) {
+            if (files[file] == NULL) {
+                continue;
+            }
+            std::vector<uint64_t> &index = indexData[file];
+            index.push_back(DB_KEY_INVALID);
+            index.push_back(fileSizes[file]);
+            const std::string indexFileName = classDb + ".index." + SSTR(file);
+            FILE *indexFile = FileUtil::openAndDelete(indexFileName.c_str(), "w");
+            FileUtil::pwriteAll(fileno(indexFile), indexFileName.c_str(), (const char *) index.data(), index.size() * sizeof(uint64_t), 0);
+            if (fclose(files[file]) != 0 || fclose(indexFile) != 0) {
+                Debug(Debug::ERROR) << "Cannot close " << classDb << "." << file << "\n";
+                EXIT(EXIT_FAILURE);
+            }
+            entrySizes.resize(index.size() / 2 - 1);
+            for (size_t entry = 0; entry < entrySizes.size(); entry++) {
+                entrySizes[entry] = index[2 * entry + 3] - index[2 * entry + 1];
+            }
+            addPrefReads(file, 0);
+        }
+        DBWriter::writeDbtypeFile(classDb.c_str(), DBReader<DBKeyType>::setExtendedDbtype(Parameters::DBTYPE_PREFILTER_RES, Parameters::DBTYPE_EXTENDED_LINFINITY), false);
     }
 
     void close() {
         closePrefDbs();
+        if (sizeClassDb.empty() == false) {
+            FileUtil::removeSharedFile(sizeClassDb + ".dbtype");
+        }
     }
 
     double parseSeconds;
@@ -1639,9 +1699,8 @@ private:
     const size_t maxPrefilterBufferSize;
     std::vector<PrefRead> prefReads;
     size_t prefReadPos;
-    uint64_t passClasses;
-    size_t endClass;
-    std::vector<size_t> classSize;
+    size_t prefSize;
+    std::string sizeClassDb;
     bool isLoaded;
     PrefReadParse parse;
     size_t bufferFetchSize;
@@ -1650,8 +1709,9 @@ private:
     size_t fillMaxAlignmentCells;
     const std::string prefDb;
     const int threads;
-    const bool isKmerDiagonal;
     DBReader<DBKeyType> &seqDbr;
+    // strand and diagonal bits of nucleotide targets
+    const unsigned int targetShift;
     const std::vector<PrefWindow> &windows;
     const size_t targetSplitCount;
     const size_t paddedDbSize;
@@ -1671,53 +1731,25 @@ private:
     std::vector<size_t> partRecordOffsets;
     std::vector<TargetSplitPiece> partPieces;
 
-    size_t findPassPrefRead(size_t prefRead) {
-        while (prefRead < prefReads.size() && (prefReads[prefRead].sizeClasses & passClasses) == 0) {
-            prefRead++;
-        }
-        return prefRead;
-    }
-
-    bool startPass() {
-        if (endClass == 0) {
-            return false;
-        }
-        endClass--;
-        passClasses = 1ULL << endClass;
-        for (size_t passSize = classSize[endClass]; endClass > 0 && passSize + classSize[endClass - 1] < maxPrefilterBufferSize; passSize += classSize[endClass]) {
-            endClass--;
-            passClasses |= 1ULL << endClass;
-        }
-        prefReadPos = findPassPrefRead(0);
-        return true;
-    }
-
     PrefRead takePrefRead() {
         const PrefRead prefRead = prefReads[prefReadPos];
         parse = PrefReadParse();
         parse.prefRead = prefReadPos;
         parse.firstEntry = prefRead.firstEntry;
         parse.entryCount = prefRead.endEntry - prefRead.firstEntry;
-        prefReadPos = findPassPrefRead(prefReadPos + 1);
+        prefReadPos++;
         return prefRead;
     }
 
     void readStep(RepTargetsBuffer &buffer, size_t maxReadSize) {
-        for (isLoaded = true; buffer.recordCount * sizeof(RepTargetsRecord) + buffer.targetCount * sizeof(DBKeyType) < maxPrefilterBufferSize;) {
-            if (prefReadPos < prefReads.size() || takeWindow()) {
-                // keep a pass of several size classes in one buffer
-                if (buffer.recordCount != 0 && (passClasses & (passClasses - 1)) == 0 && (bufferFetchSize >= maxReadSize || bufferAlignmentCells >= fillMaxAlignmentCells)) {
-                    break;
-                }
-                startPrefRead();
-                isLoaded = false;
-                break;
-            } else if (buffer.recordCount != 0 || startPass() == false) {
-                if (buffer.recordCount == 0) {
-                    closePrefDbs();
-                }
-                break;
-            }
+        isLoaded = true;
+        bool isFull = buffer.recordCount * sizeof(RepTargetsRecord) + buffer.targetCount * sizeof(DBKeyType) >= maxPrefilterBufferSize
+                      || (buffer.recordCount != 0 && (bufferFetchSize >= maxReadSize || bufferAlignmentCells >= fillMaxAlignmentCells));
+        if (isFull == false && (prefReadPos < prefReads.size() || takeWindow())) {
+            startPrefRead();
+            isLoaded = false;
+        } else if (buffer.recordCount == 0) {
+            closePrefDbs();
         }
     }
 
@@ -1746,8 +1778,13 @@ private:
         if (node == prefNode) {
             return;
         }
+        const bool isSizeClass = sizeClassDb.empty() == false;
+        if (isSizeClass) {
+            closePrefDbs();
+        }
         prefNode = node;
-        prefFiles = getPrefFiles(node);
+        prefFiles = isSizeClass ? std::vector<PrefFile>(1, PrefFile{ node, 0, 0 }) : getPrefFiles(node);
+        const std::string &db = isSizeClass ? sizeClassDb : prefDb;
         prefDbs.resize(prefFiles.size(), NULL);
         for (size_t i = 0; i < prefFiles.size(); i++) {
             if (prefDbs[i] != NULL) {
@@ -1758,9 +1795,9 @@ private:
                 delete prefDbs[i];
             }
             std::string file = SSTR(prefFiles[i].number);
-            prefDbs[i] = new DBReader<DBKeyType>((prefDb + "." + file).c_str(), (prefDb + ".index." + file).c_str(), threads,
+            prefDbs[i] = new DBReader<DBKeyType>((db + "." + file).c_str(), (db + ".index." + file).c_str(), threads,
                                                  DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_LINFINITY
-                                                 | (S3Client::isEnabled() ? DBReader<DBKeyType>::USE_S3 : 0));
+                                                 | ((S3Client::isEnabled() && isSizeClass == false) ? DBReader<DBKeyType>::USE_S3 : 0));
             prefDbs[i]->open(DBReader<DBKeyType>::NOSORT);
         }
     }
@@ -1770,12 +1807,33 @@ private:
             prefDbs[i]->close();
             delete prefDbs[i];
         }
+        // a size class is read once
+        if (sizeClassDb.empty() == false && prefNode != SIZE_MAX) {
+            FileUtil::removeSharedFile(sizeClassDb + "." + SSTR(prefNode));
+            FileUtil::removeSharedFile(sizeClassDb + ".index." + SSTR(prefNode));
+        }
         prefDbs.clear();
         prefNode = SIZE_MAX;
     }
 
-    bool takeWindow() {
+    // reads of entries with entrySizes
+    void addPrefReads(size_t node, size_t firstEntry) {
         size_t maxPrefReadSize = getMaxPrefReadSize(maxPrefilterBufferSize);
+        size_t size = 0;
+        for (size_t entry = 0; entry < entrySizes.size(); entry++) {
+            if (entry == 0 || size + entrySizes[entry] > maxPrefReadSize) {
+                PrefRead prefRead = { node, firstEntry + entry, firstEntry + entry + 1 };
+                prefReads.push_back(prefRead);
+                size = 0;
+            } else {
+                prefReads.back().endEntry++;
+            }
+            size += entrySizes[entry];
+            prefSize += entrySizes[entry];
+        }
+    }
+
+    bool takeWindow() {
         size_t prefReadsBefore = prefReads.size();
         for (; prefReads.size() == prefReadsBefore && windowPos < windows.size(); windowPos++) {
             const PrefWindow &window = windows[windowPos];
@@ -1802,17 +1860,7 @@ private:
                     entrySizes[entry] += fileOffsets[firstEntry + entry + 1] - fileOffsets[firstEntry + entry];
                 }
             }
-            size_t size = 0;
-            for (size_t entry = 0; entry < entryCount; entry++) {
-                if (entry == 0 || size + entrySizes[entry] > maxPrefReadSize) {
-                    PrefRead prefRead = { window.node, window.firstEntry + entry, window.firstEntry + entry + 1, ~0ULL };
-                    prefReads.push_back(prefRead);
-                    size = 0;
-                } else {
-                    prefReads.back().endEntry++;
-                }
-                size += entrySizes[entry];
-            }
+            addPrefReads(window.node, window.firstEntry);
         }
         return prefReads.size() > prefReadsBefore;
     }
@@ -1900,20 +1948,15 @@ private:
                         partEntrySize = 0;
                     }
                     size_t repTargetCount = 0;
-                    size_t sizeClass = 0;
                     for (size_t i = 0; i < pieces.size(); i++) {
                         if (pieces[i].repKey == repKey) {
                             repTargetCount += pieces[i].targetCount;
-                            // key split pieces hold class 0
-                            sizeClass = std::max(sizeClass, std::min(sizeClassCount - 1, pieces[i].sizeClass));
                             partEntrySize += pieces[i].data - pieces[i].targets;
                             pieces[i].next();
                         }
                     }
-                    if (((passClasses >> sizeClass) & 1) != 0) {
-                        targetCount += repTargetCount;
-                        recordCount += (repTargetCount + maxRecordTargetCount - 1) / maxRecordTargetCount;
-                    }
+                    targetCount += repTargetCount;
+                    recordCount += (repTargetCount + maxRecordTargetCount - 1) / maxRecordTargetCount;
                 }
                 partTargetOffsets[part + 1] = targetCount;
                 partRecordOffsets[part + 1] = recordCount;
@@ -1940,9 +1983,6 @@ private:
             buffer.targets = static_cast<DBKeyType *>(realloc(buffer.targets, buffer.targetCapacity * sizeof(DBKeyType)));
             Util::checkAllocation(buffer.targets, "Can not reallocate prefilter target memory in parsePrefRead");
         }
-        // drop the strand and diagonal bits of nucleotide targets
-        const bool isNucleotide = Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES);
-        const unsigned int targetShift = isNucleotide ? STRAND_BITS + (isKmerDiagonal ? getDiagonalBits(seqDbr.getMaxSeqLen()) : 0) : 0;
         forEachEntryChunk(partCount, runChunks, [&](size_t part) {
             if (partTargetOffsets[part + 1] == partTargetOffsets[part]) {
                 return;
@@ -1960,11 +2000,11 @@ private:
                 size_t sizeClass = 0;
                 for (size_t i = 0; i < pieces.size(); i++) {
                     if (pieces[i].repKey == repKey) {
+                        // key split pieces hold class 0
                         sizeClass = std::max(sizeClass, std::min(sizeClassCount - 1, pieces[i].sizeClass));
                         const char *data = pieces[i].targets;
-                        size_t targetCount = (((passClasses >> sizeClass) & 1) != 0) ? pieces[i].targetCount : 0;
                         DBKeyType target = prefFiles[i].firstKey - 1;
-                        for (size_t k = 0; k < targetCount; k++) {
+                        for (size_t k = 0; k < pieces[i].targetCount; k++) {
                             uint64_t code = Util::getPrefKey(data);
                             target += code >> targetShift;
                             repTargets[repTargetCount++] = (target << targetShift) | (code & ((static_cast<DBKeyType>(1) << targetShift) - 1));
@@ -5882,8 +5922,9 @@ int align2clustLinfinity(Parameters &par) {
         ownPrefFiles += getKeyAlignNode(blockDbr, keySplitFirstKeys[keySplit]) == MMseqsNode::rank;
     }
     size_t minOpenFiles = (par.filterCluDBFile.empty() ? 4 : 6) * dataFiles.size() + FileUtil::UNCOUNTED_OPEN_FILES + (FileUtil::needsDirectoryRefresh(par.db3) ? 2 : 7) * MMseqsNode::count + 5 * ownPrefFiles;
-    if (MMseqsNode::isMaster() && par.clusteringMode == Parameters::SET_COVER) {
-        minOpenFiles += SetCoverLargeSetFiles::MAX_OPEN_RUNS + SetCoverSmallSetFiles::MAX_SIZE;
+    if (par.clusteringMode == Parameters::SET_COVER) {
+        // a file per size class and the master's set files
+        minOpenFiles += CHAR_BIT * sizeof(size_t) + (MMseqsNode::isMaster() ? SetCoverLargeSetFiles::MAX_OPEN_RUNS + SetCoverSmallSetFiles::MAX_SIZE : 0);
     }
     FileUtil::checkRlimitNoFile(minOpenFiles);
 
@@ -5974,7 +6015,7 @@ int align2clustLinfinity(Parameters &par) {
     }
 
     std::string setCoverPrefix = par.db3;
-    if (MMseqsNode::isMaster() && par.clusteringMode == Parameters::SET_COVER && par.localTmp.empty() == false) {
+    if ((MMseqsNode::isMaster() || isAligningNode) && par.clusteringMode == Parameters::SET_COVER && par.localTmp.empty() == false) {
         std::string localTmpProblem = MMseqsNode::getLocalTmpProblem(par);
         if (localTmpProblem.empty()) {
             setCoverPrefix = par.localTmp + "/" + FileUtil::baseName(par.db3);
@@ -6115,10 +6156,22 @@ int align2clustLinfinity(Parameters &par) {
     MMseqsNode::addPhaseValue(phaseValues, "Candidate pair entries", SSTR(prefEntryCount) + ", read in " + SSTR(windows.size()) + " windows");
 
     TargetSplitReader targetSplitReader(par.db2, par.threads, par.diagonalMode == Parameters::DIAGONAL_MODE_KMER, seqDbr, windows, maxRecordSize, memoryLimit, paddedDbSize, sizeClassCount);
-    if (sizeClassCount > 1) {
-        targetSplitReader.countSizeClasses();
+    if (sizeClassCount > 1 && isAligningNode) {
+        const std::string classDb = "_size_classes_" + SSTR(MMseqsNode::rank);
+        // a killed run's files must not take free space
+        for (size_t file = 0; setCoverPrefix != par.db3 && file < sizeClassCount; file++) {
+            FileUtil::removeSharedFile(setCoverPrefix + classDb + "." + SSTR(file));
+            FileUtil::removeSharedFile(setCoverPrefix + classDb + ".index." + SSTR(file));
+        }
+        const size_t prefSize = targetSplitReader.takeWindows();
+        // SIZE_MAX if statvfs failed, half for the other local files
+        const size_t freeSize = FileUtil::getAvailableSpace(par.localTmp.c_str());
+        const bool isLocal = setCoverPrefix != par.db3 && freeSize != SIZE_MAX && prefSize <= freeSize / 2;
+        targetSplitReader.splitSizeClasses((isLocal ? setCoverPrefix : par.db3) + classDb);
+        servedBlockCopy.maxBytes = std::min(servedBlockCopy.maxBytes, FileUtil::getAvailableSpace(par.localTmp.c_str()));
+        MMseqsNode::addPhaseValue(phaseValues, "Size class files", "about " + MMseqsNode::formatBytes(prefSize) + (isLocal ? " in --local-tmp" : " in the shared temporary folder"));
     }
-    MMseqsNode::addPhaseTime(phaseValues, "counting the candidate pairs of each size class", phaseValueTimer);
+    MMseqsNode::addPhaseTime(phaseValues, "splitting the candidate pairs by size class", phaseValueTimer);
 
     ClusterMemberLookup *memberLookup = NULL;
     ClusterMemberExchange *memberExchange = NULL;
