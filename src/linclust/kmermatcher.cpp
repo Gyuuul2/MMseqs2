@@ -641,15 +641,18 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                         }
 
                         selectedKmer++;
-                        bool kmerInRange = (kmers + kmerIdx)->score >= hashStartRange && (kmers + kmerIdx)->score <= hashEndRange;
-                        bool kmerInCountTable = countTableKmerArray != NULL && (kmers + kmerIdx)->score <= countTableEndRange;
+                        size_t kmer = isStrandless ? BIT_CLEAR((kmers + kmerIdx)->kmer, 63) : (kmers + kmerIdx)->kmer;
+                        // an adjusted k-mer is not the k-mer of its score
+                        const unsigned short rangeHash = (TYPE == Parameters::DBTYPE_NUCLEOTIDES && par.adjustKmerLength)
+                                                         ? hashUInt64(BIT_CLEAR(kmer, 63), par.hashShift) : (kmers + kmerIdx)->score;
+                        bool kmerInRange = rangeHash >= hashStartRange && rangeHash <= hashEndRange;
+                        bool kmerInCountTable = countTableKmerArray != NULL && rangeHash <= countTableEndRange;
                         if (kmerInRange || kmerInCountTable)
                         {
                             if(hashDistribution != NULL){
-                                threadHashDist[(kmers + kmerIdx)->score]++;
+                                threadHashDist[rangeHash]++;
                                 continue;
                             }
-                            size_t kmer = isStrandless ? BIT_CLEAR((kmers + kmerIdx)->kmer, 63) : (kmers + kmerIdx)->kmer;
                             unsigned int strands = seqStrands;
                             if (isStrandless && isSeedMember == false) {
                                 strands = BIT_CHECK((kmers + kmerIdx)->kmer, 63) ? FORWARD_STRAND : REVERSE_STRAND;
@@ -1288,8 +1291,7 @@ SeqPairType *doComputation(
                     hashSeqPair, totalKmers, seqDbr, par,
                     subMat, true, hashStartRange, hashEndRange, NULL, countTableKmerArray, countTableKmers, countTableEndRange);
             elementsToSort = ret.first;
-            par.kmerSize = ret.second;
-            Debug(Debug::INFO) << "\nAdjusted k-mer length " << par.kmerSize << "\n";
+            Debug(Debug::INFO) << "\nAdjusted k-mer length " << ret.second << "\n";
         } else {
             std::pair<size_t, size_t> ret =
                 fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, T, includeAdjacency, L>(
@@ -1741,8 +1743,8 @@ static void writeKmersToDiskWithoutDiagonal(std::string tmpFile, const KmerPosit
             }
             fwrite(&nullEntry, sizeof(T), 1, filePtr);
         }
-        if (filePtr != NULL && fclose(filePtr) != 0) {
-            Debug(Debug::ERROR) << "Cannot close file " << tmpFileThread << "\n";
+        if (filePtr != NULL && (ferror(filePtr) != 0 || fclose(filePtr) != 0)) {
+            Debug(Debug::ERROR) << "Cannot write file " << tmpFileThread << ". Please check the free disk space\n";
             EXIT(EXIT_FAILURE);
         }
     }
@@ -1922,12 +1924,9 @@ std::vector<std::pair<size_t, size_t>> setupCountTable(
     size_t currBucketSize = 0;
     size_t currBucketStart = 0;
     size_t totalBucketSize = 0;
-    for(size_t i = 0; i < (USHRT_MAX+1); i++){
-        // if bucketsize exceeds subsampled countable range then break
-        if(totalBucketSize+hashDist[i] >= totalKmersCountTable){
-            hashRanges.emplace_back(currBucketStart, i - 1);
-            break;
-        }
+    size_t i = 0;
+    // stop before the subsampled countable range is exceeded
+    for (; i < (USHRT_MAX+1) && totalBucketSize + hashDist[i] < totalKmersCountTable; i++) {
         // if bucketsize exceeds memory limits -> multiple hashranges and reset startpos
         if(currBucketSize+hashDist[i] >= totalKmersPerSplit){
             hashRanges.emplace_back(currBucketStart, i - 1);
@@ -1936,6 +1935,9 @@ std::vector<std::pair<size_t, size_t>> setupCountTable(
         }
         currBucketSize+=hashDist[i];
         totalBucketSize+=hashDist[i];
+    }
+    if (i > currBucketStart) {
+        hashRanges.emplace_back(currBucketStart, i - 1);
     }
     return hashRanges;
 }
@@ -2008,7 +2010,7 @@ static void kmermatcherWithoutDiagonalInner(Parameters &par, DBReader<DBKeyType>
         EXIT(EXIT_FAILURE);
     }
     size_t splitMemoryLimit = static_cast<size_t>(static_cast<double>(memoryLimit - countTableMemory) * 0.95);
-    size_t splits = std::max(static_cast<size_t>(1), static_cast<size_t>(std::ceil(static_cast<float>(totalSizeNeeded) / splitMemoryLimit)));
+    size_t splits = std::max(static_cast<size_t>(1), static_cast<size_t>(std::ceil(static_cast<double>(totalSizeNeeded) / splitMemoryLimit)));
     size_t totalKmersPerSplit = std::max(static_cast<size_t>(1024 + 1), static_cast<size_t>(std::min(totalSizeNeeded, splitMemoryLimit) / kmerMemory) + 1);
 
     std::vector<std::pair<size_t, size_t>> hashRanges = setupKmerSplits<T, includeAdjacency, L>(par, subMat, seqDbr, totalKmersPerSplit, splits, kmerMemory);
@@ -2117,7 +2119,7 @@ static void kmermatcherWithDiagonalInner(Parameters &par, DBReader<DBKeyType> &s
         EXIT(EXIT_FAILURE);
     }
 
-    size_t splits = std::max(static_cast<size_t>(1), static_cast<size_t>(std::ceil(static_cast<float>(totalSizeNeeded) / splitMemoryLimit)));
+    size_t splits = std::max(static_cast<size_t>(1), static_cast<size_t>(std::ceil(static_cast<double>(totalSizeNeeded) / splitMemoryLimit)));
     size_t totalKmersPerSplit = std::max(
                                     static_cast<size_t>(1024 + 1),
                                     static_cast<size_t>(
@@ -2183,9 +2185,7 @@ static void kmermatcherWithDiagonalInner(Parameters &par, DBReader<DBKeyType> &s
         assignGroupMask |= AssignGroupFeature::CountTable;
     }
 
-    // nucleotide count table fills can change par.kmerSize
-    std::vector<std::pair<size_t, size_t>> hashRanges = setupKmerSplits<T, includeAdjacency, L>(par, subMat, seqDbr, totalKmersPerSplit, splits, kmerMemory,
-                                                                                               Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES) ? NULL : hashDist);
+    std::vector<std::pair<size_t, size_t>> hashRanges = setupKmerSplits<T, includeAdjacency, L>(par, subMat, seqDbr, totalKmersPerSplit, splits, kmerMemory, hashDist);
     delete[] hashDist;
     if(splits > 1){
         Debug(Debug::INFO) << "Process file into " << hashRanges.size() << " parts\n";
@@ -2344,14 +2344,7 @@ int kmermatcherInner(Parameters& par, DBReader<DBKeyType>& seqDbr) {
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(querySeqType) & Parameters::DBTYPE_EXTENDED_LINFINITY;
     strandlessKmers = isLinfinity || par.diagonalMode != Parameters::DIAGONAL_MODE_KMER;
     size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
-    size_t seedMemberMemory = seedMembers.capacity() * sizeof(SeedMember) + seedMemberData.capacity();
-    if (seedMemberMemory >= memoryLimit) {
-        Debug(Debug::ERROR) << "Not enough memory to run the kmermatcher. Memory limit: " << memoryLimit
-                            << " bytes, the cluster members adding k-mers need: " << seedMemberMemory << " bytes.\n"
-                            << "Raise --split-memory-limit.\n";
-        EXIT(EXIT_FAILURE);
-    }
-    memoryLimit -= seedMemberMemory;
+    memoryLimit -= seedMembers.capacity() * sizeof(SeedMember) + seedMemberData.capacity();
 
     Debug(Debug::INFO) << "\n";
     float kmersPerSequenceScale = (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES)) ?
@@ -2688,9 +2681,7 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
         }
         seedMembers.resize(seedMemberCount);
         // shrink, the memory limit counts the capacity
-        if (membersPerCluster > 1) {
-            std::vector<SeedMember>(seedMembers).swap(seedMembers);
-        }
+        std::vector<SeedMember>(seedMembers).swap(seedMembers);
         cluDbr.close();
 
         // read members in file order
@@ -2699,14 +2690,24 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
         for (size_t i = 0; i < seedMemberCount; i++) {
             seedMemberDataSize += seedMembers[i].seqLen;
         }
+        size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
+        size_t seedMemberMemory = seedMembers.capacity() * sizeof(SeedMember) + seedMemberDataSize;
+        if (seedMemberMemory >= memoryLimit) {
+            Debug(Debug::ERROR) << "Not enough memory to run the kmermatcher. Memory limit: " << memoryLimit
+                                << " bytes, the cluster members adding k-mers need: " << seedMemberMemory << " bytes.\n"
+                                << "Raise --split-memory-limit or lower --seed-member-per-rep.\n";
+            EXIT(EXIT_FAILURE);
+        }
         seedMemberData.resize(seedMemberDataSize);
         char *seqData = seedMemberData.data();
         for (size_t i = 0; i < seedMemberCount; i++) {
             seedMembers[i].seqData = seqData;
             seqData += seedMembers[i].seqLen;
         }
-        FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + memberDbr.getDataFileCnt());
-        memberDbr.openBatchReader();
+        if (memberDbr.hasPlainEntries()) {
+            FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + memberDbr.getDataFileCnt());
+            memberDbr.openBatchReader();
+        }
         std::vector<DBKeyType> memberIds;
         for (size_t windowBegin = 0, windowEnd = 0; windowBegin < seedMemberCount; windowBegin = windowEnd) {
             memberIds.clear();
@@ -3212,8 +3213,8 @@ void writeKmersToDisk(std::string tmpFile, KmerPositionType *hashSeqPair, size_t
                 fwrite(&nullEntry, sizeof(T), 1, filePtr);
             }
 
-            if (fclose(filePtr) != 0) {
-                Debug(Debug::ERROR) << "Cannot close file " << tmpFileThread << "\n";
+            if (ferror(filePtr) != 0 || fclose(filePtr) != 0) {
+                Debug(Debug::ERROR) << "Cannot write file " << tmpFileThread << ". Please check the free disk space\n";
                 EXIT(EXIT_FAILURE);
             }
         }

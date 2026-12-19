@@ -374,7 +374,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     }
 
     // compressed or padded entries share one buffer per thread
-    const bool isCopyingRepSeq = reader.isCompressed() || (DBReader<DBKeyType>::getExtendedDbtype(reader.getDbtype()) & Parameters::DBTYPE_EXTENDED_GPU);
+    const bool isCopyingRepSeq = reader.hasPlainEntries() == false;
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(reader.getDbtype()) & Parameters::DBTYPE_EXTENDED_LINFINITY;
 
     std::vector<LengthRange> nodeLengthRanges;

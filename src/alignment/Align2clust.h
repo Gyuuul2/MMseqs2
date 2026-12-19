@@ -414,16 +414,17 @@ struct MemberChecks {
     }
 };
 
+void appendAlignmentResult(std::string &alnResultBuffer, const Matcher::result_t &result, bool addBacktrace);
 void alignMembersSwipe(const Parameters &par, Matcher &matcher, bool &matcherInitialized, MemberChecks &memberChecks, Sequence &query, Sequence &element,
-                       DBReader<DBKeyType> *cluSeqDbr, unsigned int swMode, unsigned int threadIdx, bool withRecords, char *alnLineBuffer);
+                       DBReader<DBKeyType> *cluSeqDbr, unsigned int swMode, unsigned int threadIdx, bool withRecords);
 bool canCoverMember(const Parameters &par, int queryLength, int memberLength);
 bool isSwipeLaneMember(size_t position, size_t memberCount);
 void prepareMemberChecks(const Parameters &par, Sequence &query, DBReader<DBKeyType> *cluSeqDbr, bool withRecords, MemberChecks &memberChecks, size_t checkBegin, size_t checkEnd);
 bool alignNextMembers(const Parameters &par, BlockAligner &blockAligner, Matcher &matcher, bool &matcherInitialized, Sequence &query, Sequence &element,
-                      DBReader<DBKeyType> *cluSeqDbr, unsigned int swMode, unsigned int threadIdx, bool withRecords, char *alnLineBuffer, MemberChecks &memberChecks,
+                      DBReader<DBKeyType> *cluSeqDbr, unsigned int swMode, unsigned int threadIdx, bool withRecords, MemberChecks &memberChecks,
                       size_t checkBegin, size_t checkEnd, size_t batchSize);
 void alignClusterMembers(const Parameters &par, BlockAligner &blockAligner, Matcher &matcher, bool &matcherInitialized, Sequence &query, Sequence &element,
-                         DBReader<DBKeyType> *cluSeqDbr, unsigned int swMode, unsigned int threadIdx, bool withRecords, char *alnLineBuffer,
+                         DBReader<DBKeyType> *cluSeqDbr, unsigned int swMode, unsigned int threadIdx, bool withRecords,
                          MemberChecks &memberChecks);
 bool alignTarget(const Parameters &par, BlockAligner &blockAligner, bool &blockAlignerInitialized, Sequence &query, Sequence &target,
                  const AlignmentScoring &scoring, int &diagonal, const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result,
@@ -519,7 +520,7 @@ void alignTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const 
 template <typename MapRep>
 void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, Matcher &matcher, Sequence &query, Sequence &element, DBReader<DBKeyType> *cluSeqDbr,
                             unsigned int swMode, unsigned int threadIdx, MemberChecks &memberChecks, const std::vector<size_t> &repMemberCheckOffsets,
-                            const std::vector<DBKeyType> &repKeys, const MapRep &mapRep, bool withRecords = false, char *alnLineBuffer = NULL) {
+                            const std::vector<DBKeyType> &repKeys, const MapRep &mapRep, bool withRecords = false) {
     SwipeTargets &swipeTargets = *memberChecks.swipeTargets;
     SwipeBatch &swipeMembers = *memberChecks.swipeMembers;
     bool matcherInitialized = false;
@@ -543,7 +544,7 @@ void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, M
                 prepareMemberChecks(par, query, cluSeqDbr, withRecords, memberChecks, repMemberCheckOffsets[rep], repMemberCheckOffsets[rep + 1]);
             }
             swipeTargets.startRep(repKeys[rep]);
-            hasOpenCheck = alignNextMembers(par, blockAligner, matcher, matcherInitialized, query, element, cluSeqDbr, swMode, threadIdx, withRecords, alnLineBuffer, memberChecks,
+            hasOpenCheck = alignNextMembers(par, blockAligner, matcher, matcherInitialized, query, element, cluSeqDbr, swMode, threadIdx, withRecords, memberChecks,
                                             repMemberCheckOffsets[rep], repMemberCheckOffsets[rep + 1], batchSize) || hasOpenCheck;
         }
         if (hasOpenCheck == false) {
@@ -559,8 +560,7 @@ void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, M
             if (withRecords && memberChecks.gappedMembers[gapped] != SIZE_MAX) {
                 MemberCheck &check = memberChecks.checks[memberChecks.extendedMemberChecks[gapped]];
                 memberChecks.extendedResults[i].dbKey = check.memberKeys[memberChecks.gappedMembers[gapped]];
-                size_t len = Matcher::resultToBuffer(alnLineBuffer, memberChecks.extendedResults[i], par.addBacktrace);
-                check.records[memberChecks.gappedMembers[gapped]].assign(alnLineBuffer, len);
+                appendAlignmentResult(check.records[memberChecks.gappedMembers[gapped]], memberChecks.extendedResults[i], par.addBacktrace);
             }
             memberChecks.gappedMembers[gapped] = SIZE_MAX;
         }
@@ -591,7 +591,7 @@ void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, M
             }
             swipeMembers.startRep();
             matcherInitialized = false;
-            alignMembersSwipe(par, matcher, matcherInitialized, memberChecks, query, element, cluSeqDbr, swMode, threadIdx, withRecords, alnLineBuffer);
+            alignMembersSwipe(par, matcher, matcherInitialized, memberChecks, query, element, cluSeqDbr, swMode, threadIdx, withRecords);
         }
     }
 }
