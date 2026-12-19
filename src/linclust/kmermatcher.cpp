@@ -64,6 +64,8 @@ int sequenceCopyError = 0;
 std::vector<SeedMember> seedMembers;
 // seed member sequences (not linfinity)
 static std::vector<char> seedMemberData;
+// read chunks of a database processed in parts (not linfinity)
+static std::vector<size_t> splitReadChunkOffsets;
 
 // --kmer-score-mode 1: higher self score first, hash breaks ties
 static inline unsigned short kmerScore(unsigned short hash, const std::vector<int> &selfScore, int maxSelfScore, int levelBits,
@@ -303,7 +305,7 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
             size_t bucketSize = isSeedMember ? seedMembers.size() : readChunkOffsets[readChunks[readChunk] + 1] - start;
             if (thread_idx == 0 && isSeedMember == false) {
                 seqDbr.loadData(start, start + bucketSize);
-                if (isLinfinity && readChunk + 1 < readChunks.size()) {
+                if (readChunk + 1 < readChunks.size()) {
                     size_t nextChunk = readChunks[readChunk + 1];
                     seqDbr.prefetchData(readChunkOffsets[nextChunk], readChunkOffsets[nextChunk + 1]);
                 }
@@ -311,6 +313,13 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
 #pragma omp barrier
             if (thread_idx == 0 && isSeedMember == false && sequenceCopyFds.empty() == false && sequenceCopyError == 0) {
                 sequenceCopyError = seqDbr.writeLoadedData(sequenceCopyFds);
+            }
+            // one thread reads the next part of the mapped index
+            if (thread_idx == 0 && splitReadChunkOffsets.empty() == false && readChunk + 1 < readChunks.size()) {
+                size_t nextChunk = readChunks[readChunk + 1];
+                size_t indexStart = readChunkOffsets[nextChunk] * sizeof(DBReader<DBKeyType>::Index) / Util::getPageSize() * Util::getPageSize();
+                size_t indexEnd = readChunkOffsets[nextChunk + 1] * sizeof(DBReader<DBKeyType>::Index);
+                Util::touchMemory((const char *) seqDbr.getIndex() + indexStart, indexEnd - indexStart);
             }
 
             // linfinity: read from the loaded buffer
@@ -716,7 +725,8 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                 }
             }
             if (isLinfinity == false) {
-                if (thread_idx == 0) {
+                // keep the prefetched chunk
+                if (thread_idx == 0 && (splitReadChunkOffsets.empty() || readChunk + 1 >= readChunks.size())) {
                     seqDbr.releaseDataPages();
                 }
 #pragma omp barrier
@@ -770,7 +780,8 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
     }
     readChunkOffsets.push_back(seqDbr.getSize());
     return fillKmerPositionArray<TYPE, T, includeAdjacency, L>(kmerArray, kmerArraySize, seqDbr, par, subMat, hashWholeSequence,
-                                                               hashStartRange, hashEndRange, hashDistribution, readChunkOffsets,
+                                                               hashStartRange, hashEndRange, hashDistribution,
+                                                               splitReadChunkOffsets.empty() ? readChunkOffsets : splitReadChunkOffsets,
                                                                countTableKmerArray, countTableKmers, countTableEndRange);
 }
 
@@ -1455,6 +1466,10 @@ static void sortKmers(PackedKmerPosition *hashSeqPair, size_t kmerCount) {
     SORT_PARALLEL(hashSeqPair, hashSeqPair + kmerCount);
 }
 
+static void sortKmers(WidePackedKmerPosition *hashSeqPair, size_t kmerCount) {
+    SORT_PARALLEL(hashSeqPair, hashSeqPair + kmerCount);
+}
+
 template <typename KmerPositionType>
 static void sortKmers(KmerPositionType *hashSeqPair, size_t kmerCount) {
     SORT_PARALLEL(hashSeqPair, hashSeqPair + kmerCount, KmerPositionType::compareKmer);
@@ -1463,14 +1478,18 @@ static void sortKmers(KmerPositionType *hashSeqPair, size_t kmerCount) {
 static void sortKmerGroup(PackedKmerPosition *, PackedKmerPosition *) {
 }
 
+static void sortKmerGroup(WidePackedKmerPosition *, WidePackedKmerPosition *) {
+}
+
 template <typename KmerPositionType>
 static void sortKmerGroup(KmerPositionType *groupStart, KmerPositionType *groupEnd) {
     SORT_SERIAL(groupStart, groupEnd, KmerPositionType::compareKmerAndAdjKeyAndSeqLenAndIdAndPos);
 }
 
-struct KmerGroupRepSeq {
-    DBKeyType repSeqId;
-    size_t groupStart;
+// 12 bytes, one is allocated for each k-mer
+struct __attribute__((__packed__)) KmerGroupRepSeq {
+    uint64_t repSeqId : 48;
+    uint64_t groupStart : 48;
 
     static bool compareRepSequence(const KmerGroupRepSeq &first, const KmerGroupRepSeq &second) {
         return first.repSeqId < second.repSeqId;
@@ -1585,7 +1604,8 @@ static size_t getTargetIdsWithoutDiagonal(const KmerPositionType *hashSeqPair, s
         bool repHasPos = hashSeqPair[repElementIdx].hasPos();
         size_t groupTargetStart = targetIds.size();
         unsigned int repStrands = 0;
-        for (size_t i = groupStart; i < kmerCount && hashSeqPair[i].getKmer() == hashSeqPair[groupStart].getKmer(); i++) {
+        const auto groupKmer = hashSeqPair[groupStart].getKmer();
+        for (size_t i = groupStart; i < kmerCount && hashSeqPair[i].getKmer() == groupKmer; i++) {
             DBKeyType id = hashSeqPair[i].getId();
             size_t seqLen = hashSeqPair[i].getSeqLen();
             if (id == repSeqId) {
@@ -1760,7 +1780,7 @@ static void writeKmersToDiskWithoutDiagonal(std::string tmpFile, const KmerPosit
 template <typename KmerPositionType, typename T, bool includeAdjacency, typename L>
 static KmerPositionType *doComputationWithoutDiagonal(size_t totalKmers, size_t hashStartRange, size_t hashEndRange,
                                            const std::string &splitFile, ComputationPhase phase, DBReader<DBKeyType> &seqDbr,
-                                           Parameters &par, BaseMatrix *subMat, unsigned char *countTable,
+                                           Parameters &par, BaseMatrix *subMat, unsigned char *countTable, const std::vector<size_t> &threadKeyOffsets,
                                            size_t &kmerCount, KmerGroupRepSeq *&groupRepSeqs, size_t &groupRepSeqCount) {
     KmerPositionType *hashSeqPair = new(std::nothrow) KmerPositionType[totalKmers];
     Util::checkAllocation(hashSeqPair, "Can not allocate hashSeqPair memory in doComputationWithoutDiagonal");
@@ -1826,7 +1846,6 @@ static KmerPositionType *doComputationWithoutDiagonal(size_t totalKmers, size_t 
     Debug(Debug::INFO) << timer.lap() << "\n";
 
     if (hashEndRange != SIZE_T_MAX) {
-        std::vector<size_t> threadKeyOffsets = getThreadKeyOffsets(seqDbr, par.threads);
         std::vector<size_t> threadQueryOffsets(par.threads + 1);
         threadQueryOffsets[0] = 0;
         for (int thread = 1; thread < par.threads; thread++) {
@@ -1885,27 +1904,27 @@ size_t computeMemoryNeededLinearfilter(size_t totalKmer) {
 }
 
 template <typename T, bool includeAdjacency, typename L>
+static size_t *fillHashDistribution(Parameters &par, BaseMatrix *subMat, DBReader<DBKeyType> &seqDbr) {
+    size_t *hashDist = new(std::nothrow) size_t[USHRT_MAX + 1];
+    Util::checkAllocation(hashDist, "Can not allocate hashDist memory");
+    memset(hashDist, 0, sizeof(size_t) * (USHRT_MAX + 1));
+    if (Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)) {
+        fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, T, includeAdjacency, L>((KmerPosition<T, includeAdjacency, L> *) NULL, SIZE_T_MAX, seqDbr, par, subMat, true, 0, SIZE_T_MAX, hashDist);
+    } else {
+        fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, T, includeAdjacency, L>((KmerPosition<T, includeAdjacency, L> *) NULL, SIZE_T_MAX, seqDbr, par, subMat, true, 0, SIZE_T_MAX, hashDist);
+    }
+    seqDbr.releaseDataPages();
+    return hashDist;
+}
+
+template <typename T, bool includeAdjacency, typename L>
 std::vector<std::pair<size_t, size_t>> setupCountTable(
-    Parameters &par,
-    BaseMatrix *subMat,
-    DBReader<DBKeyType> &seqDbr,
     size_t *hashDist,
     size_t splits,
     size_t totalKmersPerSplit,
     size_t totalKmersCountTable
 ) {
     std::vector<std::pair<size_t, size_t>> hashRanges;
-    Debug(Debug::INFO) << "Initiating count table\n";
-    // fill hashDist 
-    memset(hashDist, 0 , sizeof(size_t) * (USHRT_MAX+1));
-    if(Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)){
-        fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, T, includeAdjacency, L>((KmerPosition<T, includeAdjacency, L> *) NULL, SIZE_T_MAX, seqDbr, par, subMat, true, 0, SIZE_T_MAX, hashDist);
-    }else{
-        fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, T, includeAdjacency, L>((KmerPosition<T, includeAdjacency, L> *) NULL, SIZE_T_MAX, seqDbr, par, subMat, true, 0, SIZE_T_MAX, hashDist);
-    }
-
-    seqDbr.releaseDataPages();
-
     if (splits > 1) {
         Debug(Debug::INFO) << "Not enough memory to process at once need to split for initiating count table\n";
         size_t maxBucketSize = 0;
@@ -1992,6 +2011,22 @@ static void writeSingletonEntries(DBReader<DBKeyType> &seqDbr, DBWriter &dbw, st
     }
 }
 
+// every split reads the whole database
+static void setupReadChunks(DBReader<DBKeyType> &seqDbr, size_t freeMemory, size_t threads) {
+    // two read buffers take at most half
+    size_t readChunkSize = std::min(BatchReader::MAX_INFLIGHT_READ_SIZE, freeMemory / 4);
+    // a chunk holds the longest entry and one block of the dynamic schedule for each thread
+    size_t minChunkSize = std::max(seqDbr.getMaxSeqLen(), threads * 100 * (seqDbr.getTotalDataSize() / seqDbr.getSize()));
+    if (seqDbr.isSortedByOffset() == false || seqDbr.hasPlainEntries() == false || readChunkSize < minChunkSize) {
+        Debug(Debug::WARNING) << "Cannot read the sequences in large chunks, every split reads them through the page cache\n";
+        return;
+    }
+    // the split merge opens three files per thread
+    FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + seqDbr.getDataFileCnt() + 3 * threads);
+    seqDbr.openBatchReader();
+    splitReadChunkOffsets = seqDbr.getSplitKeyOffsets(0, seqDbr.getSize(), readChunkSize, 0);
+}
+
 template <typename KmerPositionType, typename T, bool includeAdjacency, typename L>
 static void kmermatcherWithoutDiagonalInner(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatrix *subMat, size_t memoryLimit, size_t totalKmers) {
 #ifdef HAVE_MPI
@@ -2012,6 +2047,11 @@ static void kmermatcherWithoutDiagonalInner(Parameters &par, DBReader<DBKeyType>
     size_t splitMemoryLimit = static_cast<size_t>(static_cast<double>(memoryLimit - countTableMemory) * 0.95);
     size_t splits = std::max(static_cast<size_t>(1), static_cast<size_t>(std::ceil(static_cast<double>(totalSizeNeeded) / splitMemoryLimit)));
     size_t totalKmersPerSplit = std::max(static_cast<size_t>(1024 + 1), static_cast<size_t>(std::min(totalSizeNeeded, splitMemoryLimit) / kmerMemory) + 1);
+    std::vector<size_t> threadKeyOffsets;
+    if (splits > 1) {
+        setupReadChunks(seqDbr, memoryLimit - countTableMemory - splitMemoryLimit, par.threads);
+        threadKeyOffsets = getThreadKeyOffsets(seqDbr, par.threads);
+    }
 
     std::vector<std::pair<size_t, size_t>> hashRanges = setupKmerSplits<T, includeAdjacency, L>(par, subMat, seqDbr, totalKmersPerSplit, splits, kmerMemory);
     if (splits > 1) {
@@ -2030,7 +2070,7 @@ static void kmermatcherWithoutDiagonalInner(Parameters &par, DBReader<DBKeyType>
     for (size_t split = 0; countTable.empty() == false && splits > 1 && split < hashRanges.size(); split++) {
         Debug(Debug::INFO) << "Fill count table for " << (split + 1) << " split\n";
         doComputationWithoutDiagonal<KmerPositionType, T, includeAdjacency, L>(totalKmersPerSplit, hashRanges[split].first, hashRanges[split].second,
-                                                                              std::string(), ComputationPhase::SetupCountTable, seqDbr, par, subMat, countTable.data(),
+                                                                              std::string(), ComputationPhase::SetupCountTable, seqDbr, par, subMat, countTable.data(), threadKeyOffsets,
                                                                               kmerCount, groupRepSeqs, groupRepSeqCount);
     }
     for (size_t split = 0; split < hashRanges.size(); split++) {
@@ -2039,7 +2079,7 @@ static void kmermatcherWithoutDiagonalInner(Parameters &par, DBReader<DBKeyType>
         std::string splitFileNameDone = splitFileName + ".done";
         if (FileUtil::fileExists(splitFileNameDone.c_str()) == false) {
             hashSeqPair = doComputationWithoutDiagonal<KmerPositionType, T, includeAdjacency, L>(totalKmersPerSplit, hashRanges[split].first, hashRanges[split].second,
-                                                                     splitFileName, ComputationPhase::Main, seqDbr, par, subMat, countTable.empty() ? NULL : countTable.data(),
+                                                                     splitFileName, ComputationPhase::Main, seqDbr, par, subMat, countTable.empty() ? NULL : countTable.data(), threadKeyOffsets,
                                                                      kmerCount, groupRepSeqs, groupRepSeqCount);
         }
         splitFiles.push_back(splitFileName);
@@ -2077,8 +2117,10 @@ static void runKmermatcherWithoutDiagonal(Parameters &par, DBReader<DBKeyType> &
     unsigned int adjKeyBits = (includeAdjacency ? 6 : 0) * PackedKmerPosition::RESIDUE_BITS;
     unsigned int posBits = par.kmerPosFilter ? seqLenBits : 0;
     unsigned int strandBits = isNucleotide ? STRAND_BITS : 0;
-    unsigned int kmerPositionBits = 1 + kmerBits + adjKeyBits + seqLenBits + idBits + posBits + strandBits;
-    unsigned int wholeSequencePositionBits = 1 + 64 + seqLenBits + idBits + posBits + strandBits;
+    // a whole sequence record holds a 64 bit hash in place of k-mer and adjKey
+    unsigned int recordBits = 1 + std::max(kmerBits + adjKeyBits, 64u) + seqLenBits + idBits + strandBits;
+    const bool isPosPacked = recordBits + posBits <= 128;
+    posBits = isPosPacked ? posBits : 0;
     PackedKmerPosition::strandBits = strandBits;
     PackedKmerPosition::unknownPos = (static_cast<size_t>(1) << posBits) - 1;
     PackedKmerPosition::idShift = posBits + strandBits;
@@ -2086,8 +2128,12 @@ static void runKmermatcherWithoutDiagonal(Parameters &par, DBReader<DBKeyType> &
     PackedKmerPosition::adjKeyShift = PackedKmerPosition::seqLenShift + seqLenBits;
     PackedKmerPosition::kmerShift = PackedKmerPosition::adjKeyShift + adjKeyBits;
     PackedKmerPosition::maxSeqLen = maxSeqLen;
-    if (std::max(kmerPositionBits, wholeSequencePositionBits) <= 128) {
+    if (isPosPacked) {
         kmermatcherWithoutDiagonalInner<PackedKmerPosition, T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, totalKmers);
+        return;
+    }
+    if (recordBits <= 128 && sizeof(WidePackedKmerPosition) <= sizeof(KmerPosition<T, includeAdjacency, L>)) {
+        kmermatcherWithoutDiagonalInner<WidePackedKmerPosition, T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, totalKmers);
         return;
     }
     if (isNucleotide) {
@@ -2126,6 +2172,9 @@ static void kmermatcherWithDiagonalInner(Parameters &par, DBReader<DBKeyType> &s
                                         std::min(totalSizeNeeded, splitMemoryLimit) / kmerMemory
                                     ) + 1
                                 );
+    if (splits > 1) {
+        setupReadChunks(seqDbr, memoryLimit - countTableMemory - splitMemoryLimit, par.threads);
+    }
 
     std::vector<unsigned char> countTable;
     KmerPositionType *countTableKmerArray = NULL;
@@ -2149,11 +2198,11 @@ static void kmermatcherWithDiagonalInner(Parameters &par, DBReader<DBKeyType> &s
             ) + 1
         );
 
-        hashDist = new(std::nothrow) size_t[USHRT_MAX+1];
-        Util::checkAllocation(hashDist, "Can not allocate hashDist memory");
+        Debug(Debug::INFO) << "Initiating count table\n";
+        hashDist = fillHashDistribution<T, false, L>(par, subMat, seqDbr);
         std::vector<std::pair<size_t, size_t>> countTableHashRanges;
         countTableHashRanges = setupCountTable<T, false, L>( 
-            par, subMat, seqDbr, hashDist,
+            hashDist,
             countTableSplits, countTableKmersPerSplit, countTableTotalKmers
         );
         // collect count table k-mers in the first fill
@@ -2380,15 +2429,7 @@ std::vector<std::pair<size_t, size_t>> setupKmerSplits(Parameters &par, BaseMatr
         Debug(Debug::INFO) << "Not enough memory to process at once need to split\n";
         size_t * hashDist = filledHashDist;
         if (hashDist == NULL) {
-            hashDist = new(std::nothrow) size_t[USHRT_MAX+1];
-            Util::checkAllocation(hashDist, "Can not allocate hashDist memory");
-            memset(hashDist, 0 , sizeof(size_t) * (USHRT_MAX+1));
-            if(Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)){
-                fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, T, includeAdjacency, L>((KmerPosition<T, includeAdjacency, L> *) NULL, SIZE_T_MAX, seqDbr, par, subMat, true, 0, SIZE_T_MAX, hashDist);
-            }else{
-                fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, T, includeAdjacency, L>((KmerPosition<T, includeAdjacency, L> *) NULL, SIZE_T_MAX, seqDbr, par, subMat, true, 0, SIZE_T_MAX, hashDist);
-            }
-            seqDbr.releaseDataPages();
+            hashDist = fillHashDistribution<T, includeAdjacency, L>(par, subMat, seqDbr);
         }
         size_t maxBucketSize = 0;
         for(size_t i = 0; i < (USHRT_MAX+1); i++) {
@@ -2430,7 +2471,7 @@ int kmermatcherByAdjacency(Parameters &par, DBReader<DBKeyType> &seqDbr) {
 
 
 static DBReader<DBKeyType> *openReaderWithMappedIndex(Parameters &par, MemoryMapped &indexMap,
-                                                     const std::string &binIndex, bool &sortedByOffset) {
+                                                     const std::string &binIndex) {
     MemoryMapped textIndex(par.db1Index, MemoryMapped::WholeFile, MemoryMapped::SequentialScan);
     if (textIndex.isValid() == false) {
         Debug(Debug::ERROR) << "Cannot open index file " << par.db1Index << "\n";
@@ -2455,7 +2496,7 @@ static DBReader<DBKeyType> *openReaderWithMappedIndex(Parameters &par, MemoryMap
     size_t dataSize = 0;
     size_t maxSeqLen = 0;
     DBKeyType lastKey = 0;
-    sortedByOffset = true;
+    bool sortedByOffset = true;
     for (size_t written = 0; written < size; ) {
         size_t chunk = std::min(stageEntries, size - written);
         for (size_t i = 0; i < chunk; i++) {
@@ -2504,6 +2545,7 @@ static DBReader<DBKeyType> *openReaderWithMappedIndex(Parameters &par, MemoryMap
         FileUtil::parseDbType(par.db1.c_str()), maxSeqLen, par.threads);
     reader->setDataFile(par.db1.c_str());
     reader->open(DBReader<DBKeyType>::NOSORT);
+    reader->setSortedByOffset(sortedByOffset);
     return reader;
 }
 
@@ -2516,7 +2558,6 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
     par.parseParameters(argc, argv, command, true, 0, MMseqsParameter::COMMAND_CLUSTLINEAR);
 
     MemoryMapped indexMap;
-    bool sortedByOffset = false;
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db1.c_str())) & Parameters::DBTYPE_EXTENDED_LINFINITY;
     DBReader<DBKeyType> *seqDbrPtr;
     if (isLinfinity) {
@@ -2524,10 +2565,10 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
         seqDbrPtr->open(DBReader<DBKeyType>::NOSORT);
     } else {
         seqDbrPtr = openReaderWithMappedIndex(par, indexMap,
-                                              par.db2 + "_index_" + SSTR(MMseqsMPI::rank), sortedByOffset);
+                                              par.db2 + "_index_" + SSTR(MMseqsMPI::rank));
     }
     DBReader<DBKeyType> &seqDbr = *seqDbrPtr;
-    if (sortedByOffset) {
+    if (isLinfinity == false && seqDbr.isSortedByOffset()) {
         seqDbr.setSequentialAdvice();
     }
     int querySeqType = seqDbr.getDbtype();
