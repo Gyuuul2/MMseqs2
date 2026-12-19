@@ -72,6 +72,7 @@ static inline void setLaneValue(simd_int *v, int lane, T value) {
 
 // as SubstitutionMatrix::calcLocalAaBiasCorrection
 static const int BIAS_WINDOW_SIZE = 40;
+static const int MAX_LETTERS = 32;
 // trace rows the traceback reads ahead
 static const size_t TRACE_PREFETCH_ROWS = 16;
 
@@ -90,6 +91,12 @@ __attribute__((noinline)) static int8_t computeLetterBias(const BaseMatrix *subM
 SwipeAligner::BiasTable SwipeAligner::createBiasTable(const BaseMatrix *subMat, float scale) {
     BiasTable biasTable;
     biasTable.offsets.resize((BIAS_WINDOW_SIZE + 1) * subMat->alphabetSize);
+    biasTable.letterScores.resize(subMat->alphabetSize * MAX_LETTERS, 0);
+    for (int a = 0; a < subMat->alphabetSize; a++) {
+        for (int b = 0; b < subMat->alphabetSize; b++) {
+            biasTable.letterScores[b * MAX_LETTERS + a] = subMat->subMatrix[a][b];
+        }
+    }
     for (int windowLength = 1; windowLength <= BIAS_WINDOW_SIZE; windowLength++) {
         const int otherLetters = windowLength - 1;
         for (int r = 0; r < subMat->alphabetSize; r++) {
@@ -109,21 +116,24 @@ void SwipeAligner::computeQueryBias(BaseMatrix *subMat, const Sequence *q, bool 
     bias.assign(q->L, 0);
     if (aaBiasCorrection) {
         const unsigned char *seq = q->numSequence;
-        int letterCounts[32] = {0};
+        // score sum of the window for every letter
+        int16_t windowScores[MAX_LETTERS] = {0};
         int minPos = 0;
         int maxPos = 0;
         for (int i = 0; i < q->L; i++) {
             for (; maxPos < std::min(q->L, i + BIAS_WINDOW_SIZE / 2); maxPos++) {
-                letterCounts[seq[maxPos]]++;
+                const int16_t *letterScores = biasTable.letterScores.data() + seq[maxPos] * MAX_LETTERS;
+                for (int a = 0; a < MAX_LETTERS; a++) {
+                    windowScores[a] += letterScores[a];
+                }
             }
             for (; minPos < std::max(0, i - BIAS_WINDOW_SIZE / 2); minPos++) {
-                letterCounts[seq[minPos]]--;
+                const int16_t *letterScores = biasTable.letterScores.data() + seq[minPos] * MAX_LETTERS;
+                for (int a = 0; a < MAX_LETTERS; a++) {
+                    windowScores[a] -= letterScores[a];
+                }
             }
-            const short *subMatRow = subMat->subMatrix[seq[i]];
-            int sumSubScores = -subMatRow[seq[i]];
-            for (int a = 0; a < subMat->alphabetSize; a++) {
-                sumSubScores += letterCounts[a] * subMatRow[a];
-            }
+            int sumSubScores = windowScores[seq[i]] - subMat->subMatrix[seq[i]][seq[i]];
             int windowLength = maxPos - minPos;
             bias[i] = biasTable.bias[biasTable.offsets[windowLength * subMat->alphabetSize + seq[i]] + sumSubScores];
         }

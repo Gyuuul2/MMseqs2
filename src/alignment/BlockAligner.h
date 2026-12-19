@@ -190,6 +190,7 @@ private:
 
     // computeBestDiagonal
     int8_t* diagSubMatrix;
+    int8_t* diagShuffleScores;
     int16_t* diagProfileWord;
     int8_t* diagProfileByte;
     size_t diagProfileStride;
