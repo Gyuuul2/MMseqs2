@@ -615,6 +615,7 @@ public:
     bool needWriteBuffer;
     bool includeCountTable;
     int countTableIteration;
+    float countTableScale;
     bool includeAdjacency;
     int adjIteration;
     int linclustIterations;

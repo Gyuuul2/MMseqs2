@@ -496,7 +496,7 @@ KmerPosition<T, includeAdjacency, L> *initKmerPositionMemory(size_t size);
 template <int TYPE, typename T, bool includeAdjacency = false, typename L = T, typename KmerPositionType>
 std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, size_t kmerArraySize, DBReader<DBKeyType> &seqDbr,
                                                  Parameters & par, BaseMatrix * subMat, bool hashWholeSequence,
-                                                 size_t hashStartRange, size_t hashEndRange, size_t * hashDistribution,
+                                                 size_t hashStartRange, size_t hashEndRange, size_t * hashDistribution, bool onlyCountTableKmers = false,
                                                  KmerPositionType *countTableKmerArray = NULL, size_t countTableKmers = 0, size_t countTableEndRange = 0);
 
 
@@ -802,7 +802,7 @@ template <int TYPE, typename T, bool includeAdjacency, typename L, typename Kmer
 std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, size_t kmerArraySize, DBReader<DBKeyType> &seqDbr,
                                                 Parameters & par, BaseMatrix * subMat, bool hashWholeSequence,
                                                 size_t hashStartRange, size_t hashEndRange, size_t * hashDistribution,
-                                                const std::vector<size_t> &readChunkOffsets,
+                                                const std::vector<size_t> &readChunkOffsets, bool onlyCountTableKmers = false,
                                                 KmerPositionType *countTableKmerArray = NULL, size_t countTableKmers = 0, size_t countTableEndRange = 0);
 
 template <typename T, bool includeAdjacency, typename L>

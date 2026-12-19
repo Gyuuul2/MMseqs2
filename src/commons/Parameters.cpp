@@ -2893,6 +2893,7 @@ void Parameters::setDefaults() {
     needWriteBuffer = false;
     includeCountTable = true;
     countTableIteration = 2;
+    countTableScale = 0.1;
     includeAdjacency = true;
     adjIteration = 3;
     linclustIterations = 2;
