@@ -21,15 +21,20 @@ void setLinclustWorkflowDefaults(Parameters *p) {
 
 void setLinclust2AutomagicParameters(Parameters &par, bool isNucleotide, bool isLinfinity) {
     const bool nonSymetric = (par.covMode == Parameters::COV_MODE_TARGET || par.covMode == Parameters::COV_MODE_QUERY);
+    if (par.PARAM_KMER_PER_SEQ_SCALE.wasSet == false) {
+        par.kmersPerSequenceScale.values.nucleotide(0.1f);
+    }
     if (par.PARAM_INCLUDE_ADJACENCY.wasSet == false && par.PARAM_NUM_ADJACENCY.wasSet == false) {
-        if (nonSymetric) {
+        if (nonSymetric && isNucleotide) {
+            par.adjIteration = 2;
+        } else if (nonSymetric) {
             par.adjIteration = (par.seqIdThr < 0.5f) ? 7 : (par.seqIdThr < 0.9f) ? Parameters::CLUST_LINEAR2_NUM_ADJACENCY : 4;
-        } else if (isLinfinity) {
-            // more adjacency to make up for no count table
-            par.adjIteration = (par.seqIdThr < 0.5f) ? 5 : 4;
         } else if (isNucleotide) {
             par.includeAdjacency = false;
             par.adjIteration = 0;
+        } else if (isLinfinity) {
+            // more adjacency to make up for no count table
+            par.adjIteration = (par.seqIdThr < 0.5f) ? 5 : 4;
         } else {
             par.adjIteration = (par.seqIdThr <= 0.5f) ? 2 : Parameters::CLUST_LINEAR_SYMMETRIC_NUM_ADJACENCY;
         }

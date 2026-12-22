@@ -191,13 +191,11 @@ int clusteringworkflow(int argc, const char **argv, const Command& command) {
         cmd.addVariable("EXTRACT_FRAMES_PAR", par.createParameterString(par.extractframes).c_str());
         int oldKmer = par.kmerSize;
         par.kmerSize = 0;
-        int oldDiagonalMode = par.diagonalMode;
-        if (par.PARAM_DIAGONAL_MODE.wasSet == false) {
-            par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
-        }
-        cmd.addVariable("LINCLUST_PAR", par.createParameterString(par.linclustworkflow).c_str());
+        // as with protein cluster-version 2, linclust picks its own defaults
+        par.PARAM_MIN_SEQ_ID.wasSet = true;
+        par.PARAM_INCLUDE_COUNTTABLE.wasSet = countTableWasSet;
+        cmd.addVariable("LINCLUST_PAR", par.createParameterString(par.linclustworkflow, true).c_str());
         par.kmerSize = oldKmer;
-        par.diagonalMode = oldDiagonalMode;
         if (par.PARAM_MAX_SEQS.wasSet == false) {
             par.maxResListLen = 300;
         }
