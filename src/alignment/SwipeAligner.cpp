@@ -727,9 +727,8 @@ void SwipeAligner::alignBanded(size_t count, const unsigned char *const *targets
                    && aligns[bandJobs[end].id].word == word) {
                 end++;
             }
-            // at most 1M trace cells
             size_t traceCells = static_cast<size_t>(Lq + 1) * bandJobs[start].width;
-            if (traceCells > 1024 * 1024) {
+            if (traceCells > MAX_TRACE_CELLS) {
                 for (size_t l = start; l < end; l++) {
                     aligns[bandJobs[l].id].word = 2;
                 }

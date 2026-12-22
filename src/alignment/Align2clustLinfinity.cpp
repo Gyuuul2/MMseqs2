@@ -2027,7 +2027,7 @@ struct MemberAligners {
           swipeMembers(par, scoring, maxSeqLen),
           memberTargets(scoring),
           nucleotideAligners(scoring.isNucleotide ? new NucleotideAligners(par, scoring, maxSeqLen, 2) : NULL),
-          memberChecks(isSwipeEnabled ? &swipeMembers : NULL, true, isSwipeEnabled ? &memberTargets : NULL, nucleotideAligners) {}
+          memberChecks(scoring, isSwipeEnabled ? &swipeMembers : NULL, true, isSwipeEnabled ? &memberTargets : NULL, nucleotideAligners) {}
 
     ~MemberAligners() {
         delete nucleotideAligners;
@@ -5151,7 +5151,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                             aligners.nucleotideAligners->startRep();
                         }
                         bool matcherInitialized = false;
-                        alignClusterMembers(par, aligners.blockAligner, aligners.matcher, matcherInitialized, aligners.query, aligners.element, memberDbr, swMode, thread_idx, false, NULL, aligners.memberChecks);
+                        alignClusterMembers(par, aligners.blockAligner, aligners.matcher, matcherInitialized, aligners.query, aligners.element, memberDbr, swMode, thread_idx, false, aligners.memberChecks);
                     }
                     for (size_t g = 0; g < aligners.memberChecks.checkCount; g++) {
                         const MemberCheck &check = aligners.memberChecks.checks[g];

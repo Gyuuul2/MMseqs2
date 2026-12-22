@@ -372,7 +372,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     }
 
     // compressed or padded entries share one buffer per thread
-    const bool isCopyingRepSeq = reader.isCompressed() || (DBReader<DBKeyType>::getExtendedDbtype(reader.getDbtype()) & Parameters::DBTYPE_EXTENDED_GPU);
+    const bool isCopyingRepSeq = reader.hasPlainEntries() == false;
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(reader.getDbtype()) & Parameters::DBTYPE_EXTENDED_LINFINITY;
 
     std::vector<LengthRange> nodeLengthRanges;
@@ -952,7 +952,6 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     } else {
         reader.close();
         // unsorted only if a length was split into hash ranges
-        resultWriter.close(false, needsSort);
         representativeWriter.close(false, needsSort);
     }
 
@@ -970,6 +969,8 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
             DBWriter::writeDbtypeFile(par.db2.c_str(), DBReader<DBKeyType>::setExtendedDbtype(Parameters::DBTYPE_CLUSTER_RES, Parameters::DBTYPE_EXTENDED_LINFINITY), false);
         } else {
             DBReader<DBKeyType>::softlinkDb(par.db1, representativeDb, DBFiles::SEQUENCE_ANCILLARY);
+            // close last, workflows skip this step once its dbtype exists
+            resultWriter.close(false, needsSort);
         }
         Debug(Debug::INFO) << "Size of the sequence database: " << dbSize << "\n";
         Debug(Debug::INFO) << "Number of clusters: " << clusters << "\n";

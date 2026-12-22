@@ -480,6 +480,9 @@ public:
     void sortIndex(float *weights);
     bool isSortedByOffset();
 
+    // false if the index length is not the length in the data file
+    bool hasPlainEntries() const { return compression == UNCOMPRESSED && padded == 0; }
+
     void unmapData();
 
     size_t getDataOffset(T i);

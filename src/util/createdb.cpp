@@ -1922,6 +1922,11 @@ int createdb(int argc, const char **argv, const Command& command) {
         par.shuffleDatabase = true;
     }
 
+    if (par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH && sizeof(DBKeyType) < sizeof(uint64_t)) {
+        Debug(Debug::ERROR) << "--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << " needs 64-bit IDs. Compile MMseqs2 with -DMMSEQS_INT64_IDS=1\n";
+        EXIT(EXIT_FAILURE);
+    }
+
     if (par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH && par.filenames[0] == "stdin") {
         Debug(Debug::ERROR) << "Stdin input cannot be combined with --createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << "\n";
         EXIT(EXIT_FAILURE);
