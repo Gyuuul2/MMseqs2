@@ -168,8 +168,11 @@ static std::string readMemberAccessions(const std::string &sortedByMemberIndex, 
     std::vector<std::string> threadAccessions(threads);
     std::vector<size_t> threadAccessionOffsets(threads + 1);
     std::vector<char> receivedPairs;
-    // keep own records in memory, up to a quarter of it
+    // keep own pairs and own names in memory, up to a quarter of it
     size_t keptOwnSize = 0;
+    for (size_t i = 0; i < memberReaders.size(); i++) {
+        keptOwnSize += (memberReaders[i].ownRecords != NULL) ? memberReaders[i].end : 0;
+    }
     for (size_t split = 0; split + 1 < splitKeyOffsets.size(); split++) {
         size_t keyBegin = splitKeyOffsets[split];
         size_t keyEnd = splitKeyOffsets[split + 1];
@@ -219,7 +222,7 @@ static std::string readMemberAccessions(const std::string &sortedByMemberIndex, 
             }
             if (accessionsSize + accessionCount * sizeof(MemberAccession) >= memoryLimit / 8) {
                 keptOwnSize += writeMemberAccessions(memberAccessions, accessionCount, accessions, tsvKeyOffsets, repHandle, repFile, repIndexData, writtenBytes,
-                                                     sortedByRep, memoryLimit / 4 - keptOwnSize, writeBuffer, writeBufferCapacity, threads);
+                                                     sortedByRep, memoryLimit / 4 - std::min(memoryLimit / 4, keptOwnSize), writeBuffer, writeBufferCapacity, threads);
                 accessionCount = 0;
                 accessionsSize = 0;
             }

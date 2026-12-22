@@ -66,6 +66,14 @@ BlockAligner::BlockAligner(
             diagSubMatrix[a * subMat->alphabetSize + b] = static_cast<int8_t>(std::max(subMat->subMatrix[a][b], (short) DIAG_MIN_SCORE));
         }
     }
+    const int vectorSize = VECSIZE_INT * 4;
+    diagShuffleScores = new int8_t[subMat->alphabetSize * 2 * vectorSize];
+    for (int a = 0; a < subMat->alphabetSize; a++) {
+        for (int i = 0; i < 2 * vectorSize; i++) {
+            const int b = i % 16 + (i / vectorSize) * 16;
+            diagShuffleScores[a * 2 * vectorSize + i] = (b < subMat->alphabetSize) ? diagSubMatrix[a * subMat->alphabetSize + b] : 0;
+        }
+    }
     isDiagProfileStale = true;
     isDiagWordProfileStale = true;
     hasQueryCompBias = Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS) && compBiasCorrection;
@@ -104,6 +112,7 @@ BlockAligner::~BlockAligner() {
     freeTarget();
     block_free_aamatrix(matrix);
     delete[] diagSubMatrix;
+    delete[] diagShuffleScores;
 }
 
 void BlockAligner::allocQuery(size_t length) {
@@ -455,11 +464,26 @@ int BlockAligner::computeBestDiagonal(Sequence* currentTarget, int minDiag, int 
         const unsigned char* querySeq = queryNumSeq;
         int queryLen = queryLength;
         diagProfileStride = queryLen + 4 * DIAG_GROUP;
+        const int vectorSize = VECSIZE_INT * 4;
+        const int vectorEnd = queryLen - queryLen % vectorSize;
+        const int8_t* shuffleScores = diagShuffleScores;
+        int8_t* profile = diagProfileByte + 2 * DIAG_GROUP;
+        // shuffle gives 0 for a set high bit
+        for (int i = 0; i < vectorEnd; i += vectorSize) {
+            const simd_int letters = simdi_loadu((const simd_int*) (querySeq + i));
+            const simd_int indexLow = simdui8_adds(letters, simdi8_set(0x70));
+            const simd_int indexHigh = simdi8_adds(letters, simdi8_set(-16));
+            for (int a = 0; a < subMat->alphabetSize; a++) {
+                const simd_int* rowScores = (const simd_int*) (shuffleScores + a * 2 * vectorSize);
+                simdi_storeu((simd_int*) (profile + a * diagProfileStride + i),
+                             simdi_or(simdi8_shuffle(simdi_loadu(rowScores), indexLow), simdi8_shuffle(simdi_loadu(rowScores + 1), indexHigh)));
+            }
+        }
         for (int a = 0; a < subMat->alphabetSize; a++) {
             const int8_t* subScores = diagSubMatrix + a * subMat->alphabetSize;
             int8_t* profileRow = diagProfileByte + a * diagProfileStride;
             std::fill(profileRow, profileRow + 2 * DIAG_GROUP, DIAG_MIN_SCORE);
-            for (int i = 0; i < queryLen; i++) {
+            for (int i = vectorEnd; i < queryLen; i++) {
                 profileRow[2 * DIAG_GROUP + i] = subScores[querySeq[i]];
             }
             std::fill(profileRow + 2 * DIAG_GROUP + queryLen, profileRow + diagProfileStride, DIAG_MIN_SCORE);

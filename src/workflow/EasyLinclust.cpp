@@ -10,6 +10,8 @@ namespace linclust {
 #include "easycluster.sh.h"
 }
 
+extern void setLinclustWorkflowDefaults(Parameters *p);
+
 void setEasyLinclustDefaults(Parameters *p) {
     p->spacedKmer = false;
     p->removeTmpFiles = true;
@@ -54,6 +56,7 @@ int easylinclust(int argc, const char **argv, const Command &command) {
     par.PARAM_V.removeCategory(MMseqsParameter::COMMAND_EXPERT);
 
     setEasyLinclustDefaults(&par);
+    setLinclustWorkflowDefaults(&par);
     par.parseParameters(argc, argv, command, true, Parameters::PARSE_VARIADIC, 0);
     setEasyLinclustMustPassAlong(&par);
 

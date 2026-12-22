@@ -40,7 +40,7 @@ public:
     static void publishFile(const std::string &file, const std::string &content);
 
     static void sleepBeforePoll(unsigned int polls, unsigned int maxShift = 4);
-    static bool hasFailedTooLong(time_t &failedSince, unsigned int &attempts);
+    static bool hasFailedTooLong(time_t &failedSince, unsigned int &attempts, time_t maxSeconds = 300);
     static bool waitBeforeRetry(const char *file, const char *error, time_t &failedSince, unsigned int &attempts);
     static bool canRetryRead(const std::string &file, int error, time_t &failedSince, unsigned int &attempts);
     static bool canRetryWrite(const std::string &file, int error, time_t &failedSince, unsigned int &attempts);

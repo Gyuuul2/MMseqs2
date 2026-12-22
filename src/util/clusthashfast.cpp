@@ -455,7 +455,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
         if (lengthSize > splitMemoryLimit) {
             size_t readChunkSeqCount = isLinfinity ? std::min(readChunkSize / nodeLengthRanges[i].entryLength / 64 * 64, lengthSeqCount) : 0;
             size_t chunkBufferSize = 2 * reader.getLoadBufferSize(nodeLengthRanges[i].startKey, nodeLengthRanges[i].startKey + readChunkSeqCount);
-            size_t keptSize = isLinfinity ? (lengthSeqCount / 64 + 1) * sizeof(MemberBits) : lengthSeqCount / 4;
+            size_t keptSize = (lengthSeqCount / 64 + 1) * sizeof(MemberBits);
             size_t hashSize = hashEntrySize + (isLinfinity ? nodeLengthRanges[i].entryLength - 2 : 0);
             size_t pairSize = isLinfinity ? lengthSeqCount * sizeof(ClusterPair) : 0;
             if ((isLinfinity && readChunkSeqCount == 0) || splitMemoryLimit <= keptSize + chunkBufferSize + pairSize + hashSize) {
@@ -498,7 +498,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     if (isReadingBatches) {
         FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + reader.getDataFileCnt());
         reader.openBatchReader();
-    } else if (isLinfinity == false && par.preloadMode != Parameters::PRELOAD_MODE_MMAP) {
+    } else if (par.preloadMode != Parameters::PRELOAD_MODE_MMAP) {
         reader.readMmapedDataInMemory();
     }
     HashEntry *hashIdPairs = NULL;
@@ -653,7 +653,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
             for (size_t readChunkBegin = splitFirstKey; readChunkBegin < splitFirstKey + splitSeqCount;) {
                 size_t readChunkEnd = reader.waitForLoadedData();
                 // prefetch the next split if both fit
-                if (readChunkEnd == splitFirstKey + splitSeqCount && isLinfinity && split + 2 < splitRangeOffsets.size()
+                if (readChunkEnd == splitFirstKey + splitSeqCount && split + 2 < splitRangeOffsets.size()
                     && hashIdPairsCapacity[splitRangeOffsets[split + 1]] == 0) {
                     size_t nextFirstKey = nodeLengthRanges[splitRangeOffsets[split + 1]].startKey;
                     size_t nextEndKey = nodeLengthRanges[splitRangeOffsets[split + 2]].startKey;
@@ -920,7 +920,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
 
         delete[] memberBits;
         // keep the buffers for a prefetched next split
-        if (isLinfinity && isNextPrefetched == false) {
+        if (isNextPrefetched == false) {
             reader.releaseDataPages();
             Util::releasePages(hashIdPairs, allocatedHashEntryCount * sizeof(HashEntry));
             delete[] hashIdPairs;
@@ -929,8 +929,6 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
         }
         progress.updateProgress();
     }
-    Util::releasePages(hashIdPairs, allocatedHashEntryCount * sizeof(HashEntry));
-    delete[] hashIdPairs;
 
     const int dbtype = reader.getDbtype();
     const int isCompressed = reader.isCompressed();
@@ -955,7 +953,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
         representativeWriter.close(false, needsSort);
     }
 
-    if (MMseqsNode::isMaster()) {
+    if (isLinfinity == false || MMseqsNode::isMaster()) {
         DBReader<DBKeyType>::softlinkDb(par.db1, representativeDb, DBFiles::DATA);
         DBWriter::writeDbtypeFile(representativeDb.c_str(), dbtype, isCompressed);
         if (isLinfinity) {

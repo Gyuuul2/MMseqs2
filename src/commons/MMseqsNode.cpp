@@ -301,7 +301,7 @@ void MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *d
         attempts = 0;
         FileUtil::sleepBeforePoll(polls++);
     }
-    Debug(Debug::ERROR) << "Cannot read " << log << " bytes " << from << " to " << to << " after " << MAX_READ_POLLS << " polls\n";
+    Debug(Debug::ERROR) << "Cannot read " << log << " bytes " << from << " to " << to << ", the file is shorter. Run the same command again to redo this step\n";
     EXIT(EXIT_FAILURE);
 }
 
@@ -378,8 +378,11 @@ bool MMseqsNode::readLog(LogReader &log, std::vector<uint64_t> &words, size_t ma
             }
             if (isVisible == false) {
                 words.resize(wordBegin);
-                if (error == 0 && log.failedReads++ == 0) {
-                    log.failedSince = time(NULL);
+                // a file server may stall the writer for minutes
+                if (error == 0 && FileUtil::hasFailedTooLong(log.failedSince, log.failedReads, 3600)) {
+                    Debug(Debug::ERROR) << "Cannot read " << log.file << ": the chunk at offset " << log.offset << " is still incomplete after " << log.failedReads << " reads\n"
+                                        << "Run the same command again to redo this step\n";
+                    EXIT(EXIT_FAILURE);
                 }
                 break;
             }
@@ -411,7 +414,7 @@ bool MMseqsNode::readLog(LogReader &log, std::vector<uint64_t> &words, size_t ma
 }
 
 std::string MMseqsNode::describeLog(const LogReader &log) {
-    std::string description = SSTR(log.chunks) + " chunks, " + formatBytes(log.size) + ", up to order key " + SSTR(log.key);
+    std::string description = SSTR(log.chunks) + " chunks, " + formatBytes(log.size) + ", up to position " + SSTR(log.key);
     if (log.failedReads > 0) {
         description += ", next chunk at offset " + SSTR(log.offset) + " still incomplete after " + SSTR(log.failedReads) + " reads in " + SSTR(time(NULL) - log.failedSince) + " s";
     }
@@ -466,7 +469,7 @@ MMseqsNode::IoCall::IoCall(const char *op, const char *file) : slot(threadIoSlot
         slot = NULL;
         return;
     }
-    // a reader that sees the new name sees start change, like a seqlock
+    // a reader that sees the new name sees start change
     std::atomic_thread_fence(std::memory_order_release);
     size_t length = strlen(file);
     const char *tail = file + length - std::min(length, IO_CALL_FILE_CHARS - 1);
@@ -585,8 +588,14 @@ bool MMseqsNode::PolledFile::read(std::string &content) {
         }
     }
     if (header[0] > readSize - sizeof(header) || getRecordChecksum(buffer.data() + sizeof(header), header[0]) != header[1]) {
+        if (FileUtil::hasFailedTooLong(invalidLineSince, invalidLineAttempts, 3600)) {
+            Debug(Debug::ERROR) << "Cannot read " << file << ": it is still incomplete after " << invalidLineAttempts << " reads\n"
+                                << "Run the same command again to redo this step\n";
+            EXIT(EXIT_FAILURE);
+        }
         return false;
     }
+    invalidLineAttempts = 0;
     content.assign(buffer.data() + sizeof(header), header[0]);
     return true;
 }
@@ -658,7 +667,7 @@ void MMseqsNode::checkExchangeFile(const std::string &fileName, size_t size, uin
         std::string state = "found " + SSTR(fileSize) + " bytes, magic " + toHex(found.magic) + ", number " + SSTR(found.exchangeFileNumber) + " expected "
                             + ((size == SIZE_MAX) ? std::string() : SSTR(size) + " bytes, ") + "magic " + toHex(expected.magic) + ", number " + SSTR(expected.exchangeFileNumber);
         if (attempt > 0 || mayRewrite == false) {
-            Debug(Debug::ERROR) << "Cannot write the header of " << fileName << " " << stage << ": " << state << "\n";
+            Debug(Debug::ERROR) << "File " << fileName << " is not complete " << stage << ": " << state << ". Run the same command again to redo this step\n";
             EXIT(EXIT_FAILURE);
         }
         Debug(Debug::WARNING) << "Cannot verify " << fileName << " " << stage << ": " << state << ". Writing its header again\n";
@@ -735,7 +744,7 @@ FILE *MMseqsNode::createExchangeFile(const std::string &fileName, uint64_t excha
     FILE *file = S3Client::isEnabled() ? S3Client::createUpload(fileName) : FileUtil::openAndDelete(fileName.c_str(), "w");
     ExchangeFileHeader header = { getExchangeFileMagic(), exchangeFileNumber };
     if (fwrite(&header, sizeof(header), 1, file) != 1 || fflush(file) != 0) {
-        Debug(Debug::ERROR) << "Cannot write " << fileName << "\n";
+        Debug(Debug::ERROR) << "Cannot write " << fileName << ". Please check the free disk space\n";
         EXIT(EXIT_FAILURE);
     }
     return file;
@@ -1248,14 +1257,6 @@ static void fillExchangeReader(MMseqsNode::ExchangeReader &reader, size_t size, 
     }
 }
 
-static char *putVarint(char *data, uint64_t value) {
-    for (; value >= 128; value >>= 7) {
-        *data++ = static_cast<char>(value | 128);
-    }
-    *data++ = static_cast<char>(value);
-    return data;
-}
-
 // NULL if the varint goes past end
 static const char *readVarint(const char *data, const char *end, uint64_t &value) {
     value = 0;
@@ -1598,10 +1599,10 @@ void MMseqsNode::encodeExchangeRecords(const char *records, std::vector<size_t> 
             DBKeyType otherKey = byMember ? pair.repKey : pair.memberKey;
             DBKeyType previousKey = byMember ? previous.memberKey : previous.repKey;
             uint64_t otherKeyDelta = static_cast<uint64_t>(otherKey) - ((key == previousKey) ? (byMember ? previous.repKey : previous.memberKey) : key);
-            data = putVarint(data, static_cast<uint64_t>(key) - previousKey + 1);
-            data = putVarint(data, (otherKeyDelta << 1) ^ (0 - (otherKeyDelta >> 63)));
+            data += Util::putVarint(data, static_cast<uint64_t>(key) - previousKey + 1);
+            data += Util::putVarint(data, (otherKeyDelta << 1) ^ (0 - (otherKeyDelta >> 63)));
             if (isClusterPair == false) {
-                data = putVarint(data, length);
+                data += Util::putVarint(data, length);
                 memcpy(data, records + pos + headerSize, length);
                 data += length;
             }
@@ -1635,7 +1636,7 @@ static void writeEncodedPairs(const ClusterPair *pairs, size_t pairCount, std::v
     MMseqsNode::encodeExchangeRecords((const char *) pairs, threadOffsets, cuts, skipBegin, skipEnd, true, compare, threadRecords);
     for (int thread = 0; thread < threads; thread++) {
         if (fwrite(threadRecords[thread].data(), 1, threadRecords[thread].size(), file) != threadRecords[thread].size()) {
-            Debug(Debug::ERROR) << "Cannot write " << fileName << "\n";
+            Debug(Debug::ERROR) << "Cannot write " << fileName << ". Please check the free disk space\n";
             EXIT(EXIT_FAILURE);
         }
     }
@@ -1773,7 +1774,7 @@ std::string MMseqsNode::ClusterPairWriter::close(const uint64_t *singletonBits, 
 
     size_t ownPairCount = 0;
     if (pairCount > 0) {
-        ownPairCount = writePairs(pairs, pairCount, compare, (balancedKeyOffsets != NULL) ? *balancedKeyOffsets : nodeKeyOffsets, file, fileName, indexData, writtenSize, pairCount);
+        ownPairCount = writePairs(pairs, pairCount, compare, (balancedKeyOffsets != NULL) ? *balancedKeyOffsets : nodeKeyOffsets, file, fileName, indexData, writtenSize, pairCapacity - keptPairCount);
         pairCount = 0;
     }
     if (ownPairCount > 0) {
@@ -1796,7 +1797,7 @@ static void writeKeyBits(const std::string &bitsFile, const uint64_t *bits, size
     uint64_t header[2] = { firstKey, keyCount };
     size_t words = (keyCount + 63) / 64;
     if (fwrite(header, sizeof(uint64_t), 2, file) != 2 || fwrite(bits, sizeof(uint64_t), words, file) != words) {
-        Debug(Debug::ERROR) << "Cannot write " << bitsFile << "\n";
+        Debug(Debug::ERROR) << "Cannot write " << bitsFile << ". Please check the free disk space\n";
         EXIT(EXIT_FAILURE);
     }
     FileUtil::closeSharedFile(file, bitsFile);
@@ -2047,7 +2048,7 @@ uint64_t *MMseqsNode::readRepresentativeBits(const std::string &db, const std::v
         uint64_t keyRange[2];
         FileUtil::preadAll(fileno(file), bitsFile.c_str(), (char *) keyRange, sizeof(keyRange), 0);
         if (keyRange[0] > from || keyRange[0] + keyRange[1] < to) {
-            Debug(Debug::ERROR) << "Cannot read " << bitsFile << "\n";
+            Debug(Debug::ERROR) << bitsFile << " does not hold the keys " << from << " to " << to << ". Run all steps on the same number of nodes\n";
             EXIT(EXIT_FAILURE);
         }
         readKeyBits(fileno(file), bitsFile, sizeof(keyRange), keyRange[0], from, to, firstKey, bits);

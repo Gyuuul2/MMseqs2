@@ -1205,7 +1205,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
 
     if (fseeko(exchangeHandle, exchangeBytes, SEEK_SET) != 0
         || fwrite(sentRows.data(), sizeof(SentLengthRow), sentRows.size(), exchangeHandle) != sentRows.size()) {
-        Debug(Debug::ERROR) << "Cannot write " << exchangeFile << "\n";
+        Debug(Debug::ERROR) << "Cannot write " << exchangeFile << ". Please check the free disk space\n";
         EXIT(EXIT_FAILURE);
     }
     FileUtil::closeSharedFile(exchangeHandle, exchangeFile);

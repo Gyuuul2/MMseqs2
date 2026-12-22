@@ -303,7 +303,7 @@ public:
     // linfinity, or standard after openBatchReader
     void loadData(size_t keyBegin, size_t keyEnd);
     void prefetchData(size_t keyBegin, size_t keyEnd);
-    void loadData(const std::vector<DBKeyType> &keys, size_t freeKeyEnd = SIZE_MAX);
+    void loadData(const std::vector<DBKeyType> &keys, size_t freeKeyEnd = SIZE_MAX, size_t keepKeyEnd = SIZE_MAX);
     void prefetchData(const std::vector<DBKeyType> &keys);
     void openBatchReader();
     // load only the marked entries of a standard database
@@ -660,7 +660,7 @@ private:
                             std::vector<size_t> &entryOffsets, std::vector<size_t> &keys,
                             std::vector<BatchReader::ReadRequest> &compressedReadRequests, std::vector<size_t> &requestFirstKeys);
     size_t planKeyReadRequests(const std::vector<DBKeyType> &keys, std::vector<BatchReader::ReadRequest> &readRequests, std::vector<size_t> &requestFirstKeys);
-    void loadKeys(size_t keyBegin, size_t keyEnd, const std::vector<DBKeyType> *keys, size_t freeKeyEnd = SIZE_MAX);
+    void loadKeys(size_t keyBegin, size_t keyEnd, const std::vector<DBKeyType> *keys, size_t freeKeyEnd = SIZE_MAX, size_t keepKeyEnd = SIZE_MAX);
     void decompressLoadedBuffer();
     size_t getKeyOffset(size_t range, size_t key);
     char *allocateReadBuffer(size_t bytes);
@@ -772,9 +772,12 @@ private:
 
     // block cache
     void cacheBlocks(EntryReadBuffer &buffer);
-    void freeBlocks(size_t keyEnd, size_t neededSize, bool isLocal = false, size_t loadKey = 0);
+    void freeBlocks(size_t keyEnd, size_t neededSize, bool isLocal = false, size_t loadKey = 0, size_t keepKeyEnd = SIZE_MAX);
+    std::map<size_t, BatchReader::ReadRequest>::iterator freeCachedBlock(std::map<size_t, BatchReader::ReadRequest>::iterator cached);
+    size_t getCacheRoom(bool isLocal) const;
     bool isLocalBlock(size_t block) const { return localBlocks.empty() == false && localBlocks[block]; }
     std::vector<size_t> blockKeyOffsets;
+    std::vector<size_t> blockMissSizes;
     std::map<size_t, BatchReader::ReadRequest> cachedBlocks;
     size_t blockCacheSize;
     size_t cachedBlockSize;
@@ -785,7 +788,7 @@ private:
     size_t cachedLocalBlockSize;
     std::vector<int> localCopyFds;
     const std::vector<std::string> *localCopyNames;
-    bool prepareBufferToLoad(EntryReadBuffer &buffer, size_t keyBegin, size_t keyEnd, const std::vector<DBKeyType> *keys, size_t freeKeyEnd = SIZE_MAX);
+    bool prepareBufferToLoad(EntryReadBuffer &buffer, size_t keyBegin, size_t keyEnd, const std::vector<DBKeyType> *keys, size_t freeKeyEnd = SIZE_MAX, size_t keepKeyEnd = SIZE_MAX);
 
     bool dataMapped;
     int accessType;

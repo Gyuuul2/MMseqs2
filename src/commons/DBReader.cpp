@@ -574,8 +574,9 @@ template <typename T> void DBReader<T>::close(){
     rangeSeedMemberCounts.clear();
     idRangeTable.clear();
     idRangeShift = 0;
-    decrementMemory(blockKeyOffsets.size() * sizeof(size_t));
+    decrementMemory((blockKeyOffsets.size() + blockMissSizes.size()) * sizeof(size_t));
     blockKeyOffsets.clear();
+    blockMissSizes.clear();
     blockCacheSize = 0;
     for (size_t fileIdx = 0; fileIdx < frameOffsets.size(); fileIdx++) {
         decrementMemory(frameOffsets[fileIdx].size() * sizeof(size_t));
@@ -1316,7 +1317,7 @@ template <typename T> size_t DBReader<T>::planKeyReadRequests(const std::vector<
     return bytes;
 }
 
-template <typename T> bool DBReader<T>::prepareBufferToLoad(EntryReadBuffer &buffer, size_t keyBegin, size_t keyEnd, const std::vector<DBKeyType> *keys, size_t freeKeyEnd) {
+template <typename T> bool DBReader<T>::prepareBufferToLoad(EntryReadBuffer &buffer, size_t keyBegin, size_t keyEnd, const std::vector<DBKeyType> *keys, size_t freeKeyEnd, size_t keepKeyEnd) {
     std::vector<BatchReader::ReadRequest> readRequests;
     // reuse the vectors of the buffer
     std::vector<size_t> entryOffsets;
@@ -1333,6 +1334,7 @@ template <typename T> bool DBReader<T>::prepareBufferToLoad(EntryReadBuffer &buf
 
     if (keys != NULL && blockCacheSize > 0) {
         keysToRead = &missedKeys;
+        size_t pageSize = Util::getPageSize();
         size_t block = SIZE_MAX;
         bool isCached = false;
         for (size_t i = 0; i < keys->size(); i++) {
@@ -1348,12 +1350,16 @@ template <typename T> bool DBReader<T>::prepareBufferToLoad(EntryReadBuffer &buf
                         request.fd = localDataFds[index2dbfile[findIdRange(blockKeyOffsets[block])]];
                     }
                     if (isLocal == false || request.size <= localBlockCacheSize) {
-                        freeBlocks(std::min(freeKeyEnd, static_cast<size_t>(keys->front())), request.size, isLocal, keys->front());
+                        // replace blocks above the keys in use once misses cost a block
+                        for (size_t j = i; j < keys->size() && (*keys)[j] < blockKeyOffsets[block + 1]; j++) {
+                            blockMissSizes[block] += std::max(pageSize, static_cast<size_t>(index[findIdRange((*keys)[j])].length));
+                        }
+                        freeBlocks(std::min(freeKeyEnd, static_cast<size_t>(keys->front())), request.size, isLocal, keys->front(),
+                                   (blockMissSizes[block] >= request.size) ? keepKeyEnd : SIZE_MAX);
                     }
-                    // local blocks leave the cache room for the other blocks
-                    isCached = request.size <= blockCacheSize - cachedBlockSize
-                               && (isLocal == false || request.size <= localBlockCacheSize - std::min(localBlockCacheSize, cachedLocalBlockSize));
+                    isCached = request.size <= getCacheRoom(isLocal);
                     if (isCached) {
+                        blockMissSizes[block] = 0;
                         request.destination = allocateReadBuffer(request.size);
                         cachedBlockSize += request.size;
                         cachedLocalBlockSize += isLocal ? request.size : 0;
@@ -1423,12 +1429,12 @@ template <typename T> bool DBReader<T>::prepareBufferToLoad(EntryReadBuffer &buf
     return true;
 }
 
-template <typename T> void DBReader<T>::loadKeys(size_t keyBegin, size_t keyEnd, const std::vector<DBKeyType> *keys, size_t freeKeyEnd) {
+template <typename T> void DBReader<T>::loadKeys(size_t keyBegin, size_t keyEnd, const std::vector<DBKeyType> *keys, size_t freeKeyEnd, size_t keepKeyEnd) {
     if (prefetchBuffer.isPrefetched && prefetchBuffer.isKeyLoad == (keys != NULL) && prefetchBuffer.keyBegin == keyBegin && prefetchBuffer.keyEnd == keyEnd) {
         batchReader->waitAsyncRead();
         prefetchBuffer.isPrefetched = false;
         std::swap(loadedBuffer, prefetchBuffer);
-    } else if (prepareBufferToLoad(loadedBuffer, keyBegin, keyEnd, keys, freeKeyEnd)) {
+    } else if (prepareBufferToLoad(loadedBuffer, keyBegin, keyEnd, keys, freeKeyEnd, keepKeyEnd)) {
         batchReader->readSync(frameOffsets.empty() ? loadedBuffer.readRequests : loadedBuffer.compressedReadRequests);
     }
     cacheBlocks(loadedBuffer);
@@ -1462,7 +1468,10 @@ template <typename T> void DBReader<T>::openBatchReader() {
 }
 
 template <typename T> void DBReader<T>::openMarkedEntries(int indexFd, const std::string &indexFile) {
-    openBatchReader();
+    for (size_t fileIdx = 0; fileIdx < dataFileNames.size(); fileIdx++) {
+        openDataFile(dataFileNames[fileIdx], dataSizeOffset[fileIdx + 1] - dataSizeOffset[fileIdx], dataFds, bufferedFds);
+    }
+    batchReader = new BatchReader(threads, dataFds[0]);
     markedIndexFd = indexFd;
     markedIndexFile = indexFile;
     entryMarks = new(std::nothrow) uint64_t[size / 64 + 1];
@@ -1525,7 +1534,7 @@ template <typename T> void DBReader<T>::loadMarkedEntries(size_t bytes) {
     readMarkedEntries(false);
 }
 
-// each thread joins entries close in the file into one read and copies them to their place
+// join nearby entries into page aligned reads
 template <typename T> void DBReader<T>::readMarkedEntries(bool isReadingIndex) {
     struct EntryCopy {
         size_t fileOffset;
@@ -1533,18 +1542,29 @@ template <typename T> void DBReader<T>::readMarkedEntries(bool isReadingIndex) {
         char *destination;
     };
     std::vector<EntryCopy> entries;
+    size_t pageSize = Util::getPageSize();
     int fd = -1;
+    int bufferedFd = -1;
     const char *fileName = NULL;
+    size_t readBegin = 0;
     size_t readEnd = 0;
-    char *readBuffer = new(std::nothrow) char[MARKED_READ_SIZE];
-    Util::checkAllocation(readBuffer, "Can not allocate readBuffer memory in DBReader");
+    char *readBuffer = allocateReadBuffer(MARKED_READ_SIZE);
     const auto readJoinedEntries = [&]() {
-        if (entries.size() == 1) {
-            FileUtil::preadAll(fd, fileName, entries[0].destination, entries[0].length, entries[0].fileOffset);
-        } else if (entries.empty() == false) {
-            FileUtil::preadAll(fd, fileName, readBuffer, readEnd - entries[0].fileOffset, entries[0].fileOffset);
+        if (entries.empty()) {
+            return;
+        }
+        BatchReader::ReadRequest request = { fd, fileName, readBuffer, readBegin, roundUp(readEnd, pageSize) - readBegin, readEnd - readBegin };
+        int readError;
+        if (request.size > MARKED_READ_SIZE) {
+            // one entry longer than the buffer
+            FileUtil::preadAll(bufferedFd, fileName, entries[0].destination, entries[0].length, entries[0].fileOffset);
+        } else {
+            // a refused O_DIRECT read is retried buffered, preadAll reports the error
+            if (BatchReader::preadRequest(request, pageSize, readError) == false) {
+                FileUtil::preadAll(bufferedFd, fileName, readBuffer, readEnd - readBegin, readBegin);
+            }
             for (size_t i = 0; i < entries.size(); i++) {
-                memcpy(entries[i].destination, readBuffer + (entries[i].fileOffset - entries[0].fileOffset), entries[i].length);
+                memcpy(entries[i].destination, readBuffer + (entries[i].fileOffset - readBegin), entries[i].length);
             }
         }
         entries.clear();
@@ -1555,13 +1575,15 @@ template <typename T> void DBReader<T>::readMarkedEntries(bool isReadingIndex) {
         for (uint64_t marks = loadedEntries[block].marks; marks != 0; marks &= marks - 1) {
             size_t id = block * 64 + __builtin_ctzll(marks);
             int entryFd = markedIndexFd;
+            int entryBufferedFd = markedIndexFd;
             const char *entryFileName = markedIndexFile.c_str();
             EntryCopy entry = { id * sizeof(Index), sizeof(Index), destination };
             size_t entryLength = sizeof(Index);
             if (isReadingIndex == false) {
                 const Index &indexEntry = index[findLoadedIndexPos(id)];
                 size_t fileIdx = findEntryInDataFile(indexEntry, entry.fileOffset, entry.length);
-                entryFd = bufferedFds[fileIdx];
+                entryFd = dataFds[fileIdx];
+                entryBufferedFd = bufferedFds[fileIdx];
                 entryFileName = dataFileNames[fileIdx].c_str();
                 entryLength = indexEntry.length;
                 // missing null byte of a soft linked fasta
@@ -1570,11 +1592,13 @@ template <typename T> void DBReader<T>::readMarkedEntries(bool isReadingIndex) {
                 }
             }
             destination += entryLength;
-            if (entries.empty() || entryFd != fd || entry.fileOffset < entries[0].fileOffset || entry.fileOffset > readEnd + MARKED_READ_GAP
-                || std::max(readEnd, entry.fileOffset + entry.length) > entries[0].fileOffset + MARKED_READ_SIZE) {
+            if (entries.empty() || entryFd != fd || entry.fileOffset < readBegin || entry.fileOffset > readEnd + MARKED_READ_GAP
+                || roundUp(std::max(readEnd, entry.fileOffset + entry.length), pageSize) > readBegin + MARKED_READ_SIZE) {
                 readJoinedEntries();
                 fd = entryFd;
+                bufferedFd = entryBufferedFd;
                 fileName = entryFileName;
+                readBegin = entry.fileOffset / pageSize * pageSize;
                 readEnd = 0;
             }
             entries.push_back(entry);
@@ -1582,7 +1606,8 @@ template <typename T> void DBReader<T>::readMarkedEntries(bool isReadingIndex) {
         }
     }
     readJoinedEntries();
-    delete[] readBuffer;
+    free(readBuffer);
+    decrementMemory(MARKED_READ_SIZE);
 #pragma omp barrier
 }
 
@@ -1650,9 +1675,9 @@ template <typename T> size_t DBReader<T>::getPrefetchBufferSize(size_t keyBegin,
     return loadedBuffer.allocatedSize + std::max(prefetchBuffer.allocatedSize, getLoadBufferSize(keyBegin, keyEnd));
 }
 
-template <typename T> void DBReader<T>::loadData(const std::vector<DBKeyType> &keys, size_t freeKeyEnd) {
+template <typename T> void DBReader<T>::loadData(const std::vector<DBKeyType> &keys, size_t freeKeyEnd, size_t keepKeyEnd) {
     if (keys.empty() == false) {
-        loadKeys(keys.front(), keys.back() + 1, &keys, freeKeyEnd);
+        loadKeys(keys.front(), keys.back() + 1, &keys, freeKeyEnd, keepKeyEnd);
     }
 }
 
@@ -1748,27 +1773,49 @@ template <typename T> void DBReader<T>::setBlockCacheSize(size_t cacheSize) {
         }
     }
     blockKeyOffsets.push_back(size);
-    incrementMemory(blockKeyOffsets.size() * sizeof(size_t));
+    blockMissSizes.assign(blockKeyOffsets.size() - 1, 0);
+    incrementMemory((blockKeyOffsets.size() + blockMissSizes.size()) * sizeof(size_t));
 }
 
 template <typename T> size_t DBReader<T>::getKeyBlock(size_t key) const {
     return std::upper_bound(blockKeyOffsets.begin(), blockKeyOffsets.end(), key) - blockKeyOffsets.begin() - 1;
 }
 
-// free cached blocks below keyEnd until neededSize fits
-template <typename T> void DBReader<T>::freeBlocks(size_t keyEnd, size_t neededSize, bool isLocal, size_t loadKey) {
+// free blocks below keyEnd, then the highest from keepKeyEnd on
+template <typename T> void DBReader<T>::freeBlocks(size_t keyEnd, size_t neededSize, bool isLocal, size_t loadKey, size_t keepKeyEnd) {
     for (std::map<size_t, BatchReader::ReadRequest>::iterator cached = cachedBlocks.begin();
          cached != cachedBlocks.end()
          && (blockKeyOffsets[cached->first + 1] <= keyEnd
              || (isLocal == false && cachedLocalBlockSize > localBlockCacheSize && isLocalBlock(cached->first) && blockKeyOffsets[cached->first + 1] <= loadKey))
-         && (neededSize > blockCacheSize - cachedBlockSize
-             || (isLocal && neededSize > localBlockCacheSize - std::min(localBlockCacheSize, cachedLocalBlockSize)));) {
-        free(cached->second.destination);
-        decrementMemory(cached->second.size);
-        cachedBlockSize -= cached->second.size;
-        cachedLocalBlockSize -= isLocalBlock(cached->first) ? cached->second.size : 0;
-        cached = cachedBlocks.erase(cached);
+         && neededSize > getCacheRoom(isLocal);) {
+        cached = freeCachedBlock(cached);
     }
+    size_t freeableSize = getCacheRoom(isLocal);
+    std::map<size_t, BatchReader::ReadRequest>::iterator firstFreed = cachedBlocks.end();
+    while (freeableSize < neededSize && firstFreed != cachedBlocks.begin() && blockKeyOffsets[std::prev(firstFreed)->first] >= keepKeyEnd) {
+        --firstFreed;
+        // a local block takes the room of a local block
+        freeableSize += (isLocal == false || isLocalBlock(firstFreed->first)) ? firstFreed->second.size : 0;
+    }
+    if (freeableSize >= neededSize) {
+        while (firstFreed != cachedBlocks.end()) {
+            firstFreed = (isLocal == false || isLocalBlock(firstFreed->first)) ? freeCachedBlock(firstFreed) : std::next(firstFreed);
+        }
+    }
+}
+
+template <typename T> std::map<size_t, BatchReader::ReadRequest>::iterator DBReader<T>::freeCachedBlock(std::map<size_t, BatchReader::ReadRequest>::iterator cached) {
+    free(cached->second.destination);
+    decrementMemory(cached->second.size);
+    cachedBlockSize -= cached->second.size;
+    cachedLocalBlockSize -= isLocalBlock(cached->first) ? cached->second.size : 0;
+    return cachedBlocks.erase(cached);
+}
+
+// local blocks leave the cache room for the other blocks
+template <typename T> size_t DBReader<T>::getCacheRoom(bool isLocal) const {
+    size_t room = blockCacheSize - cachedBlockSize;
+    return isLocal ? std::min(room, localBlockCacheSize - std::min(localBlockCacheSize, cachedLocalBlockSize)) : room;
 }
 
 template <typename T> void DBReader<T>::decompressLoadedBuffer() {
@@ -2415,7 +2462,7 @@ std::vector<size_t> DBReader<T>::getFileKeyOffsets(size_t fileCount) {
     // files past the last length are empty
     size_t databaseFiles = FileUtil::findDatafiles(dataFileName).size();
     if (databaseFiles != fileCount) {
-        Debug(Debug::ERROR) << "Database " << dataFileName << " has " << databaseFiles << " data files, but runs on " << fileCount << " nodes\n";
+        Debug(Debug::ERROR) << "Database " << dataFileName << " was created on " << databaseFiles << " nodes, but this step runs on " << fileCount << ". Use the same number of nodes\n";
         EXIT(EXIT_FAILURE);
     }
     std::vector<size_t> offsets(fileCount + 1, 0);

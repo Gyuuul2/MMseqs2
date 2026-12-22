@@ -17,10 +17,6 @@ struct SetCoverCandidate {
     DBLocalId representativeId;
     size_t memberCount;
     size_t memberOffset;
-
-    static bool compareByMemberOffset(const SetCoverCandidate &first, const SetCoverCandidate &second) {
-        return first.memberOffset < second.memberOffset;
-    }
 };
 
 struct SetCoverComparator {
@@ -175,7 +171,6 @@ struct SwipeTargets {
     std::vector<s_align> backAligns;
     std::vector<SwipeExtender::Backtrace> backBacktraces;
     std::string gappedBacktrace;
-    size_t targetPairs;
     bool isReverseQueryInitialized;
     size_t reverseQueryId;
     bool isReverse;
@@ -184,7 +179,7 @@ struct SwipeTargets {
 
     SwipeTargets(AlignmentScoring &scoring)
         : extender(scoring.subMat, scoring.alignerGapOpen, scoring.gapExtend, scoring.floorDistance, scoring.memoryLimit, scoring.threads),
-          evaluer(scoring.evaluer), repKey(0), isQueryInitialized(false), queryId(0), targetPairs(0), isReverseQueryInitialized(false), reverseQueryId(0),
+          evaluer(scoring.evaluer), repKey(0), isQueryInitialized(false), queryId(0), isReverseQueryInitialized(false), reverseQueryId(0),
           isReverse(false), xDrop(scoring.xDrop), bandSide(scoring.bandSide) {}
 
     void addTarget(Sequence &query, const int16_t *queryBias, Sequence &target, DBKeyType targetKey, int seedQuery, int seedTarget) {
@@ -297,8 +292,25 @@ struct NucleotideAligners {
     void mapReverseQuery(Sequence &query);
 };
 
+// CD-HIT short word filter, above --min-seq-id 2/3
+struct ShortWordFilter {
+    static const int WORD_LENGTH = 3;
+    static const int SHARE_SCALE = 1 << 16;
+    std::vector<uint64_t> queryWords;
+    DBKeyType queryKey;
+    // share of the words times SHARE_SCALE rounded down, 0 turns the filter off
+    int minWordShare;
+    double minTargetCoverage;
+    double minQueryCoverage;
+
+    ShortWordFilter(const Parameters &par, bool isNucleotide);
+    bool canPass(Sequence &query, const char *data, size_t length);
+};
+
 // ungapped alignment of several targets in SIMD lanes
 struct UngappedLanes {
+    // longer pairs alias diagonals modulo 2^16
+    static const size_t MAX_PAIR_LENGTH = 65536;
     const Parameters &par;
     const AlignmentScoring &scoring;
     BlockAligner &blockAligner;
@@ -308,6 +320,7 @@ struct UngappedLanes {
     size_t targetIndices[BlockAligner::UNGAPPED_LANES];
     int diagonals[BlockAligner::UNGAPPED_LANES];
     BlockAligner::UngappedAln_res results[BlockAligner::UNGAPPED_LANES];
+    ShortWordFilter shortWordFilter;
     size_t count;
     // target indices below end were added or skipped
     size_t end;
@@ -328,7 +341,11 @@ struct UngappedLanes {
     void align();
     // NULL if the target index has no lane
     Sequence *find(size_t index, int &diagonal, const BlockAligner::UngappedAln_res *&result);
+    // for targets that add() skipped
+    bool canPass(const char *data, size_t length);
 };
+
+struct KeyBits;
 
 struct MemberCheck {
     size_t targetId;
@@ -361,11 +378,13 @@ struct MemberChecks {
     std::vector<size_t> openMembers;
     NucleotideAligners *nucleotideAligners;
     const AlignmentScoring &scoring;
+    const KeyBits *memberKeyBits;
     bool blockAlignerInitialized;
 
-    MemberChecks(const AlignmentScoring &scoring, SwipeBatch *swipeMembers, bool isMemberCheckDeferred, SwipeTargets *swipeTargets = NULL, NucleotideAligners *nucleotideAligners = NULL)
+    MemberChecks(const AlignmentScoring &scoring, SwipeBatch *swipeMembers, bool isMemberCheckDeferred, SwipeTargets *swipeTargets = NULL, NucleotideAligners *nucleotideAligners = NULL,
+                 const KeyBits *memberKeyBits = NULL)
         : checkCount(0), swipeMembers(swipeMembers), isMemberCheckDeferred(isMemberCheckDeferred), swipeTargets(swipeTargets), nucleotideAligners(nucleotideAligners),
-          scoring(scoring), blockAlignerInitialized(false) {}
+          scoring(scoring), memberKeyBits(memberKeyBits), blockAlignerInitialized(false) {}
 
     MemberCheck &addCheck(size_t targetId, short startDiagonal) {
         if (checkCount == checks.size()) {
@@ -471,7 +490,6 @@ void alignTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const 
         swipeTargets.backtraces[passed] = swipeTargets.backtraces[i];
         passed++;
     }
-    swipeTargets.targetPairs += count;
     count = passed;
     swipeTargets.backAligns.resize(count);
     swipeTargets.backBacktraces.resize(count);

@@ -16,7 +16,52 @@ void setLinclustWorkflowDefaults(Parameters *p) {
     p->evalThr = 0.001;
     p->seqIdThr = 0.9;
     p->alignmentMode = Parameters::ALIGNMENT_MODE_SCORE_COV_SEQID; // set alignmentmode 3 as a default in linclust2
-    p->clustHash = false;
+    p->clustHash = true;
+}
+
+void setLinclust2AutomagicParameters(Parameters &par, bool isNucleotide, bool isLinfinity) {
+    const bool nonSymetric = (par.covMode == Parameters::COV_MODE_TARGET || par.covMode == Parameters::COV_MODE_QUERY);
+    if (par.PARAM_INCLUDE_ADJACENCY.wasSet == false && par.PARAM_NUM_ADJACENCY.wasSet == false) {
+        if (nonSymetric) {
+            par.adjIteration = (par.seqIdThr < 0.5f) ? 7 : (par.seqIdThr < 0.9f) ? Parameters::CLUST_LINEAR2_NUM_ADJACENCY : 4;
+        } else if (isLinfinity) {
+            // more adjacency to make up for no count table
+            par.adjIteration = (par.seqIdThr < 0.5f) ? 5 : 4;
+        } else if (isNucleotide) {
+            par.includeAdjacency = false;
+            par.adjIteration = 0;
+        } else {
+            par.adjIteration = (par.seqIdThr <= 0.5f) ? 2 : Parameters::CLUST_LINEAR_SYMMETRIC_NUM_ADJACENCY;
+        }
+    }
+    if (par.seqIdThr >= 0.7f && par.PARAM_LINCLUST_ITERATIONS.wasSet == false) {
+        par.linclustIterations = 1;
+    }
+    // nucleotide parameters are tuned for one iteration only
+    if (isNucleotide && par.linclustIterations > 1) {
+        if (par.PARAM_LINCLUST_ITERATIONS.wasSet) {
+            Debug(Debug::WARNING) << "--linclust-iterations " << par.linclustIterations << " cannot be combined with nucleotide databases\n";
+            Debug(Debug::WARNING) << "We recompute with --linclust-iterations 1\n";
+        }
+        par.linclustIterations = 1;
+    }
+    if (par.clusteringMode != Parameters::SET_COVER && par.clusteringMode != Parameters::GREEDY && par.clusteringMode != Parameters::GREEDY_MEM) {
+        Debug(Debug::ERROR) << "--cluster-mode " << par.clusteringMode << " cannot be combined with --linclust-version 2 or linfinity databases. Use --cluster-mode "
+                            << Parameters::SET_COVER << ", " << Parameters::GREEDY << " or " << Parameters::GREEDY_MEM << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+}
+
+void setLinclust2SecondIterationParameters(Parameters &par) {
+    par.kmersPerSequenceScale.values.first += 0.1f;
+    par.kmersPerSequenceScale.values.second += 0.1f;
+    // up to seq. id 0.5 self score k-mers and seed members
+    if (par.seqIdThr <= 0.5f && par.PARAM_KMER_SCORE_MODE.wasSet == false) {
+        par.kmerScoreMode = 1;
+    }
+    if (par.seqIdThr <= 0.5f && par.PARAM_SEED_MEMBER_PER_REP.wasSet == false) {
+        par.seedMemberPerRep = (par.seqIdThr < 0.5f) ? 4 : 3;
+    }
 }
 
 int linclust(int argc, const char **argv, const Command& command) {
@@ -72,7 +117,6 @@ int linclust(int argc, const char **argv, const Command& command) {
     bool alphabetSizeWasSet = false;
     bool clusterModeSet = false;
     bool includeCountTableSet = false;
-    bool includeAdjacencySet = false;
     for (size_t i = 0; i < par.linclustworkflow.size(); i++) {
         if (par.linclustworkflow[i]->uniqid == par.PARAM_K.uniqid && par.linclustworkflow[i]->wasSet) {
             kmerSizeWasSet = true;
@@ -88,12 +132,6 @@ int linclust(int argc, const char **argv, const Command& command) {
         }
         if (par.linclustworkflow[i]->uniqid == par.PARAM_NUM_COUNTS.uniqid && par.linclustworkflow[i]->wasSet) {
             includeCountTableSet = true;
-        }
-        if (par.linclustworkflow[i]->uniqid == par.PARAM_INCLUDE_ADJACENCY.uniqid && par.linclustworkflow[i]->wasSet) {
-            includeAdjacencySet = true;
-        }
-        if (par.linclustworkflow[i]->uniqid == par.PARAM_NUM_ADJACENCY.uniqid && par.linclustworkflow[i]->wasSet) {
-            includeAdjacencySet = true;
         }
         
     }
@@ -121,27 +159,8 @@ int linclust(int argc, const char **argv, const Command& command) {
         }
     }
 
-    if (includeAdjacencySet == false) {
-        if (nonSymetric) {
-            par.adjIteration = isLinclust2 ? ((par.seqIdThr < 0.5f) ? 7 : (par.seqIdThr < 0.9f) ? Parameters::CLUST_LINEAR2_NUM_ADJACENCY : 4) : Parameters::CLUST_LINEAR_DEFAULT_NUM_ADJACENCY;
-        } else if (isLinclust2 && isNucleotide) {
-            par.includeAdjacency = false;
-            par.adjIteration = 0;
-        } else {
-            par.adjIteration = isLowSeqIdLinclust2 ? 2 : Parameters::CLUST_LINEAR_SYMMETRIC_NUM_ADJACENCY;
-        }
-    }
-
-    if (isLinclust2 && par.seqIdThr >= 0.7f && par.PARAM_LINCLUST_ITERATIONS.wasSet == false) {
-        par.linclustIterations = 1;
-    }
-    // nucleotide parameters are tuned for one iteration only
-    if (isLinclust2 && isNucleotide && par.linclustIterations > 1) {
-        if (par.PARAM_LINCLUST_ITERATIONS.wasSet) {
-            Debug(Debug::WARNING) << "--linclust-iterations " << par.linclustIterations << " cannot be combined with nucleotide databases\n";
-            Debug(Debug::WARNING) << "We recompute with --linclust-iterations 1\n";
-        }
-        par.linclustIterations = 1;
+    if (isLinclust2) {
+        setLinclust2AutomagicParameters(par, isNucleotide, false);
     }
 
     if (kmerSizeWasSet == false) {
@@ -240,15 +259,7 @@ int linclust(int argc, const char **argv, const Command& command) {
 
         if (par.linclustIterations > 1) {
             par.spacedKmer = true;
-            par.kmersPerSequenceScale.values.first += 0.1f;
-            par.kmersPerSequenceScale.values.second += 0.1f;
-            // up to seq. id 0.5 self score k-mers and seed members
-            if (par.seqIdThr <= 0.5f && par.PARAM_KMER_SCORE_MODE.wasSet == false) {
-                par.kmerScoreMode = 1;
-            }
-            if (par.seqIdThr <= 0.5f && par.PARAM_SEED_MEMBER_PER_REP.wasSet == false) {
-                par.seedMemberPerRep = (par.seqIdThr < 0.5f) ? 4 : 3;
-            }
+            setLinclust2SecondIterationParameters(par);
             cmd.addVariable("KMERMATCHER_PAR2", par.createParameterString(par.kmermatcher).c_str());
         }
 

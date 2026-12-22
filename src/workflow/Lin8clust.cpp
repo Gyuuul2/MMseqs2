@@ -10,43 +10,12 @@
 #include <cassert>
 
 extern void setLinclustWorkflowDefaults(Parameters *p);
-
-void setLin8clustWorkflowDefaults(Parameters *p) {
-    setLinclustWorkflowDefaults(p);
-    p->clustHash = true;
-}
-
-void setLin8clustAutomagicParameters(Parameters& par) {
-    const bool nonSymetric = (par.covMode == Parameters::COV_MODE_TARGET || par.covMode == Parameters::COV_MODE_QUERY);
-    if (par.PARAM_CLUSTER_MODE.wasSet == false) {
-        if (nonSymetric) {
-            par.clusteringMode = Parameters::GREEDY_MEM;
-        } else {
-            par.clusteringMode = Parameters::SET_COVER;
-        }
-    }
-    if (par.PARAM_ALPH_SIZE.wasSet == false) {
-        par.alphabetSize = MultiParam<NuclAA<int>>(NuclAA<int>(Parameters::CLUST_LINEAR_DEFAULT_ALPH_SIZE, 5));
-    }
-    par.includeCountTable = false;
-    par.countTableIteration = 0;
-    if (par.PARAM_INCLUDE_ADJACENCY.wasSet == false && par.PARAM_NUM_ADJACENCY.wasSet == false) {
-        if (nonSymetric) {
-            par.adjIteration = (par.seqIdThr < 0.5f) ? 7 : (par.seqIdThr < 0.9f) ? Parameters::CLUST_LINEAR2_NUM_ADJACENCY : 4;
-        } else {
-            // more adjacency to make up for no count table
-            par.adjIteration = (par.seqIdThr < 0.5f) ? 5 : 4;
-        }
-    }
-    // like linclust2
-    if (par.seqIdThr >= 0.7f && par.PARAM_LINCLUST_ITERATIONS.wasSet == false) {
-        par.linclustIterations = 1;
-    }
-}
+extern void setLinclust2AutomagicParameters(Parameters &par, bool isNucleotide, bool isLinfinity);
+extern void setLinclust2SecondIterationParameters(Parameters &par);
 
 int lin8clust(int argc, const char **argv, const Command& command) {
     Parameters& par = Parameters::getInstance();
-    setLin8clustWorkflowDefaults(&par);
+    setLinclustWorkflowDefaults(&par);
     par.PARAM_ADD_BACKTRACE.addCategory(MMseqsParameter::COMMAND_EXPERT);
     par.PARAM_ALT_ALIGNMENT.addCategory(MMseqsParameter::COMMAND_EXPERT);
     par.PARAM_ZDROP.addCategory(MMseqsParameter::COMMAND_EXPERT);
@@ -79,8 +48,21 @@ int lin8clust(int argc, const char **argv, const Command& command) {
         EXIT(EXIT_FAILURE);
     }
 
-    setLin8clustAutomagicParameters(par);
     const bool isNucleotide = Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES);
+    const bool nonSymetric = (par.covMode == Parameters::COV_MODE_TARGET || par.covMode == Parameters::COV_MODE_QUERY);
+    if (par.PARAM_CLUSTER_MODE.wasSet == false) {
+        if (nonSymetric) {
+            par.clusteringMode = Parameters::GREEDY_MEM;
+        } else {
+            par.clusteringMode = Parameters::SET_COVER;
+        }
+    }
+    if (par.PARAM_ALPH_SIZE.wasSet == false) {
+        par.alphabetSize = MultiParam<NuclAA<int>>(NuclAA<int>(Parameters::CLUST_LINEAR_DEFAULT_ALPH_SIZE, 5));
+    }
+    par.includeCountTable = false;
+    par.countTableIteration = 0;
+    setLinclust2AutomagicParameters(par, isNucleotide, true);
     // amino acid linfinity k-mer matches have no diagonal
     if (isNucleotide == false && par.diagonalMode == Parameters::DIAGONAL_MODE_KMER) {
         if (par.PARAM_DIAGONAL_MODE.wasSet) {
@@ -88,19 +70,6 @@ int lin8clust(int argc, const char **argv, const Command& command) {
             Debug(Debug::WARNING) << "We recompute with --diagonal-mode " << Parameters::DIAGONAL_MODE_UNGAPPED << "\n";
         }
         par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
-    }
-    // nucleotide parameters are tuned for one iteration only
-    if (isNucleotide && par.linclustIterations > 1) {
-        if (par.PARAM_LINCLUST_ITERATIONS.wasSet) {
-            Debug(Debug::WARNING) << "--linclust-iterations " << par.linclustIterations << " cannot be combined with nucleotide databases\n";
-            Debug(Debug::WARNING) << "We recompute with --linclust-iterations 1\n";
-        }
-        par.linclustIterations = 1;
-    }
-    if (par.clusteringMode != Parameters::SET_COVER && par.clusteringMode != Parameters::GREEDY && par.clusteringMode != Parameters::GREEDY_MEM) {
-        Debug(Debug::ERROR) << "lin8clust supports only --cluster-mode " << Parameters::SET_COVER << ", " << Parameters::GREEDY << " and " << Parameters::GREEDY_MEM
-                            << " for linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";
-        EXIT(EXIT_FAILURE);
     }
     par.printParameters(command.cmd, argc, argv, *command.params);
 
@@ -118,14 +87,7 @@ int lin8clust(int argc, const char **argv, const Command& command) {
         if (par.PARAM_SPACED_KMER_MODE.wasSet == false) {
             par.spacedKmer = true;
         }
-        par.kmersPerSequenceScale.values.first += 0.1f;
-        par.kmersPerSequenceScale.values.second += 0.1f;
-        if (par.seqIdThr <= 0.5f && par.PARAM_KMER_SCORE_MODE.wasSet == false) {
-            par.kmerScoreMode = 1;
-        }
-        if (par.seqIdThr <= 0.5f && par.PARAM_SEED_MEMBER_PER_REP.wasSet == false) {
-            par.seedMemberPerRep = (par.seqIdThr < 0.5f) ? 4 : 3;
-        }
+        setLinclust2SecondIterationParameters(par);
         par.subDbMode = Parameters::SUBDB_MODE_SOFT;
         cmd.addVariable("CREATESUBDB_PAR", par.createParameterString(par.createsubdb).c_str());
         cmd.addVariable("KMERMATCHER_PAR2", par.createParameterString(par.kmermatcher).c_str());

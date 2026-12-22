@@ -103,7 +103,7 @@ int createsubdb(int argc, const char **argv, const Command& command) {
                     requestOffsets.push_back(requestSize + (std::lower_bound(seedMembers.begin(), seedMembers.end(), firstPair, ClusterPair::compareByMember) - seedMembers.begin()) * sizeof(ClusterPair));
                 }
                 if (fwrite(seedMembers.data(), sizeof(ClusterPair), seedMemberCount, requestHandle) != seedMemberCount) {
-                    Debug(Debug::ERROR) << "Cannot write " << requestFile << "\n";
+                    Debug(Debug::ERROR) << "Cannot write " << requestFile << ". Please check the free disk space\n";
                     EXIT(EXIT_FAILURE);
                 }
                 requestSize += seedMemberCount * sizeof(ClusterPair);

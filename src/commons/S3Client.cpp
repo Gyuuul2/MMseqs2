@@ -69,7 +69,8 @@ static size_t maxHandles = 1;
 static const size_t CLEANUP_CONNECTIONS = 32;
 static size_t maxHandlesInUse = 0;
 static std::mutex handleMutex;
-static std::condition_variable handleCondition;
+// never freed, threads may still wait at exit
+static std::condition_variable &handleCondition = *new std::condition_variable();
 
 struct Upload {
     std::string objectPath;
@@ -874,7 +875,7 @@ static void warnRemoveFailure(long status, const std::string &body) {
     if (warned.exchange(true) == false) {
         std::string code = getXmlValue(body, "Code");
         Debug(Debug::WARNING) << "Cannot delete temporary objects in s3://" << bucket << "/" << keyPrefix << " ("
-                              << ((status == 0) ? body : "HTTP " + SSTR(status) + (code.empty() ? "" : " " + code)) << "). They stay until the run deletes its --s3-tmp prefix\n";
+                              << ((status == 0) ? body : "HTTP " + SSTR(status) + (code.empty() ? "" : " " + code)) << "). Please delete them after the run\n";
     }
 }
 

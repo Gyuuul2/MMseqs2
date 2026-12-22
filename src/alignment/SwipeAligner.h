@@ -17,6 +17,8 @@ public:
     struct BiasTable {
         std::vector<int8_t> bias;
         std::vector<int> offsets;
+        // column of the substitution matrix for every letter
+        std::vector<int16_t> letterScores;
     };
 
     SwipeAligner(BaseMatrix *subMat, const BiasTable *biasTable, size_t maxSeqLen, bool aaBiasCorrection, int gapOpen, int gapExtend);

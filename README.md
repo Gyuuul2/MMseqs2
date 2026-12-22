@@ -158,7 +158,7 @@ Inside a SLURM allocation, pass the command that starts one task per node with `
 
     mmseqs easy-lin8clust *.fasta result /shared/tmp --node-runner "srun --kill-on-bad-exit=1 -N 4 --ntasks-per-node=1 -c 64"
 
-Without `--node-runner` everything runs on one node. Each node writes its own part of the result: `result_cluster.tsv.<node>` holds the clusters whose representative the node holds and `result_rep_seq.fasta.<node>` these representatives.
+Without `--node-runner` everything runs on one node. Each node writes its own part of the result: `result_cluster.tsv.<node>` and `result_rep_seq.fasta.<node>` are the parts of one table and one FASTA file. A cluster and its representative sequence can be in the parts of different nodes.
 
 Pass `--local-tmp` a folder on node-local flash, such as an NVMe drive, to keep the temporary files that each node reads often there instead of on the shared storage. Do not point it to a network volume.
 

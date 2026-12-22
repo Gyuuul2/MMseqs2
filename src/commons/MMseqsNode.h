@@ -120,7 +120,7 @@ public:
         size_t key;
         size_t size;
         time_t failedSince;
-        size_t failedReads;
+        unsigned int failedReads;
         std::vector<char> buffer;
     };
     static void appendLog(LogWriter &log, size_t key, const char *data, size_t size);

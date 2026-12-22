@@ -646,6 +646,11 @@ static inline void putVarint(KmerCodeWriter &writer, uint64_t value) {
     putBytes(writer, buffer, Util::putVarint(buffer, value));
 }
 
+static inline void putVarint(std::vector<char> &data, uint64_t value) {
+    char buffer[10];
+    data.insert(data.end(), buffer, buffer + Util::putVarint(buffer, value));
+}
+
 static inline size_t getVarintSize(uint64_t value) {
     return (std::max(1u, getBitWidth(value)) + 6) / 7;
 }

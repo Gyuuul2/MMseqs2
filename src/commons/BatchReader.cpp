@@ -336,13 +336,9 @@ void BatchReader::readWithRing(bool waitForAll) {
         for (const unsigned int end = __atomic_load_n(cqTail, __ATOMIC_ACQUIRE); head != end; head++, inflightReadRequestCount--) {
             const io_uring_cqe &cqe = cqes[head & cqMask];
             ReadRequest rest = splitReadRequests[cqe.user_data];
-            if (cqe.res == -EAGAIN || cqe.res == -EINTR) {
-                splitReadRequests.push_back(rest);
-                continue;
-            }
             if (cqe.res < static_cast<int>(std::min(pageSize, rest.minSize))) {
                 int error = (cqe.res < 0) ? -cqe.res : -1;
-                if (error > 0 && FileUtil::isTransientError(error) == false) {
+                if (error > 0 && error != EAGAIN && error != EINTR && FileUtil::isTransientError(error) == false) {
                     if (readError == 0) {
                         readError = error;
                         readErrorFileName = rest.fileName;
