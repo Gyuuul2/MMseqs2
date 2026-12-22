@@ -124,6 +124,9 @@ int linclust(int argc, const char **argv, const Command& command) {
     if (includeAdjacencySet == false) {
         if (nonSymetric) {
             par.adjIteration = isLinclust2 ? ((par.seqIdThr < 0.5f) ? 7 : (par.seqIdThr < 0.9f) ? Parameters::CLUST_LINEAR2_NUM_ADJACENCY : 4) : Parameters::CLUST_LINEAR_DEFAULT_NUM_ADJACENCY;
+        } else if (isLinclust2 && isNucleotide) {
+            par.includeAdjacency = false;
+            par.adjIteration = 0;
         } else {
             par.adjIteration = isLowSeqIdLinclust2 ? 2 : Parameters::CLUST_LINEAR_SYMMETRIC_NUM_ADJACENCY;
         }

@@ -66,6 +66,8 @@ std::vector<SeedMember> seedMembers;
 static std::vector<char> seedMemberData;
 // read chunks of a database processed in parts (not linfinity)
 static std::vector<size_t> splitReadChunkOffsets;
+// all k-mers by hash, then the count table k-mers by hash
+static const size_t HASH_DIST_SIZE = 2 * (USHRT_MAX + 1);
 
 // --kmer-score-mode 1: higher self score first, hash breaks ties
 static inline unsigned short kmerScore(unsigned short hash, const std::vector<int> &selfScore, int maxSelfScore, int levelBits,
@@ -94,6 +96,11 @@ uint64_t hashUInt64(uint64_t in, uint64_t seed) {
     uint64_t hash = seed + XXH_PRIME64_5 + sizeof(uint64_t);
     hash ^= XXH64_round(0, XXH_readLE64(&in));
     return XXH64_avalanche(XXH_rotl64(hash, 27) * XXH_PRIME64_1 + XXH_PRIME64_4);
+}
+
+// low 16 hash bits pick the k-mers, high 16 bits sample the count table
+static inline bool isCountTableKmer(uint64_t kmer, const Parameters &par) {
+    return (hashUInt64(kmer, par.hashShift) >> 48) < par.countTableScale * (USHRT_MAX + 1);
 }
 
 // odd multiplication modulo 2^kmerBits, moved to the top bits
@@ -173,7 +180,7 @@ template <int TYPE, typename T, bool includeAdjacency, typename L, typename Kmer
 std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, size_t kmerArraySize, DBReader<DBKeyType> &seqDbr,
                                                 Parameters & par, BaseMatrix * subMat, bool hashWholeSequence,
                                                 size_t hashStartRange, size_t hashEndRange, size_t * hashDistribution,
-                                                const std::vector<size_t> &readChunkOffsets,
+                                                const std::vector<size_t> &readChunkOffsets, bool onlyCountTableKmers,
                                                 KmerPositionType *countTableKmerArray, size_t countTableKmers, size_t countTableEndRange){
     size_t offset = 0;
     size_t countTableOffset = 0;
@@ -285,9 +292,9 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
             threadKmerBuffer = new(std::nothrow) KmerPosition<T, includeAdjacency, L>[BUFFER_SIZE];
             Util::checkAllocation(threadKmerBuffer, "Can not allocate threadKmerBuffer memory in fillKmerPositionArray");
         } else {
-            threadHashDist = new(std::nothrow) size_t[USHRT_MAX + 1];
+            threadHashDist = new(std::nothrow) size_t[HASH_DIST_SIZE];
             Util::checkAllocation(threadHashDist, "Can not allocate threadHashDistribution memory in fillKmerPositionArray");
-            memset(threadHashDist, 0, sizeof(size_t) * (USHRT_MAX + 1));
+            memset(threadHashDist, 0, sizeof(size_t) * HASH_DIST_SIZE);
         }
         size_t countTableBufferPos = 0;
         KmerPosition<T, includeAdjacency, L> *countTableKmerBuffer = NULL;
@@ -561,11 +568,13 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                 int tooMuchElemInLastBin = (kmerInBins - kmerConsidered);
 
                 // add k-mer to represent the identity
-                bool seqHashInRange = static_cast<unsigned short>(seqHash) >= hashStartRange && static_cast<unsigned short>(seqHash) <= hashEndRange;
+                bool seqHashInRange = static_cast<unsigned short>(seqHash) >= hashStartRange && static_cast<unsigned short>(seqHash) <= hashEndRange
+                                      && (onlyCountTableKmers == false || isCountTableKmer(seqHash, par));
                 bool seqHashInCountTable = countTableKmerArray != NULL && static_cast<unsigned short>(seqHash) <= countTableEndRange;
                 if (seqHashInRange || seqHashInCountTable) {
                     if(hashDistribution != NULL){
                         threadHashDist[static_cast<unsigned short>(seqHash)]++;
+                        threadHashDist[USHRT_MAX + 1 + static_cast<unsigned short>(seqHash)] += isCountTableKmer(seqHash, par);
                     }
                     else{
                         threadKmerBuffer[bufferPos].kmer = seqHash;
@@ -654,12 +663,14 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                         // an adjusted k-mer is not the k-mer of its score
                         const unsigned short rangeHash = (TYPE == Parameters::DBTYPE_NUCLEOTIDES && par.adjustKmerLength)
                                                          ? hashUInt64(BIT_CLEAR(kmer, 63), par.hashShift) : (kmers + kmerIdx)->score;
-                        bool kmerInRange = rangeHash >= hashStartRange && rangeHash <= hashEndRange;
+                        bool kmerInRange = rangeHash >= hashStartRange && rangeHash <= hashEndRange
+                                           && (onlyCountTableKmers == false || isCountTableKmer(kmer, par));
                         bool kmerInCountTable = countTableKmerArray != NULL && rangeHash <= countTableEndRange;
                         if (kmerInRange || kmerInCountTable)
                         {
                             if(hashDistribution != NULL){
                                 threadHashDist[rangeHash]++;
+                                threadHashDist[USHRT_MAX + 1 + rangeHash] += isCountTableKmer(kmer, par);
                                 continue;
                             }
                             unsigned int strands = seqStrands;
@@ -753,7 +764,7 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
 #pragma omp critical
         {
             longestKmer = std::max(threadLongestKmer, longestKmer);
-            for (size_t i = 0; threadHashDist != NULL && i < USHRT_MAX + 1; i++) {
+            for (size_t i = 0; threadHashDist != NULL && i < HASH_DIST_SIZE; i++) {
                 hashDistribution[i] += threadHashDist[i];
             }
         }
@@ -771,7 +782,7 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
 template <int TYPE, typename T, bool includeAdjacency, typename L, typename KmerPositionType>
 std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, size_t kmerArraySize, DBReader<DBKeyType> &seqDbr,
                                                 Parameters & par, BaseMatrix * subMat, bool hashWholeSequence,
-                                                size_t hashStartRange, size_t hashEndRange, size_t * hashDistribution,
+                                                size_t hashStartRange, size_t hashEndRange, size_t * hashDistribution, bool onlyCountTableKmers,
                                                 KmerPositionType *countTableKmerArray, size_t countTableKmers, size_t countTableEndRange){
     const size_t flushSize = 100000000;
     std::vector<size_t> readChunkOffsets;
@@ -781,7 +792,7 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
     readChunkOffsets.push_back(seqDbr.getSize());
     return fillKmerPositionArray<TYPE, T, includeAdjacency, L>(kmerArray, kmerArraySize, seqDbr, par, subMat, hashWholeSequence,
                                                                hashStartRange, hashEndRange, hashDistribution,
-                                                               splitReadChunkOffsets.empty() ? readChunkOffsets : splitReadChunkOffsets,
+                                                               splitReadChunkOffsets.empty() ? readChunkOffsets : splitReadChunkOffsets, onlyCountTableKmers,
                                                                countTableKmerArray, countTableKmers, countTableEndRange);
 }
 
@@ -1300,14 +1311,14 @@ SeqPairType *doComputation(
             std::pair<size_t, size_t> ret =
                 fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, T, includeAdjacency, L>(
                     hashSeqPair, totalKmers, seqDbr, par,
-                    subMat, true, hashStartRange, hashEndRange, NULL, countTableKmerArray, countTableKmers, countTableEndRange);
+                    subMat, true, hashStartRange, hashEndRange, NULL, false, countTableKmerArray, countTableKmers, countTableEndRange);
             elementsToSort = ret.first;
             Debug(Debug::INFO) << "\nAdjusted k-mer length " << ret.second << "\n";
         } else {
             std::pair<size_t, size_t> ret =
                 fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, T, includeAdjacency, L>(
                     hashSeqPair, totalKmers, seqDbr, par,
-                    subMat, true, hashStartRange, hashEndRange, NULL, countTableKmerArray, countTableKmers, countTableEndRange);
+                    subMat, true, hashStartRange, hashEndRange, NULL, false, countTableKmerArray, countTableKmers, countTableEndRange);
             elementsToSort = ret.first;
         }
         Debug(Debug::INFO) << "Time for fill k-mers: " << timer.lap() << "\n";
@@ -1787,10 +1798,10 @@ static KmerPositionType *doComputationWithoutDiagonal(size_t totalKmers, size_t 
     size_t elementsToSort;
     if (Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)) {
         elementsToSort = fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, T, includeAdjacency, L>(
-            hashSeqPair, totalKmers, seqDbr, par, subMat, true, hashStartRange, hashEndRange, NULL).first;
+            hashSeqPair, totalKmers, seqDbr, par, subMat, true, hashStartRange, hashEndRange, NULL, phase == ComputationPhase::SetupCountTable).first;
     } else {
         elementsToSort = fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, T, includeAdjacency, L>(
-            hashSeqPair, totalKmers, seqDbr, par, subMat, true, hashStartRange, hashEndRange, NULL).first;
+            hashSeqPair, totalKmers, seqDbr, par, subMat, true, hashStartRange, hashEndRange, NULL, phase == ComputationPhase::SetupCountTable).first;
     }
     Debug(Debug::INFO) << "Time for fill k-mers: " << timer.lap() << "\n";
     if (hashEndRange == SIZE_T_MAX) {
@@ -1806,8 +1817,9 @@ static KmerPositionType *doComputationWithoutDiagonal(size_t totalKmers, size_t 
     if (countTable != NULL && (phase == ComputationPhase::SetupCountTable || hashEndRange == SIZE_T_MAX)) {
 #pragma omp parallel for schedule(static) num_threads(par.threads)
         for (size_t i = 0; i < elementsToSort; i++) {
-            if ((i > 0 && hashSeqPair[i - 1].getKmer() == hashSeqPair[i].getKmer())
-                || (i + 1 < elementsToSort && hashSeqPair[i + 1].getKmer() == hashSeqPair[i].getKmer())) {
+            if (((i > 0 && hashSeqPair[i - 1].getKmer() == hashSeqPair[i].getKmer())
+                 || (i + 1 < elementsToSort && hashSeqPair[i + 1].getKmer() == hashSeqPair[i].getKmer()))
+                && isCountTableKmer(hashSeqPair[i].getKmer(), par)) {
                 unsigned char count = countTable[hashSeqPair[i].getId()];
                 unsigned char seen;
                 while (count < UCHAR_MAX && (seen = __sync_val_compare_and_swap(&countTable[hashSeqPair[i].getId()], count, count + 1)) != count) {
@@ -1904,9 +1916,9 @@ size_t computeMemoryNeededLinearfilter(size_t totalKmer) {
 
 template <typename T, bool includeAdjacency, typename L>
 static size_t *fillHashDistribution(Parameters &par, BaseMatrix *subMat, DBReader<DBKeyType> &seqDbr) {
-    size_t *hashDist = new(std::nothrow) size_t[USHRT_MAX + 1];
+    size_t *hashDist = new(std::nothrow) size_t[HASH_DIST_SIZE];
     Util::checkAllocation(hashDist, "Can not allocate hashDist memory");
-    memset(hashDist, 0, sizeof(size_t) * (USHRT_MAX + 1));
+    memset(hashDist, 0, sizeof(size_t) * HASH_DIST_SIZE);
     if (Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)) {
         fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, T, includeAdjacency, L>((KmerPosition<T, includeAdjacency, L> *) NULL, SIZE_T_MAX, seqDbr, par, subMat, true, 0, SIZE_T_MAX, hashDist);
     } else {
@@ -2046,13 +2058,15 @@ static void kmermatcherWithoutDiagonalInner(Parameters &par, DBReader<DBKeyType>
     size_t splitMemoryLimit = static_cast<size_t>(static_cast<double>(memoryLimit - countTableMemory) * 0.95);
     size_t splits = std::max(static_cast<size_t>(1), static_cast<size_t>(std::ceil(static_cast<double>(totalSizeNeeded) / splitMemoryLimit)));
     size_t totalKmersPerSplit = std::max(static_cast<size_t>(1024 + 1), static_cast<size_t>(std::min(totalSizeNeeded, splitMemoryLimit) / kmerMemory) + 1);
+    size_t *hashDist = NULL;
     std::vector<size_t> threadKeyOffsets;
     if (splits > 1) {
         setupReadChunks(seqDbr, memoryLimit - countTableMemory - splitMemoryLimit, par.threads);
+        hashDist = fillHashDistribution<T, includeAdjacency, L>(par, subMat, seqDbr);
         threadKeyOffsets = getThreadKeyOffsets(seqDbr, par.threads);
     }
 
-    std::vector<std::pair<size_t, size_t>> hashRanges = setupKmerSplits<T, includeAdjacency, L>(par, subMat, seqDbr, totalKmersPerSplit, splits, kmerMemory);
+    std::vector<std::pair<size_t, size_t>> hashRanges = setupKmerSplits<T, includeAdjacency, L>(par, subMat, seqDbr, totalKmersPerSplit, splits, kmerMemory, hashDist);
     if (splits > 1) {
         Debug(Debug::INFO) << "Process file into " << hashRanges.size() << " parts\n";
     }
@@ -2065,13 +2079,19 @@ static void kmermatcherWithoutDiagonalInner(Parameters &par, DBReader<DBKeyType>
     if (par.includeCountTable) {
         countTable.assign(seqDbr.getLastKey() + 1, 0);
     }
-    // count all hash ranges before picking reps
-    for (size_t split = 0; countTable.empty() == false && splits > 1 && split < hashRanges.size(); split++) {
-        Debug(Debug::INFO) << "Fill count table for " << (split + 1) << " split\n";
-        doComputationWithoutDiagonal<KmerPositionType, T, includeAdjacency, L>(totalKmersPerSplit, hashRanges[split].first, hashRanges[split].second,
-                                                                              std::string(), ComputationPhase::SetupCountTable, seqDbr, par, subMat, countTable.data(), threadKeyOffsets,
-                                                                              kmerCount, groupRepSeqs, groupRepSeqCount);
+    // with several parts, count the sampled k-mers of all parts before picking reps
+    if (par.includeCountTable && splits > 1) {
+        size_t countTableKmersPerSplit = splitMemoryLimit / sizeof(KmerPositionType);
+        std::vector<std::pair<size_t, size_t>> countTableHashRanges = setupKmerSplits<T, includeAdjacency, L>(par, subMat, seqDbr, countTableKmersPerSplit, splits, sizeof(KmerPositionType),
+                                                                                                              hashDist + USHRT_MAX + 1);
+        for (size_t split = 0; split < countTableHashRanges.size(); split++) {
+            Debug(Debug::INFO) << "Fill count table for " << (split + 1) << " split\n";
+            doComputationWithoutDiagonal<KmerPositionType, T, includeAdjacency, L>(countTableKmersPerSplit, countTableHashRanges[split].first, countTableHashRanges[split].second,
+                                                                                  std::string(), ComputationPhase::SetupCountTable, seqDbr, par, subMat, countTable.data(), threadKeyOffsets,
+                                                                                  kmerCount, groupRepSeqs, groupRepSeqCount);
+        }
     }
+    delete[] hashDist;
     for (size_t split = 0; split < hashRanges.size(); split++) {
         std::string splitFileName = par.db2 + "_split_" + SSTR(split);
         Debug(Debug::INFO) << "Generate k-mers list for " << (split + 1) << " split\n";
@@ -2182,7 +2202,7 @@ static void kmermatcherWithDiagonalInner(Parameters &par, DBReader<DBKeyType> &s
     size_t *hashDist = NULL;
     if (par.includeCountTable) {
         countTable.assign(dbKeySize, 0);
-        size_t countTableTotalKmers = static_cast<size_t>(totalKmers * 0.1f);
+        size_t countTableTotalKmers = static_cast<size_t>(totalKmers * par.countTableScale);
         size_t countTableTotalSizeNeeded = computeMemoryNeededLinearfilter<T, false, L>(countTableTotalKmers);
 
         size_t countTableSplits = std::max(static_cast<size_t>(1), static_cast<size_t>(
@@ -3317,31 +3337,31 @@ void setKmerLengthAndAlphabet(Parameters &parameters, size_t aaDbSize, int seqTy
     }
 }
 
-template std::pair<size_t, size_t>  fillKmerPositionArray<0, short, true, short>(KmerPosition<short, true> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, KmerPosition<short, true> *, size_t, size_t);
-template std::pair<size_t, size_t>  fillKmerPositionArray<0, short, false, short>(KmerPosition<short, false> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, KmerPosition<short, false> *, size_t, size_t);
-template std::pair<size_t, size_t>  fillKmerPositionArray<1, short, true, short>(KmerPosition<short, true> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, KmerPosition<short, true> *, size_t, size_t);
-template std::pair<size_t, size_t>  fillKmerPositionArray<1, short, false, short>(KmerPosition<short, false> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, KmerPosition<short, false> *, size_t, size_t);
-template std::pair<size_t, size_t>  fillKmerPositionArray<2, short, true, short>(KmerPosition<short, true> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, KmerPosition<short, true> *, size_t, size_t);
-template std::pair<size_t, size_t>  fillKmerPositionArray<2, short, false, short>(KmerPosition<short, false> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, KmerPosition<short, false> *, size_t, size_t);
-template std::pair<size_t, size_t>  fillKmerPositionArray<0, int, true, int>(KmerPosition<int, true> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, KmerPosition<int, true> *, size_t, size_t);
-template std::pair<size_t, size_t>  fillKmerPositionArray<0, int, false, int>(KmerPosition<int, false> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, KmerPosition<int, false> *, size_t, size_t);
-template std::pair<size_t, size_t>  fillKmerPositionArray<1, int, true, int>(KmerPosition<int, true> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, KmerPosition<int, true> *, size_t, size_t);
-template std::pair<size_t, size_t>  fillKmerPositionArray<1, int, false, int>(KmerPosition<int, false> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, KmerPosition<int, false> *, size_t, size_t);
-template std::pair<size_t, size_t>  fillKmerPositionArray<2, int, true, int>(KmerPosition<int, true> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, KmerPosition<int, true> *, size_t, size_t);
-template std::pair<size_t, size_t>  fillKmerPositionArray<2, int, false, int>(KmerPosition<int, false> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, KmerPosition<int, false> *, size_t, size_t);
+template std::pair<size_t, size_t>  fillKmerPositionArray<0, short, true, short>(KmerPosition<short, true> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, bool, KmerPosition<short, true> *, size_t, size_t);
+template std::pair<size_t, size_t>  fillKmerPositionArray<0, short, false, short>(KmerPosition<short, false> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, bool, KmerPosition<short, false> *, size_t, size_t);
+template std::pair<size_t, size_t>  fillKmerPositionArray<1, short, true, short>(KmerPosition<short, true> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, bool, KmerPosition<short, true> *, size_t, size_t);
+template std::pair<size_t, size_t>  fillKmerPositionArray<1, short, false, short>(KmerPosition<short, false> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, bool, KmerPosition<short, false> *, size_t, size_t);
+template std::pair<size_t, size_t>  fillKmerPositionArray<2, short, true, short>(KmerPosition<short, true> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, bool, KmerPosition<short, true> *, size_t, size_t);
+template std::pair<size_t, size_t>  fillKmerPositionArray<2, short, false, short>(KmerPosition<short, false> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, bool, KmerPosition<short, false> *, size_t, size_t);
+template std::pair<size_t, size_t>  fillKmerPositionArray<0, int, true, int>(KmerPosition<int, true> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, bool, KmerPosition<int, true> *, size_t, size_t);
+template std::pair<size_t, size_t>  fillKmerPositionArray<0, int, false, int>(KmerPosition<int, false> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, bool, KmerPosition<int, false> *, size_t, size_t);
+template std::pair<size_t, size_t>  fillKmerPositionArray<1, int, true, int>(KmerPosition<int, true> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, bool, KmerPosition<int, true> *, size_t, size_t);
+template std::pair<size_t, size_t>  fillKmerPositionArray<1, int, false, int>(KmerPosition<int, false> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, bool, KmerPosition<int, false> *, size_t, size_t);
+template std::pair<size_t, size_t>  fillKmerPositionArray<2, int, true, int>(KmerPosition<int, true> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, bool, KmerPosition<int, true> *, size_t, size_t);
+template std::pair<size_t, size_t>  fillKmerPositionArray<2, int, false, int>(KmerPosition<int, false> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, bool, KmerPosition<int, false> *, size_t, size_t);
 
-template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, short, true, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
-template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, short, false, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
-template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, int, true, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
-template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, int, false, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
-template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, int, true, int, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
-template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, int, false, int, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
-template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, short, true, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
-template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, short, false, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
-template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, int, true, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
-template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, int, false, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
-template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, int, true, int, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
-template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, int, false, int, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, PackedKmerPosition *, size_t, size_t);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, short, true, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, bool, PackedKmerPosition *, size_t, size_t);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, short, false, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, bool, PackedKmerPosition *, size_t, size_t);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, int, true, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, bool, PackedKmerPosition *, size_t, size_t);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, int, false, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, bool, PackedKmerPosition *, size_t, size_t);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, int, true, int, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, bool, PackedKmerPosition *, size_t, size_t);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, int, false, int, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, bool, PackedKmerPosition *, size_t, size_t);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, short, true, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, bool, PackedKmerPosition *, size_t, size_t);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, short, false, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, bool, PackedKmerPosition *, size_t, size_t);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, int, true, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, bool, PackedKmerPosition *, size_t, size_t);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, int, false, unsigned short, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, bool, PackedKmerPosition *, size_t, size_t);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, int, true, int, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, bool, PackedKmerPosition *, size_t, size_t);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, int, false, int, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, bool, PackedKmerPosition *, size_t, size_t);
 
 template KmerPosition<short, true> *initKmerPositionMemory(size_t size);
 template KmerPosition<short, false> *initKmerPositionMemory(size_t size);

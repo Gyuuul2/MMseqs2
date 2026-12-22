@@ -35,7 +35,7 @@ void setLin8clustAutomagicParameters(Parameters& par) {
             par.adjIteration = (par.seqIdThr < 0.5f) ? 7 : (par.seqIdThr < 0.9f) ? Parameters::CLUST_LINEAR2_NUM_ADJACENCY : 4;
         } else {
             // more adjacency to make up for no count table
-            par.adjIteration = (par.seqIdThr < 0.5f) ? 6 : 4;
+            par.adjIteration = (par.seqIdThr < 0.5f) ? 5 : 4;
         }
     }
     // like linclust2
