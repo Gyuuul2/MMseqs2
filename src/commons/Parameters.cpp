@@ -28,9 +28,6 @@
 #include <omp.h>
 #endif
 
-// how long a step on several machines waits for an input that a step before it wrote on another machine
-static const int INPUT_LATENCY_SECONDS = 120;
-
 Parameters* Parameters::instance = NULL;
 
 extern const char* binary_name;
@@ -71,8 +68,8 @@ Parameters::Parameters():
         PARAM_INCLUDE_IDENTITY(PARAM_INCLUDE_IDENTITY_ID, "--add-self-matches", "Include identical seq. id.", "Artificially add entries of queries with themselves (for clustering)", typeid(bool), (void *) &includeIdentity, "", MMseqsParameter::COMMAND_PREFILTER | MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
         PARAM_PRELOAD_MODE(PARAM_PRELOAD_MODE_ID, "--db-load-mode", "Preload mode", "Database preload mode 0: auto, 1: fread, 2: mmap, 3: mmap+touch", typeid(int), (void *) &preloadMode, "[0-3]{1}", MMseqsParameter::COMMAND_COMMON | MMseqsParameter::COMMAND_EXPERT),
         PARAM_SPACED_KMER_PATTERN(PARAM_SPACED_KMER_PATTERN_ID, "--spaced-kmer-pattern", "Spaced k-mer pattern", "User-specified spaced k-mer pattern", typeid(std::string), (void *) &spacedKmerPattern, "^1[01]*1$", MMseqsParameter::COMMAND_PREFILTER | MMseqsParameter::COMMAND_EXPERT),
-        PARAM_LOCAL_TMP(PARAM_LOCAL_TMP_ID, "--local-tmp", "Local temporary path", "Path on node-local flash for some temporary files. Linfinity createdb spools the sent sequences there, align2clust copies the sequence blocks it serves and kmermatcher writes its last exchange file groups there before it copies them to the shared folder", typeid(std::string), (void *) &localTmp, "", MMseqsParameter::COMMAND_PREFILTER | MMseqsParameter::COMMAND_EXPERT),
-        PARAM_LOCAL_TMP_FALLBACK(PARAM_LOCAL_TMP_FALLBACK_ID, "--local-tmp-fallback", "Local temporary path fallback", "What linfinity align2clust does when it cannot copy its served sequence blocks to --local-tmp: it is not node-local flash, is on the device of the database or has too little free space\n0: stop with an error\n1: warn and read them from the shared folder instead", typeid(bool), (void *) &localTmpFallback, "", MMseqsParameter::COMMAND_EXPERT),
+        PARAM_LOCAL_TMP(PARAM_LOCAL_TMP_ID, "--local-tmp", "Local temporary path", "Path on node-local flash for some temporary files. Linfinity createdb spools the sent sequences there, align2clust copies as many of the sequence blocks of its target splits as fit and kmermatcher keeps there the needed groups of its key splits that do not fit into memory and the k-mer hashes, representatives and, alone on the device, shared k-mers it sends to itself. Use instance-store NVMe, not a network volume such as EBS. All ranks get the same path, so run one rank per node with its own device", typeid(std::string), (void *) &localTmp, "", MMseqsParameter::COMMAND_PREFILTER | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_LOCAL_TMP_FALLBACK(PARAM_LOCAL_TMP_FALLBACK_ID, "--local-tmp-fallback", "Local temporary path fallback", "What linfinity align2clust does when it cannot use --local-tmp: it is not node-local flash, is on the device of the database or holds neither its sequence blocks nor its cluster part\n0: stop with an error\n1: warn and read them from the database and the shared temporary folder instead", typeid(bool), (void *) &localTmpFallback, "", MMseqsParameter::COMMAND_EXPERT),
         // alignment
         PARAM_ALIGNMENT_MODE(PARAM_ALIGNMENT_MODE_ID, "--alignment-mode", "Alignment mode", "How to compute the alignment:\n0: automatic\n1: only score and end_pos\n2: also start_pos and cov\n3: also seq.id\n4: only ungapped alignment", typeid(int), (void *) &alignmentMode, "^[0-5]{1}$", MMseqsParameter::COMMAND_ALIGN),
         PARAM_ALIGNMENT_OUTPUT_MODE(PARAM_ALIGNMENT_OUTPUT_MODE_ID, "--alignment-output-mode", "Alignment mode", "How to compute the alignment:\n0: automatic\n1: only score and end_pos\n2: also start_pos and cov\n3: also seq.id\n4: only ungapped alignment\n5: score only (output) cluster format", typeid(int), (void *) &alignmentOutputMode, "^[0-1]{1}$", MMseqsParameter::COMMAND_ALIGN),
@@ -177,14 +174,16 @@ Parameters::Parameters():
         PARAM_NUM_COUNTS(PARAM_NUM_COUNTS_ID, "--num-count-table", "Number of count table based center swapping", "Number of count table based center swapping", typeid(int), (void *) &countTableIteration, "^[0-9]{1}[0-9]*$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_INCLUDE_ADJACENCY(PARAM_INCLUDE_ADJACENCY_ID, "--include-adjacency", "Include adjacency based center swapping", "Include adjacency based center swapping", typeid(bool), (void *) &includeAdjacency, "", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_NUM_ADJACENCY(PARAM_NUM_ADJACENCY_ID, "--num-adjacency", "Number of adjacency based center swapping", "Number of adjacency based center swapping", typeid(int), (void *) &adjIteration, "^[0-9]{1}[0-9]*$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
-        PARAM_LINCLUST_ITERATIONS(PARAM_LINCLUST_ITERATIONS_ID, "--linclust-iterations", "Linclust iterations", "k-mer matching rounds linclust2 and lin8clust run: 2 reclusters the first round representatives, 1 stops after the first round", typeid(int), (void *) &linclustIterations, "^[1-2]$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_LINCLUST_ITERATIONS(PARAM_LINCLUST_ITERATIONS_ID, "--linclust-iterations", "Linclust iterations", "Linclust2 k-mer matching rounds, 2 reclusters the round 1 representatives with spaced k-mers and 0.1 more --kmer-per-seq-scale (1 from --min-seq-id 0.7)", typeid(int), (void *) &linclustIterations, "^[1-2]$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_ADJACENCY_ALPH_SIZE(PARAM_ADJACENCY_ALPH_SIZE_ID, "--adjacency-alph-size", "Adjacency alphabet size", "Alphabet size of the adjacent residues, 0: same as --alph-size", typeid(int), (void *) &adjacencyAlphabetSize, "^(0|[2-9]|1[0-9]|2[01])$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
-        PARAM_DIAGONAL_MODE(PARAM_DIAGONAL_MODE_ID, "--diagonal-mode", "Diagonal mode", "0: align on the diagonal of the k-mer match\n1: align on the best diagonal of an ungapped scan (linclust version 2 and amino acids only)", typeid(int), (void *) &diagonalMode, "^[0-1]{1}$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_DIAGONAL_MODE(PARAM_DIAGONAL_MODE_ID, "--diagonal-mode", "Diagonal mode", "0: align on the diagonal of the prefilter hit\n1: align on the best diagonal of an ungapped scan", typeid(int), (void *) &diagonalMode, "^[0-1]{1}$", MMseqsParameter::COMMAND_HIDDEN),
         PARAM_ALIGN2CLUST_ALIGNER_MODE(PARAM_ALIGN2CLUST_ALIGNER_MODE_ID, "--align2clust-aligner-mode", "Align2clust aligner mode", "0: Farrar forward pass, then Farrar or block aligner backward pass and traceback\n1: forward pass and traceback of several targets at once (SWIPE), also the seed extensions of the representative targets", typeid(int), (void *) &align2clustAlignerMode, "^[0-1]{1}$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
         PARAM_ALIGNER_MODE(PARAM_ALIGNER_MODE_ID, "--aligner-mode", "Aligner mode", "0: Farrar forward pass, then Farrar or block aligner backward pass and traceback\n1: SWIPE forward pass for full lane batches, then the same Farrar or block backward pass and traceback as mode 0", typeid(int), (void *) &alignerMode, "^[0-1]$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
         PARAM_KMER_POS_FILTER(PARAM_KMER_POS_FILTER_ID, "--kmer-pos-filter", "K-mer position filter", "Drop k-mer matches whose diagonal cannot reach the coverage", typeid(bool), (void *) &kmerPosFilter, "", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_USE_PARALLELISM(PARAM_USE_PARALLELISM_ID, "--use-parallelism", "Use parallelism", "Enable or disable parallel execution for group assignment and related k-mer processing steps", typeid(bool), (void *) &useParallelism, "^[0-1]{1}$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_NEED_WRITEBUFFER(PARAM_NEED_WRITEBUFFER_ID, "--need-write-buffer", "Use write buffer", "Enable or disable allocation of an auxiliary write buffer for intermediate per-thread or per-iteration output and merge steps", typeid(bool), (void *) &needWriteBuffer, "^[0-1]{1}$", MMseqsParameter::COMMAND_HIDDEN),
+        PARAM_KMER_SCORE_MODE(PARAM_KMER_SCORE_MODE_ID, "--kmer-score-mode", "K-mer score mode", "K-mer selection order (1 in linclust2 round 2 up to --min-seq-id 0.5)\n0: lowest hash\n1: highest self score, then lowest hash", typeid(int), (void *) &kmerScoreMode, "^[0-1]{1}$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_SEED_MEMBER_PER_REP(PARAM_SEED_MEMBER_PER_REP_ID, "--seed-member-per-rep", "Seed members per representative", "Cluster members, evenly spaced by length, that add their k-mers to the representative (linclust2 round 2: 4 below --min-seq-id 0.5, 3 at 0.5)", typeid(int), (void *) &seedMemberPerRep, "^[1-9][0-9]*$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_CLUST_HASH(PARAM_CLUST_HASH_ID, "--clust-hash", "Cluster hash", "Use clusthash before kmermatcher in linclust", typeid(bool), (void *) &clustHash, "^[0-1]{0}$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_LINCLUST_VERSION(PARAM_LINCLUST_VERSION_ID, "--linclust-version", "Linclust version", "Linclust version: 1: Linclust1, 2: Linclust2", typeid(int), (void *) &linclustVersion, "^[1-2]$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_CLUSTER_VERSION(PARAM_CLUSTER_VERSION_ID, "--cluster-version", "Cluster version", "Cluster version: 1: Cluster1, 2: Cluster2", typeid(int), (void *) &clusterVersion, "^[1-2]$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
@@ -493,6 +492,7 @@ Parameters::Parameters():
     align2clust.push_back(&PARAM_FILTER_SEQDB_FILE);
     align2clust.push_back(&PARAM_LOCAL_TMP);
     align2clust.push_back(&PARAM_LOCAL_TMP_FALLBACK);
+    align2clust.push_back(&PARAM_REMOVE_TMP_FILES);
     align2clust.push_back(&PARAM_INCLUDE_ALIGN_FILES);
     align2clust.push_back(&PARAM_DIAGONAL_MODE);
     align2clust.push_back(&PARAM_ALIGN2CLUST_ALIGNER_MODE);
@@ -1121,8 +1121,10 @@ Parameters::Parameters():
     clusthash.push_back(&PARAM_COMPRESSED);
     clusthash.push_back(&PARAM_V);
 
+    // clusthashfast
     clusthashfast = clusthash;
     clusthashfast.push_back(&PARAM_SPLIT_MEMORY_LIMIT);
+
     // kmermatcher
     kmermatcher.push_back(&PARAM_SUB_MAT);
     kmermatcher.push_back(&PARAM_ALPH_SIZE);
@@ -1155,11 +1157,14 @@ Parameters::Parameters():
     kmermatcher.push_back(&PARAM_INCLUDE_ADJACENCY);
     kmermatcher.push_back(&PARAM_NUM_ADJACENCY);
     kmermatcher.push_back(&PARAM_ADJACENCY_ALPH_SIZE);
-    kmermatcher.push_back(&PARAM_DIAGONAL_MODE);
     kmermatcher.push_back(&PARAM_KMER_POS_FILTER);
     kmermatcher.push_back(&PARAM_USE_PARALLELISM);
     kmermatcher.push_back(&PARAM_NEED_WRITEBUFFER);
+    kmermatcher.push_back(&PARAM_KMER_SCORE_MODE);
+    kmermatcher.push_back(&PARAM_SEED_MEMBER_PER_REP);
     kmermatcher.push_back(&PARAM_LINCLUST_VERSION);
+    kmermatcher.push_back(&PARAM_FILTER_CLUDB_FILE);
+    kmermatcher.push_back(&PARAM_FILTER_SEQDB_FILE);
 
     // kmermatcher
     kmersearch.push_back(&PARAM_SEED_SUB_MAT);
@@ -1313,6 +1318,7 @@ Parameters::Parameters():
     createsubdb.push_back(&PARAM_SUBDB_MODE);
     createsubdb.push_back(&PARAM_ID_MODE);
     createsubdb.push_back(&PARAM_SPLIT_MEMORY_LIMIT);
+    createsubdb.push_back(&PARAM_SEED_MEMBER_PER_REP);
     createsubdb.push_back(&PARAM_V);
 
     // renamedbkeys
@@ -1560,9 +1566,9 @@ Parameters::Parameters():
     linclustworkflow = combineList(linclustworkflow, rescorediagonal);
     linclustworkflow = combineList(linclustworkflow, align2clust);
     linclustworkflow = combineList(linclustworkflow, clusthash);
+    linclustworkflow = removeParameter(linclustworkflow, PARAM_DIAGONAL_MODE);
     linclustworkflow.push_back(&PARAM_SWITCH_CONSENSUS_REP);
     linclustworkflow.push_back(&PARAM_CLUST_HASH);
-    linclustworkflow.push_back(&PARAM_REMOVE_TMP_FILES);
     linclustworkflow.push_back(&PARAM_LINCLUST_ITERATIONS);
     linclustworkflow.push_back(&PARAM_REUSELATEST);
     linclustworkflow.push_back(&PARAM_RUNNER);
@@ -1572,11 +1578,12 @@ Parameters::Parameters():
 
     // lin8clust workflow
     lin8clustworkflow = removeParameter(linclustworkflow, PARAM_RUNNER);
-    lin8clustworkflow = removeParameter(lin8clustworkflow, PARAM_DIAGONAL_MODE);
     lin8clustworkflow = removeParameter(lin8clustworkflow, PARAM_ALIGNER_MODE);
     lin8clustworkflow = removeParameter(lin8clustworkflow, PARAM_LINCLUST_VERSION);
     lin8clustworkflow = removeParameter(lin8clustworkflow, PARAM_KMER_POS_FILTER);
     lin8clustworkflow = removeParameter(lin8clustworkflow, PARAM_INCLUDE_COUNTTABLE);
+    lin8clustworkflow = removeParameter(lin8clustworkflow, PARAM_NUM_COUNTS);
+    lin8clustworkflow = removeParameter(lin8clustworkflow, PARAM_USE_PARALLELISM);
     lin8clustworkflow = removeParameter(lin8clustworkflow, PARAM_SWITCH_CONSENSUS_REP);
     lin8clustworkflow.push_back(&PARAM_NODE_RUNNER);
 
@@ -2187,7 +2194,7 @@ void Parameters::parseParameters(int argc, const char *pargv[], const Command &c
     }
 
     if (MMseqsMPI::isMaster()) {
-        Debug::setDebugLevel(verbosity);
+        Debug::setDebugLevel(MMseqsNode::isMaster() ? verbosity : std::min(verbosity, static_cast<int>(Debug::WARNING)));
     }
 
 #ifdef OPENMP
@@ -2393,9 +2400,8 @@ void Parameters::checkIfDatabaseIsValid(const Command& command, int argc, const 
                     FileUtil::refreshDirectory(filenames[fileIdx]);
                     return filenames[fileIdx] != "stdin" && FileUtil::fileExists((filenames[fileIdx]).c_str()) == false && FileUtil::fileExists((filenames[fileIdx] + ".dbtype").c_str()) == false;
                 };
-                // a step on another machine may have written the input; like --latency-wait of Snakemake and exitReadTimeout of Nextflow
-                const char *stepTaskCount = getenv("SLURM_STEP_NUM_TASKS");
-                for (int second = 0; stepTaskCount != NULL && atoi(stepTaskCount) > 1 && second < INPUT_LATENCY_SECONDS && isMissing(); second++) {
+                // wait for inputs written by another node
+                for (int second = 0; MMseqsNode::count > 1 && second < 120 && isMissing(); second++) {
                     sleep(1);
                 }
                 if (isMissing()) {
@@ -2485,7 +2491,7 @@ void Parameters::checkIfDatabaseIsValid(const Command& command, int argc, const 
 
 void Parameters::printParameters(const std::string &module, int argc, const char* pargv[],
                                  const std::vector<MMseqsParameter*> &par){
-    if (Debug::debugLevel < Debug::INFO || MMseqsNode::isMaster() == false) {
+    if (Debug::debugLevel < Debug::INFO) {
         return;
     }
 
@@ -2874,15 +2880,16 @@ void Parameters::setDefaults() {
     needWriteBuffer = false;
     includeCountTable = true;
     countTableIteration = 2;
-    countTableScale = 0.1;
     includeAdjacency = true;
     adjIteration = 3;
     linclustIterations = 2;
     adjacencyAlphabetSize = 21;
-    diagonalMode = DIAGONAL_MODE_KMER;
+    diagonalMode = DIAGONAL_MODE_UNGAPPED;
     align2clustAlignerMode = ALIGNER_MODE_SWIPE;
     alignerMode = ALIGNER_MODE_FARRAR;
     kmerPosFilter = true;
+    kmerScoreMode = 0;
+    seedMemberPerRep = 1;
     clustHash = false;
     linclustVersion = LINCLUST_VERSION2;
     clusterVersion = CLUSTER_VERSION1;

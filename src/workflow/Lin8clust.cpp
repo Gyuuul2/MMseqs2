@@ -11,11 +11,42 @@
 
 extern void setLinclustWorkflowDefaults(Parameters *p);
 
+void setLin8clustWorkflowDefaults(Parameters *p) {
+    setLinclustWorkflowDefaults(p);
+    p->clustHash = true;
+}
+
+void setLin8clustAutomagicParameters(Parameters& par) {
+    const bool nonSymetric = (par.covMode == Parameters::COV_MODE_TARGET || par.covMode == Parameters::COV_MODE_QUERY);
+    if (par.PARAM_CLUSTER_MODE.wasSet == false) {
+        if (nonSymetric) {
+            par.clusteringMode = Parameters::GREEDY_MEM;
+        } else {
+            par.clusteringMode = Parameters::SET_COVER;
+        }
+    }
+    if (par.PARAM_ALPH_SIZE.wasSet == false) {
+        par.alphabetSize = MultiParam<NuclAA<int>>(NuclAA<int>(Parameters::CLUST_LINEAR_DEFAULT_ALPH_SIZE, 5));
+    }
+    par.includeCountTable = false;
+    par.countTableIteration = 0;
+    if (par.PARAM_INCLUDE_ADJACENCY.wasSet == false && par.PARAM_NUM_ADJACENCY.wasSet == false) {
+        if (nonSymetric) {
+            par.adjIteration = (par.seqIdThr < 0.5f) ? 7 : (par.seqIdThr < 0.9f) ? Parameters::CLUST_LINEAR2_NUM_ADJACENCY : 4;
+        } else {
+            // more adjacency to make up for no count table
+            par.adjIteration = (par.seqIdThr < 0.5f) ? 6 : 4;
+        }
+    }
+    // like linclust2
+    if (par.seqIdThr >= 0.7f && par.PARAM_LINCLUST_ITERATIONS.wasSet == false) {
+        par.linclustIterations = 1;
+    }
+}
+
 int lin8clust(int argc, const char **argv, const Command& command) {
     Parameters& par = Parameters::getInstance();
-    setLinclustWorkflowDefaults(&par);
-    par.clustHash = true;
-    par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
+    setLin8clustWorkflowDefaults(&par);
     par.PARAM_ADD_BACKTRACE.addCategory(MMseqsParameter::COMMAND_EXPERT);
     par.PARAM_ALT_ALIGNMENT.addCategory(MMseqsParameter::COMMAND_EXPERT);
     par.PARAM_ZDROP.addCategory(MMseqsParameter::COMMAND_EXPERT);
@@ -24,8 +55,9 @@ int lin8clust(int argc, const char **argv, const Command& command) {
     par.PARAM_MAX_ACCEPT.addCategory(MMseqsParameter::COMMAND_EXPERT);
     par.overrideParameterDescription(par.PARAM_S, "Sensitivity will be automatically determined but can be adjusted", NULL, par.PARAM_S.category | MMseqsParameter::COMMAND_EXPERT);
     par.PARAM_INCLUDE_ONLY_EXTENDABLE.addCategory(MMseqsParameter::COMMAND_EXPERT);
+    par.PARAM_NODE_RUNNER.removeCategory(MMseqsParameter::COMMAND_EXPERT);
 
-    par.parseParameters(argc, argv, command, true, 0, 0);
+    par.parseParameters(argc, argv, command, false, 0, 0);
     std::string tmpDir = par.db3;
     std::string hash = SSTR(par.hashParameter(command.databases, par.filenames, par.lin8clustworkflow));
     if (par.reuseLatest) {
@@ -37,49 +69,47 @@ int lin8clust(int argc, const char **argv, const Command& command) {
 
     const int dbType = FileUtil::parseDbType(par.db1.c_str());
     if ((DBReader<DBKeyType>::getExtendedDbtype(dbType) & Parameters::DBTYPE_EXTENDED_LINFINITY) == 0) {
-        Debug(Debug::ERROR) << "lin8clust clusters --createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << " databases only. "
+        Debug(Debug::ERROR) << "lin8clust clusters linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ") only. "
                             << "Use createdb --createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << " or easy-lin8clust.\n";
         EXIT(EXIT_FAILURE);
     }
-    // align2clust leaves out the singletons of a subset with representative bits, so lin8clust takes whole databases only
+    // align2clust leaves out the singletons of subsets
     if (FileUtil::fileExists((par.db1 + ".bits.0").c_str())) {
-        Debug(Debug::ERROR) << "lin8clust clusters whole --createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << " databases, not subsets such as clusthashfast or createsubdb output\n";
+        Debug(Debug::ERROR) << "lin8clust clusters whole linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << "), not subsets such as clusthashfast or createsubdb output\n";
         EXIT(EXIT_FAILURE);
     }
 
-    const bool nonSymetric = (par.covMode == Parameters::COV_MODE_TARGET || par.covMode == Parameters::COV_MODE_QUERY);
-    if (par.PARAM_CLUSTER_MODE.wasSet == false) {
-        if (nonSymetric) {
-            par.clusteringMode = Parameters::GREEDY_MEM;
-        } else {
-            par.clusteringMode = Parameters::SET_COVER;
-        }
-        std::string cluMode = (par.clusteringMode == Parameters::GREEDY_MEM) ? "GREEDY MEM" : "SET COVER";
-        Debug(Debug::INFO) << "Set cluster mode " << cluMode << ".\n";
+    setLin8clustAutomagicParameters(par);
+    if (par.clusteringMode != Parameters::SET_COVER && par.clusteringMode != Parameters::GREEDY && par.clusteringMode != Parameters::GREEDY_MEM) {
+        Debug(Debug::ERROR) << "align2clust supports only --cluster-mode " << Parameters::SET_COVER << ", " << Parameters::GREEDY << " and " << Parameters::GREEDY_MEM
+                            << " for linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";
+        EXIT(EXIT_FAILURE);
     }
-    if (par.PARAM_ALPH_SIZE.wasSet == false) {
-        par.alphabetSize = MultiParam<NuclAA<int>>(NuclAA<int>(Parameters::CLUST_LINEAR_DEFAULT_ALPH_SIZE, 5));
-    }
-    par.includeCountTable = false;
-    par.countTableIteration = 0;
-    if (par.PARAM_INCLUDE_ADJACENCY.wasSet == false && par.PARAM_NUM_ADJACENCY.wasSet == false) {
-        par.adjIteration = nonSymetric ? Parameters::CLUST_LINEAR_DEFAULT_NUM_ADJACENCY
-                                       : Parameters::CLUST_LINEAR_SYMMETRIC_NUM_ADJACENCY;
-    }
+    par.printParameters(command.cmd, argc, argv, *command.params);
 
     CommandCaller cmd;
+    cmd.addVariable("MERGECLU_PAR", par.createParameterString(par.mergeclusters).c_str());
     cmd.addVariable("REMOVE_TMP", par.removeTmpFiles ? "TRUE" : NULL);
     cmd.addVariable("RUNNER", par.nodeRunner.c_str());
     cmd.addVariable("CLUSTHASH", par.clustHash ? "TRUE" : NULL);
     cmd.addVariable("KMERMATCHER_PAR", par.createParameterString(par.kmermatcher).c_str());
     cmd.addVariable("ALIGN2CLUST_PAR", par.createParameterString(par.align2clust).c_str());
-    cmd.addVariable("MERGECLU_PAR", par.createParameterString(par.mergeclusters).c_str());
     cmd.addVariable("VERBOSITY", par.createParameterString(par.onlyverbosity).c_str());
     cmd.addVariable("LINCLUST_ITERATIONS", SSTR(par.linclustIterations).c_str());
-    // the second iteration matches the representatives with spaced k-mers, a tenth as many per sequence (see linclust)
     if (par.linclustIterations > 1) {
-        par.spacedKmer = true;
-        par.kmersPerSequenceScale = 0.1;
+        if (par.PARAM_SPACED_KMER_MODE.wasSet == false) {
+            par.spacedKmer = true;
+        }
+        par.kmersPerSequenceScale.values.first += 0.1f;
+        par.kmersPerSequenceScale.values.second += 0.1f;
+        if (par.seqIdThr <= 0.5f && par.PARAM_KMER_SCORE_MODE.wasSet == false) {
+            par.kmerScoreMode = 1;
+        }
+        if (par.seqIdThr <= 0.5f && par.PARAM_SEED_MEMBER_PER_REP.wasSet == false) {
+            par.seedMemberPerRep = (par.seqIdThr < 0.5f) ? 4 : 3;
+        }
+        par.subDbMode = Parameters::SUBDB_MODE_SOFT;
+        cmd.addVariable("CREATESUBDB_PAR", par.createParameterString(par.createsubdb).c_str());
         cmd.addVariable("KMERMATCHER_PAR2", par.createParameterString(par.kmermatcher).c_str());
     }
 

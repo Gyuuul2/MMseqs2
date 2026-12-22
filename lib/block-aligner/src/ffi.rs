@@ -247,6 +247,12 @@ pub unsafe extern fn block_free_cigar(cigar: *mut Cigar) {
     drop(Box::from_raw(cigar));
 }
 
+/// Most bytes the trace and CIGAR string of an alignment of these lengths can use.
+#[no_mangle]
+pub unsafe extern fn block_trace_bytes(query_len: usize, reference_len: usize, max_size: usize) -> usize {
+    Trace::max_bytes(query_len, reference_len, max_size) + (query_len + reference_len + 5) * std::mem::size_of::<OpLen>()
+}
+
 
 // PaddedBytes
 

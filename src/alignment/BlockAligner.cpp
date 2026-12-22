@@ -5,6 +5,7 @@
 #include "SubstitutionMatrix.h"
 #include "EvalueComputation.h"
 #include "DistanceCalculator.h"
+#include "SwipeAligner.h"
 #include "simd.h"
 
 #define MAX_SIZE 4096 //change
@@ -12,7 +13,7 @@
 
 #include <algorithm>
 
-// computeBestDiagonal: one lane per diagonal, 8-bit first, a group reruns in 16 bits if a lane may have saturated; the group width is the same on every ISA
+// computeBestDiagonal: one lane per diagonal, same group width on every ISA
 static const int DIAG_GROUP = 6 * 2 * SSE_VECSIZE_INT;
 static const int DIAG_MAX_STEP = 8;
 static const int DIAG_MIN_SCORE = -2;
@@ -21,30 +22,23 @@ static const int DIAG_WORD_SATURATED = 32767 + DIAG_MIN_SCORE * DIAG_MAX_STEP;
 
 BlockAligner::BlockAligner(
     int dbtype,
-    size_t maxSequenceLength,
-    BaseMatrix *m, SubstitutionMatrix::FastMatrix* fastMatrix, EvalueComputation * evaluer,
-    bool compBiasCorrection, float compBiasCorrectionScale,
-    int8_t gapOpen, int8_t gapExtend
+    BaseMatrix *m, SubstitutionMatrix::FastMatrix* fastMatrix, const SwipeAligner::BiasTable* compBiasTable, EvalueComputation * evaluer,
+    bool compBiasCorrection,
+    int8_t gapOpen, int8_t gapExtend, size_t memoryLimit, int threads
 ) : 
-    maxSequenceLength(maxSequenceLength),
+    memoryLimit(memoryLimit),
+    threadMemory(memoryLimit / threads),
     gaps({gapOpen, gapExtend}),
     compBiasCorrection(compBiasCorrection),
-    compBiasCorrectionScale(compBiasCorrectionScale),
     dbtype(dbtype),
     subMat((SubstitutionMatrix*) m),
     fastMatrix(fastMatrix),
-    evaluer(evaluer) {
+    evaluer(evaluer),
+    compBiasTable(compBiasTable) {
     range={MIN_SIZE, MAX_SIZE};
-    query = block_new_padded_aa(maxSequenceLength, range.max);
-    queryBias = block_new_pos_bias(maxSequenceLength, range.max);
-    queryRevNumSeq = new int8_t[maxSequenceLength];
-    memset(queryRevNumSeq, 0, maxSequenceLength * sizeof(int8_t));
-    targetRevNumSeq = new int8_t[maxSequenceLength];
     
     if (Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_HMM_PROFILE) == false) {
         querySeqType = Parameters::DBTYPE_AMINO_ACIDS;
-        target = block_new_padded_aa(maxSequenceLength, range.max);
-        targetBias = block_new_pos_bias(maxSequenceLength, range.max);
         matrix = block_new_simple_aamatrix(1, -1);
         for (int aa1 = 0; aa1 < subMat->alphabetSize; aa1++) {
 			for (int aa2 = 0; aa2 < subMat->alphabetSize; aa2++) {
@@ -57,20 +51,9 @@ BlockAligner::BlockAligner(
         Debug(Debug::ERROR) << "blockaligner for profile is not supported yet. \n";
         EXIT(EXIT_FAILURE);
     }
-    blockTrace = block_new_aa_trace_xdrop(maxSequenceLength, maxSequenceLength, range.max);
-    blockNoTrace = block_new_aa_xdrop(maxSequenceLength, maxSequenceLength, range.max);
-    cigar = block_new_cigar(maxSequenceLength, maxSequenceLength);
-    queryCompBias = new int16_t[maxSequenceLength];
-    targetCompBias = new int16_t[maxSequenceLength];
-    queryCompBiasRev = new int16_t[maxSequenceLength];
-    // read as positional bias even when compBiasCorrection never fills them, so zero them
-    memset(queryCompBias, 0, maxSequenceLength * sizeof(int16_t));
-    memset(queryCompBiasRev, 0, maxSequenceLength * sizeof(int16_t));
-    memset(targetCompBias, 0, maxSequenceLength * sizeof(int16_t));
-    tmpCompBias   = new float[maxSequenceLength];
-    diagProfileStride = maxSequenceLength + 4 * DIAG_GROUP;
-    diagProfileWord = new int16_t[subMat->alphabetSize * diagProfileStride];
-    diagProfileByte = new int8_t[subMat->alphabetSize * diagProfileStride];
+    blockTrace = block_new_aa_trace_xdrop(0, 0, range.max);
+    blockNoTrace = block_new_aa_xdrop(0, 0, range.max);
+    cigar = block_new_cigar(0, 0);
     diagSubMatrix = new int8_t[subMat->alphabetSize * subMat->alphabetSize];
     for (int a = 0; a < subMat->alphabetSize; a++) {
         for (int b = 0; b < subMat->alphabetSize; b++) {
@@ -79,56 +62,132 @@ BlockAligner::BlockAligner(
     }
     isDiagProfileStale = true;
     isDiagWordProfileStale = true;
+    allocQuery(0);
+    allocTarget(0);
 }
 
 BlockAligner::~BlockAligner() {
     block_free_cigar(cigar);
     block_free_aa_trace_xdrop(blockTrace);
     block_free_aa_xdrop(blockNoTrace);
-    block_free_padded_aa(query);
-    block_free_pos_bias(queryBias);
-    if (Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_HMM_PROFILE) == false) {
-        block_free_padded_aa(target);
-        block_free_pos_bias(targetBias);
-        block_free_aamatrix(matrix);
-    }
-    delete[] queryCompBias;
-    delete[] targetCompBias;
-    delete[] tmpCompBias;
-    delete[] queryRevNumSeq;
-    delete[] targetRevNumSeq;
-    delete[] queryCompBiasRev;
-    delete[] diagProfileWord;
-    delete[] diagProfileByte;
+    freeQuery();
+    freeTarget();
+    block_free_aamatrix(matrix);
     delete[] diagSubMatrix;
 }
 
-void BlockAligner::initQuery(Sequence* query){
-    currentQuery = query;
-    querySeq = query->getSeqData();
-    queryNumSeq = query->numSequence;
-    queryLength = query->L;
-    isDiagProfileStale = true;
-    // the alignments only read the first queryLength positions of these buffers
-    std::reverse_copy(queryNumSeq, queryNumSeq + queryLength, queryRevNumSeq);
-    if (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS)&& compBiasCorrection){
-        SubstitutionMatrix::calcLocalAaBiasCorrection(subMat, queryNumSeq, queryLength, tmpCompBias, compBiasCorrectionScale);
-        for (int i =0; i < queryLength; i++) { 
-            queryCompBias[i] = (int16_t) ((tmpCompBias[i] < 0.0) ? tmpCompBias[i] - 0.5 : tmpCompBias[i] + 0.5);
-		}
-    } else {
-        memset(queryCompBias, 0, queryLength * sizeof(int16_t));
+void BlockAligner::allocQuery(size_t length) {
+    queryCapacity = length;
+    compBiasQuery = NULL;
+    query = block_new_padded_aa(length, range.max);
+    queryBias = block_new_pos_bias(length, range.max);
+    queryRevNumSeq = new int8_t[length]();
+    // read as positional bias even when compBiasCorrection never fills them, so zero them
+    queryCompBias = new int16_t[length]();
+    queryCompBiasRev = new int16_t[length]();
+    diagProfileWord = new int16_t[subMat->alphabetSize * (length + 4 * DIAG_GROUP)];
+    diagProfileByte = new int8_t[subMat->alphabetSize * (length + 4 * DIAG_GROUP)];
+}
+
+void BlockAligner::freeQuery() {
+    block_free_padded_aa(query);
+    block_free_pos_bias(queryBias);
+    delete[] queryRevNumSeq;
+    delete[] queryCompBias;
+    delete[] queryCompBiasRev;
+    delete[] diagProfileWord;
+    delete[] diagProfileByte;
+}
+
+// 8 bytes and 3 profile bytes per letter for each query residue
+void BlockAligner::resizeQuery(size_t length) {
+    if (length <= queryCapacity && (length == queryCapacity || queryCapacity * (8 + 3 * subMat->alphabetSize) <= threadMemory)) {
+        return;
     }
+    freeQuery();
+    allocQuery(length);
+}
+
+void BlockAligner::allocTarget(size_t length) {
+    targetCapacity = length;
+    target = block_new_padded_aa(length, range.max);
+    targetBias = block_new_pos_bias(length, range.max);
+    targetRevNumSeq = new int8_t[length];
+    targetCompBias = new int16_t[length]();
+}
+
+void BlockAligner::freeTarget() {
+    block_free_padded_aa(target);
+    block_free_pos_bias(targetBias);
+    delete[] targetRevNumSeq;
+    delete[] targetCompBias;
+}
+
+// 6 target bytes per target residue
+size_t BlockAligner::reservePair(Sequence* currentTarget) {
+    size_t bytes = static_cast<size_t>(currentTarget->L) * 6 + block_trace_bytes(queryLength, currentTarget->L, range.max);
+    if (bytes > threadMemory) {
+        Util::reserveMemory(bytes, memoryLimit);
+    } else {
+        bytes = 0;
+    }
+    if (static_cast<size_t>(currentTarget->L) > targetCapacity) {
+        freeTarget();
+        allocTarget(currentTarget->L);
+    }
+    return bytes;
+}
+
+void BlockAligner::releasePair(size_t bytes) {
+    if (bytes == 0) {
+        return;
+    }
+    freeTarget();
+    allocTarget(0);
+    block_free_cigar(cigar);
+    block_free_aa_trace_xdrop(blockTrace);
+    blockTrace = block_new_aa_trace_xdrop(0, 0, range.max);
+    cigar = block_new_cigar(0, 0);
+    Util::releaseMemory(bytes);
+}
+
+void BlockAligner::initQuery(Sequence* query){
+    setQuery(query);
+    computeQueryCompBias();
+    // only the first queryLength positions are read
+    std::reverse_copy(queryNumSeq, queryNumSeq + queryLength, queryRevNumSeq);
     std::reverse_copy(queryCompBias, queryCompBias + queryLength, queryCompBiasRev);
 }
 
-// the ungapped alignment only reads the query, so it can skip the reverse and composition bias of initQuery
+// initQuery without the reverse copies, enough for ungappedAlign
 void BlockAligner::setQuery(Sequence* query){
+    resizeQuery(query->L);
     currentQuery = query;
     querySeq = query->getSeqData();
     queryNumSeq = query->numSequence;
     queryLength = query->L;
     isDiagProfileStale = true;
+}
+
+const int16_t* BlockAligner::getQueryCompBias(){
+    computeQueryCompBias();
+    return queryCompBias;
+}
+
+// reuse the bias while the same query is set again
+void BlockAligner::computeQueryCompBias(){
+    if (compBiasQuery == currentQuery && compBiasQueryKey == currentQuery->getDbKey() && compBiasQueryLength == queryLength) {
+        return;
+    }
+    compBiasQuery = currentQuery;
+    compBiasQueryKey = currentQuery->getDbKey();
+    compBiasQueryLength = queryLength;
+    if (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS)&& compBiasCorrection){
+        SwipeAligner::computeQueryBias(subMat, currentQuery, true, *compBiasTable, tmpCompBias);
+        std::copy(tmpCompBias.begin(), tmpCompBias.end(), queryCompBias);
+    } else {
+        memset(queryCompBias, 0, queryLength * sizeof(int16_t));
+    }
 }
 
 // note: traceback cigar string will be reversed, but UngappedAln_res will contain correct start and end positions
@@ -264,7 +323,6 @@ BlockAligner::UngappedAln_res BlockAligner::hammingDistance(
     );
 }
 
-
 template <typename T, int VectorCount = (DIAG_GROUP + VECSIZE_INT * 4 / sizeof(T) - 1) / (VECSIZE_INT * 4 / sizeof(T))>
 static void computeDiagonalMaxScores(const T* queryProfile, const unsigned char* dbSequence, size_t profileStride, int j, int dbEnd, T* maxScores) {
     const int vectorSize = VECSIZE_INT * 4 / sizeof(T);
@@ -277,7 +335,7 @@ static void computeDiagonalMaxScores(const T* queryProfile, const unsigned char*
         for (int k = 0; k < DIAG_MAX_STEP; k++) {
             const T* profileRow = queryProfile + dbSequence[j + k] * profileStride + j + k;
             for (int c = 0; c < vectorCount; c++) {
-                const simd_int vP = simdi_loadu((const simd_int*) (profileRow + c * vectorSize));
+                simd_int vP = simdi_loadu((const simd_int*) (profileRow + c * vectorSize));
                 vScore[c] = (sizeof(T) == 1) ? simdi8_adds(vScore[c], vP) : simdi16_adds(vScore[c], vP);
             }
         }
@@ -288,7 +346,7 @@ static void computeDiagonalMaxScores(const T* queryProfile, const unsigned char*
     for (; j < dbEnd; j++) {
         const T* profileRow = queryProfile + dbSequence[j] * profileStride + j;
         for (int c = 0; c < vectorCount; c++) {
-            const simd_int vP = simdi_loadu((const simd_int*) (profileRow + c * vectorSize));
+            simd_int vP = simdi_loadu((const simd_int*) (profileRow + c * vectorSize));
             vScore[c] = (sizeof(T) == 1) ? simdi8_adds(vScore[c], vP) : simdi16_adds(vScore[c], vP);
             vMaxScore[c] = (sizeof(T) == 1) ? simdi8_max(vMaxScore[c], vScore[c]) : simdi16_max(vMaxScore[c], vScore[c]);
         }
@@ -311,8 +369,8 @@ static void computeDiagonalMaxScoresTwoGroups(const int8_t* queryProfile, const 
     for (int lane = 0; lane < vectorSize; lane++) {
         secondGroupBytes[lane] = (lane >= DIAG_GROUP % vectorSize) ? -1 : 0;
     }
-    const simd_int secondGroupMask = simdi_loadu(reinterpret_cast<const simd_int *>(secondGroupBytes));
-    const int lastBlockEndSecond = j + std::max(0, dbEndSecond - j) / DIAG_MAX_STEP * DIAG_MAX_STEP;
+    simd_int secondGroupMask = simdi_loadu((const simd_int*) secondGroupBytes);
+    int lastBlockEndSecond = j + std::max(0, dbEndSecond - j) / DIAG_MAX_STEP * DIAG_MAX_STEP;
     for (; j + DIAG_MAX_STEP <= lastBlockEndSecond; j += DIAG_MAX_STEP) {
         for (int k = 0; k < DIAG_MAX_STEP; k++) {
             const int8_t* profileRow = queryProfile + dbSequence[j + k] * profileStride + j + k;
@@ -334,7 +392,7 @@ static void computeDiagonalMaxScoresTwoGroups(const int8_t* queryProfile, const 
                 if ((c + 1) * vectorSize <= DIAG_GROUP) {
                     continue;
                 }
-                const simd_int candidate = simdi8_max(vMaxScore[c], vScore[c]);
+                simd_int candidate = simdi8_max(vMaxScore[c], vScore[c]);
                 vMaxScore[c] = (c * vectorSize < DIAG_GROUP)
                     ? simdi8_blend(vMaxScore[c], candidate, secondGroupMask)
                     : candidate;
@@ -360,7 +418,7 @@ unsigned short BlockAligner::computeBestDiagonal(Sequence* currentTarget, int mi
     if (isDiagProfileStale) {
         // locals, since the int8_t stores may alias the members
         const unsigned char* querySeq = queryNumSeq;
-        const int queryLen = queryLength;
+        int queryLen = queryLength;
         diagProfileStride = queryLen + 4 * DIAG_GROUP;
         for (int a = 0; a < subMat->alphabetSize; a++) {
             const int8_t* subScores = diagSubMatrix + a * subMat->alphabetSize;
@@ -375,30 +433,42 @@ unsigned short BlockAligner::computeBestDiagonal(Sequence* currentTarget, int mi
         isDiagWordProfileStale = true;
     }
     const unsigned char* dbSequence = currentTarget->numSequence;
-    const int dbLength = currentTarget->L;
-    const int endDiag = std::min(maxDiag + 1, queryLength);
+    int dbLength = currentTarget->L;
+    int endDiag = std::min(maxDiag + 1, queryLength);
     int64_t maxScore = -1;
     int maxDiagonal = 0;
     int8_t maxScoresByte[2 * DIAG_GROUP + VECSIZE_INT * 4];
     int16_t maxScoresWord[DIAG_GROUP + VECSIZE_INT * 2];
     for (int d0 = std::max(minDiag, -(dbLength - 1)); d0 < endDiag;) {
-        // profileRow[j + lane] subScores query position d0 + j + lane against dbSequence[j]
-        const int dbStart = std::max(0, -(d0 + DIAG_GROUP - 1));
-        const int dbEnd = std::min(dbLength, queryLength - d0);
-        const int dbStartSecond = std::max(0, -(d0 + 2 * DIAG_GROUP - 1));
-        const bool twoGroups = (d0 + DIAG_GROUP < endDiag) && ((dbStart - dbStartSecond) % DIAG_MAX_STEP == 0);
+        // lane k scores query position d0 + j + k against dbSequence[j]
+        int dbStart = std::max(0, -(d0 + DIAG_GROUP - 1));
+        int dbEnd = std::min(dbLength, queryLength - d0);
+        int dbStartSecond = std::max(0, -(d0 + 2 * DIAG_GROUP - 1));
+        bool twoGroups = (d0 + DIAG_GROUP < endDiag) && ((dbStart - dbStartSecond) % DIAG_MAX_STEP == 0);
         if (twoGroups) {
-            const int dbEndSecond = std::min(dbLength, queryLength - d0 - DIAG_GROUP);
+            int dbEndSecond = std::min(dbLength, queryLength - d0 - DIAG_GROUP);
             computeDiagonalMaxScoresTwoGroups(diagProfileByte + 2 * DIAG_GROUP + d0, dbSequence, diagProfileStride, dbStartSecond, dbEndSecond, dbEnd, maxScoresByte);
         } else {
             computeDiagonalMaxScores<int8_t>(diagProfileByte + 2 * DIAG_GROUP + d0, dbSequence, diagProfileStride, dbStart, dbEnd, maxScoresByte);
         }
         for (int group = 0; group < (twoGroups ? 2 : 1); group++, d0 += DIAG_GROUP) {
             const int8_t* groupMaxScores = maxScoresByte + group * DIAG_GROUP;
-            const int diagonalCount = std::min(DIAG_GROUP, endDiag - d0);
-            const int groupDbBegin = std::max(0, -(d0 + DIAG_GROUP - 1));
-            const int groupDbEnd = std::min(dbLength, queryLength - d0);
-            // a lane below DIAG_BYTE_SATURATED never saturated, so only the 16 bit vectors of the saturated lanes rerun
+            int diagonalCount = std::min(DIAG_GROUP, endDiag - d0);
+            int groupDbBegin = std::max(0, -(d0 + DIAG_GROUP - 1));
+            int groupDbEnd = std::min(dbLength, queryLength - d0);
+            int8_t groupMaxScore = -128;
+            for (int k = 0; k < diagonalCount; k++) {
+                groupMaxScore = std::max(groupMaxScore, groupMaxScores[k]);
+            }
+            // no lane saturated, the first maximum is the best
+            if (groupMaxScore < DIAG_BYTE_SATURATED) {
+                if (groupMaxScore + 128 > maxScore) {
+                    maxScore = groupMaxScore + 128;
+                    maxDiagonal = d0 + (std::find(groupMaxScores, groupMaxScores + diagonalCount, groupMaxScore) - groupMaxScores);
+                }
+                continue;
+            }
+            // rerun the saturated vectors in 16 bit, at once if several
             const int wordLanes = VECSIZE_INT * 2;
             unsigned int saturatedVectors = 0;
             for (int k = 0; k < diagonalCount; k++) {
@@ -407,31 +477,32 @@ unsigned short BlockAligner::computeBestDiagonal(Sequence* currentTarget, int mi
                     saturatedVectors |= 1u << (k / wordLanes);
                 }
             }
-            const bool saturated = (saturatedVectors != 0);
-            if (saturated) {
-                if (isDiagWordProfileStale) {
-                    std::copy(diagProfileByte, diagProfileByte + subMat->alphabetSize * diagProfileStride, diagProfileWord);
-                    isDiagWordProfileStale = false;
-                }
-                for (int c = 0; (saturatedVectors >> c) != 0; c++) {
-                    if ((saturatedVectors >> c) & 1) {
-                        computeDiagonalMaxScores<int16_t, 1>(diagProfileWord + 2 * DIAG_GROUP + d0 + c * wordLanes, dbSequence, diagProfileStride,
-                                                  groupDbBegin, groupDbEnd, maxScoresWord + c * wordLanes);
-                    }
+            if (isDiagWordProfileStale) {
+                std::copy(diagProfileByte, diagProfileByte + subMat->alphabetSize * diagProfileStride, diagProfileWord);
+                isDiagWordProfileStale = false;
+            }
+            if ((saturatedVectors & (saturatedVectors - 1)) != 0) {
+                computeDiagonalMaxScores<int16_t>(diagProfileWord + 2 * DIAG_GROUP + d0, dbSequence, diagProfileStride, groupDbBegin, groupDbEnd, maxScoresWord);
+                saturatedVectors = 0;
+            }
+            for (int c = 0; (saturatedVectors >> c) != 0; c++) {
+                if ((saturatedVectors >> c) & 1) {
+                    computeDiagonalMaxScores<int16_t, 1>(diagProfileWord + 2 * DIAG_GROUP + d0 + c * wordLanes, dbSequence, diagProfileStride,
+                                              groupDbBegin, groupDbEnd, maxScoresWord + c * wordLanes);
                 }
             }
             for (int k = 0; k < diagonalCount; k++) {
                 int64_t score = static_cast<int>(maxScoresWord[k]) + 32768;
-                if (saturated && maxScoresWord[k] >= DIAG_WORD_SATURATED) {
-                    const int tailBegin = groupDbBegin + (groupDbEnd - groupDbBegin) / DIAG_MAX_STEP * DIAG_MAX_STEP;
+                if (maxScoresWord[k] >= DIAG_WORD_SATURATED) {
+                    int tailBegin = groupDbBegin + (groupDbEnd - groupDbBegin) / DIAG_MAX_STEP * DIAG_MAX_STEP;
                     int64_t wideScore = 0;
                     score = 0;
                     for (int j = groupDbBegin; j < groupDbEnd; j++) {
-                        const int queryPosition = d0 + k + j;
-                        const int residueScore = (queryPosition < 0 || queryPosition >= queryLength)
+                        int queryPosition = d0 + k + j;
+                        int residueScore = (queryPosition < 0 || queryPosition >= queryLength)
                             ? DIAG_MIN_SCORE
                             : diagSubMatrix[dbSequence[j] * subMat->alphabetSize + queryNumSeq[queryPosition]];
-                        wideScore = std::max<int64_t>(0, wideScore + residueScore);
+                        wideScore = std::max((int64_t) 0, wideScore + residueScore);
                         if ((j - groupDbBegin + 1) % DIAG_MAX_STEP == 0 || j >= tailBegin) {
                             score = std::max(score, wideScore);
                         }
@@ -451,9 +522,11 @@ BlockAligner::UngappedAln_res BlockAligner::ungappedAlign(
     Sequence* target, const unsigned short diagonal)
 {
     const char* targetSeq = target->getSeqData();
+    computeQueryCompBias();
     DistanceCalculator::LocalAlignment alignment = DistanceCalculator::computeUngappedAlignment(
                                                         querySeq, queryLength, targetSeq, target->L,
-                                                        diagonal, fastMatrix->matrix, Parameters::RESCORE_MODE_ALIGNMENT
+                                                        diagonal, fastMatrix->matrix, Parameters::RESCORE_MODE_ALIGNMENT,
+                                                        compBiasCorrection ? queryCompBias : NULL
                                                     );
     unsigned int distanceToDiagonal = alignment.distToDiagonal;
     int ungappedDiagonal = alignment.diagonal;
@@ -507,9 +580,11 @@ BlockAligner::align(
     float covThr,
     int covMode
 ) {
+    size_t pairBytes = reservePair(currentTarget);
     s_align local_aln = gappedLocalAlign(currentTarget, qIdx, tIdx, cigar, xdrop, covThr, covMode);
     // gappedLocalAlign returns before writing the CIGAR when it fails, so do not walk a stale one
     if (local_aln.evalue < 0) {
+        releasePair(pairBytes);
         return local_aln;
     }
 
@@ -543,6 +618,7 @@ BlockAligner::align(
         }
     }
 
+    releasePair(pairBytes);
     std::reverse(backtrace.begin(), backtrace.end());
     local_aln.qStartPos1 = (local_aln.qEndPos1+1) - queryPos;
 	local_aln.dbStartPos1 = (local_aln.dbEndPos1+1) - targetPos;
@@ -674,9 +750,11 @@ BlockAligner::bandedalignForward(
     int xdrop
 ) {
     //forward
+    size_t pairBytes = reservePair(currentTarget);
     s_align local_aln = gappedLocalAlignForward(currentTarget, qIdx, tIdx, cigar, xdrop);
     // Forward failed: the CIGAR was not (re)written, so do not walk it (it would be stale).
     if (local_aln.evalue < 0) {
+        releasePair(pairBytes);
         return local_aln;
     }
 
@@ -709,6 +787,7 @@ BlockAligner::bandedalignForward(
             backtrace.append(o.len,'D');
         }
     }
+    releasePair(pairBytes);
 
     local_aln.qEndPos1 = qIdx + queryPos -1;
     local_aln.dbEndPos1 = tIdx + targetPos -1;
@@ -731,9 +810,11 @@ BlockAligner::bandedalignBackward(
     int xdrop
 ) {
     //Backward
+    size_t pairBytes = reservePair(currentTarget);
     s_align local_aln = gappedLocalAlignBackward(currentTarget, qIdx, tIdx, cigar, xdrop);
     // Backward failed: the CIGAR was not (re)written, so do not walk it (it would be stale).
     if (local_aln.evalue < 0) {
+        releasePair(pairBytes);
         return local_aln;
     }
 
@@ -766,6 +847,7 @@ BlockAligner::bandedalignBackward(
             backtrace.append(o.len,'D');
         }
     }
+    releasePair(pairBytes);
 
     std::reverse(backtrace.begin(), backtrace.end());
     

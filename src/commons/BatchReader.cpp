@@ -5,8 +5,11 @@
 #include "Util.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cerrno>
 #include <cstdlib>
+#include <ctime>
+#include <unistd.h>
 
 #ifdef __linux__
 #include <sys/stat.h>
@@ -64,39 +67,15 @@ StorageKind getStorageKind(int fd) {
 const char *getStorageName(StorageKind storage) {
     switch (storage) {
         case STORAGE_LOCAL_FLASH: return "local flash";
-        case STORAGE_LOCAL_DISK: return "local disk";
+        case STORAGE_LOCAL_DISK: return "a local disk";
         case STORAGE_MEMORY: return "memory";
-        case STORAGE_PARALLEL_FS: return "parallel file system";
+        case STORAGE_PARALLEL_FS: return "a parallel file system";
         case STORAGE_NFS: return "NFS";
         default: return "unknown storage";
     }
 }
 
-IoMode getIoMode() {
-    const char *mode = getenv("MMSEQS_IO_MODE");
-    if (mode == NULL || strcmp(mode, "auto") == 0) {
-        return IO_MODE_AUTO;
-    }
-    if (strcmp(mode, "buffered") == 0) {
-        return IO_MODE_BUFFERED;
-    }
-    if (strcmp(mode, "direct") == 0) {
-        return IO_MODE_DIRECT;
-    }
-    Debug(Debug::ERROR) << "MMSEQS_IO_MODE must be auto, buffered or direct, not " << mode << "\n";
-    EXIT(EXIT_FAILURE);
-}
-
 static int getStorageMaxInflightRequests(StorageKind storage, int maxIoThreads) {
-    const char *concurrency = getenv("MMSEQS_IO_CONCURRENCY");
-    if (concurrency != NULL) {
-        int value = atoi(concurrency);
-        if (value < 1) {
-            Debug(Debug::ERROR) << "MMSEQS_IO_CONCURRENCY must be a positive number, not " << concurrency << "\n";
-            EXIT(EXIT_FAILURE);
-        }
-        return value;
-    }
     switch (storage) {
         case STORAGE_PARALLEL_FS: return 128;
         case STORAGE_NFS: return 16;
@@ -114,6 +93,8 @@ BatchReader::BatchReader(int maxIoThreads, int fdToDetectStorage) : nextSplitRea
     isRingWorkerCountLimited = false;
     inflightReadRequestCount = 0;
     inflightReadLimit = MIN_RING_DEPTH;
+    failedReadError = 0;
+    failedReadFileName = NULL;
     io_uring_params params;
     memset(&params, 0, sizeof(params));
     int fd = syscall(__NR_io_uring_setup, MAX_RING_DEPTH, &params);
@@ -244,6 +225,24 @@ void BatchReader::startRead(const std::vector<ReadRequest> &requests, bool calli
     }
 }
 
+static bool preadRequest(const BatchReader::ReadRequest &request, size_t pageSize, int &error) {
+    for (size_t done = 0; done < request.minSize;) {
+        ssize_t count = pread(request.fd, request.destination + done, request.size - done, request.fileOffset + done);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count < static_cast<ssize_t>(std::min(pageSize, request.minSize - done))) {
+            error = (count < 0) ? errno : -1;
+            return false;
+        }
+        done += count;
+        if (done < request.minSize) {
+            done -= done % pageSize;
+        }
+    }
+    return true;
+}
+
 void BatchReader::readWithPread() {
     size_t pageSize = Util::getPageSize();
     while (__atomic_load_n(&readError, __ATOMIC_RELAXED) == 0) {
@@ -252,46 +251,72 @@ void BatchReader::readWithPread() {
             return;
         }
         const ReadRequest &request = splitReadRequests[i];
-        for (size_t done = 0; done < request.minSize;) {
-            ssize_t count = pread(request.fd, request.destination + done, request.size - done, request.fileOffset + done);
-            if (count < 0 && errno == EINTR) {
-                continue;
+        int error = 0;
+        if (preadRequest(request, pageSize, error) == false && retryRead(request, error) == false) {
+            if (__sync_bool_compare_and_swap(&readError, 0, error)) {
+                readErrorFileName = request.fileName;
             }
-            if (count < static_cast<ssize_t>(std::min(pageSize, request.minSize - done))) {
-                if (__sync_bool_compare_and_swap(&readError, 0, count < 0 ? errno : -1)) {
-                    readErrorFileName = request.fileName;
-                }
-                return;
-            }
-            done += count;
-            if (done < request.minSize) {
-                done -= done % pageSize;
-            }
+            return;
         }
     }
+}
+
+bool BatchReader::retryRead(const ReadRequest &request, int &error) {
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    while (__atomic_load_n(&readError, __ATOMIC_RELAXED) == 0
+           && FileUtil::waitBeforeReadRetry(request.fd, request.fileName, error, (error > 0) ? strerror(error) : "unexpected end of file", failedSince, attempts)) {
+        if (preadRequest(request, Util::getPageSize(), error)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 #ifdef HAVE_IO_URING
 void BatchReader::readWithRing(bool waitForAll) {
     size_t pageSize = Util::getPageSize();
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    size_t retriedReadRequestEnd = 0;
+    size_t retriedReadRequestCount = 0;
     do {
+        // retry the failed reads together once the ring is empty, ahead of the other reads
+        if (readError == 0 && inflightReadRequestCount == 0 && failedReadRequests.empty() == false) {
+            if (FileUtil::waitBeforeRetry(failedReadFileName, (failedReadError > 0) ? strerror(failedReadError) : "unexpected end of file", failedSince, attempts) == false) {
+                readError = failedReadError;
+                readErrorFileName = failedReadFileName;
+            } else if (attempts > 1 && FileUtil::isTransientError(failedReadError)) {
+                for (size_t i = 0; i < failedReadRequests.size(); i++) {
+                    if (i == 0 || failedReadRequests[i].fd != failedReadRequests[i - 1].fd) {
+                        FileUtil::reopenFile(failedReadRequests[i].fd, failedReadRequests[i].fileName);
+                    }
+                }
+            }
+            splitReadRequests.insert(splitReadRequests.begin() + nextSplitReadRequest, failedReadRequests.begin(), failedReadRequests.end());
+            retriedReadRequestEnd = std::max(retriedReadRequestEnd, nextSplitReadRequest) + failedReadRequests.size();
+            retriedReadRequestCount = retriedReadRequestEnd - nextSplitReadRequest;
+            failedReadRequests.clear();
+        }
         unsigned int tail = *sqTail;
-        for (; readError == 0 && nextSplitReadRequest < splitReadRequests.size() && inflightReadRequestCount < inflightReadLimit; nextSplitReadRequest++, inflightReadRequestCount++, tail++) {
+        for (; readError == 0 && failedReadRequests.empty() && nextSplitReadRequest < splitReadRequests.size() && inflightReadRequestCount < inflightReadLimit; nextSplitReadRequest++, inflightReadRequestCount++, tail++) {
             io_uring_sqe &sqe = sqes[tail & sqMask];
             memset(&sqe, 0, sizeof(sqe));
             sqe.opcode = IORING_OP_READ;
             sqe.fd = splitReadRequests[nextSplitReadRequest].fd;
             sqe.off = splitReadRequests[nextSplitReadRequest].fileOffset;
-            sqe.addr = reinterpret_cast<unsigned long>(splitReadRequests[nextSplitReadRequest].destination);
+            sqe.addr = (unsigned long) splitReadRequests[nextSplitReadRequest].destination;
             sqe.len = splitReadRequests[nextSplitReadRequest].size;
-            sqe.flags = (splitReadRequests[nextSplitReadRequest].size == MAX_READ_REQUEST_SIZE) ? IOSQE_ASYNC : 0;
+            // no inline nowait try on parallel file systems (LU-15399), reads run in the capped workers
+            sqe.flags = (storage == STORAGE_PARALLEL_FS || splitReadRequests[nextSplitReadRequest].size == MAX_READ_REQUEST_SIZE) ? IOSQE_ASYNC : 0;
             sqe.user_data = nextSplitReadRequest;
         }
         __atomic_store_n(sqTail, tail, __ATOMIC_RELEASE);
         unsigned int toSubmit = tail - __atomic_load_n(sqHead, __ATOMIC_RELAXED);
         unsigned int toWait = (waitForAll && inflightReadRequestCount > 0) ? 1 : 0;
-        if (syscall(__NR_io_uring_enter, ringFd, toSubmit, toWait, IORING_ENTER_GETEVENTS, NULL, 0) < 0 && errno != EAGAIN && errno != EINTR) {
-            Debug(Debug::ERROR) << "Cannot read with io_uring: " << strerror(errno) << "\n";
+        if (syscall(__NR_io_uring_enter, ringFd, toSubmit, toWait, IORING_ENTER_GETEVENTS, NULL, 0) < 0 && errno != EAGAIN && errno != EINTR && errno != EBUSY) {
+            int error = errno;
+            Debug(Debug::ERROR) << "Cannot read with io_uring: " << strerror(error) << "\n";
             EXIT(EXIT_FAILURE);
         }
         unsigned int head = *cqHead;
@@ -303,11 +328,24 @@ void BatchReader::readWithRing(bool waitForAll) {
                 continue;
             }
             if (cqe.res < static_cast<int>(std::min(pageSize, rest.minSize))) {
-                if (readError == 0) {
-                    readError = (cqe.res < 0) ? -cqe.res : -1;
-                    readErrorFileName = rest.fileName;
+                int error = (cqe.res < 0) ? -cqe.res : -1;
+                if (error > 0 && FileUtil::isTransientError(error) == false) {
+                    if (readError == 0) {
+                        readError = error;
+                        readErrorFileName = rest.fileName;
+                    }
+                    continue;
                 }
+                if (failedReadRequests.empty() || error > 0) {
+                    failedReadError = error;
+                    failedReadFileName = rest.fileName;
+                }
+                failedReadRequests.push_back(rest);
                 continue;
+            }
+            if (cqe.user_data < retriedReadRequestEnd && --retriedReadRequestCount == 0) {
+                failedSince = 0;
+                attempts = 0;
             }
             if (static_cast<size_t>(cqe.res) < rest.minSize) {
                 size_t done = cqe.res - cqe.res % pageSize;
@@ -319,7 +357,7 @@ void BatchReader::readWithRing(bool waitForAll) {
             }
         }
         __atomic_store_n(cqHead, head, __ATOMIC_RELEASE);
-    } while (waitForAll && (inflightReadRequestCount > 0 || (readError == 0 && nextSplitReadRequest < splitReadRequests.size())));
+    } while (waitForAll && (inflightReadRequestCount > 0 || (readError == 0 && (nextSplitReadRequest < splitReadRequests.size() || failedReadRequests.empty() == false))));
 }
 #endif
 
@@ -328,8 +366,9 @@ const size_t BatchReader::MAX_INFLIGHT_READ_SIZE;
 const size_t BatchWriter::BUFFER_SIZE;
 
 BatchWriter::BatchWriter(size_t memorySize, int maxIoThreads, int fdToDetectStorage)
-    : bufferSize(std::min(BUFFER_SIZE, std::max((size_t) 1, memorySize / 3))), currentBuffer(NULL), busyBufferCount(0), isClosing(false) {
-    // each thread has a buffer to join writes, so threads take at most half
+    : bufferSize(std::min(BUFFER_SIZE, std::max((size_t) 1, memorySize / 3))), currentBuffer(NULL), busyBufferCount(0), isClosing(false),
+      writtenBytes(0), reportSeconds(0), isReporting(false) {
+    // each thread has a join buffer, threads take at most half
     size_t threads = std::max((size_t) 1, std::min((size_t) std::min(getStorageMaxInflightRequests(getStorageKind(fdToDetectStorage), maxIoThreads), maxIoThreads), memorySize / bufferSize / 2));
     size_t bufferCount = std::max((size_t) 2, memorySize / bufferSize - std::min(memorySize / bufferSize, threads));
     memory = new(std::nothrow) char[(bufferCount + threads) * bufferSize];
@@ -371,7 +410,7 @@ void BatchWriter::write(int fd, const char *fileName, const char *data, size_t s
     for (size_t done = 0; done < size;) {
         std::unique_lock<std::mutex> lock(bufferMutex);
         while (currentBuffer == NULL && freeBuffers.empty()) {
-            freeCondition.wait(lock);
+            wait(lock);
         }
         if (currentBuffer == NULL) {
             currentBuffer = freeBuffers.back();
@@ -404,9 +443,40 @@ void BatchWriter::waitWrites() {
         currentBuffer = NULL;
         queueCopiedBuffer(buffer);
     }
-    while (busyBufferCount != 0) {
+    while (busyBufferCount != 0 || isReporting) {
+        wait(lock);
+    }
+    reportIfDue(lock, true);
+}
+
+void BatchWriter::setReport(const std::function<void(size_t)> &report, double reportSeconds) {
+    std::lock_guard<std::mutex> lock(bufferMutex);
+    this->report = report;
+    this->reportSeconds = reportSeconds;
+    reportTimer.reset();
+}
+
+void BatchWriter::wait(std::unique_lock<std::mutex> &lock) {
+    if (report) {
+        freeCondition.wait_for(lock, std::chrono::duration<double>(reportSeconds));
+        reportIfDue(lock, false);
+    } else {
         freeCondition.wait(lock);
     }
+}
+
+void BatchWriter::reportIfDue(std::unique_lock<std::mutex> &lock, bool isDue) {
+    if (!report || isReporting || (isDue == false && reportTimer.getTimediff() < reportSeconds)) {
+        return;
+    }
+    isReporting = true;
+    reportTimer.reset();
+    size_t bytes = writtenBytes;
+    lock.unlock();
+    report(bytes);
+    lock.lock();
+    isReporting = false;
+    freeCondition.notify_all();
 }
 
 void BatchWriter::writeBuffers(char *joinedWrites) {
@@ -439,10 +509,12 @@ void BatchWriter::writeBuffers(char *joinedWrites) {
             FileUtil::pwriteAll(writeRequests[first].fd, writeRequests[first].fileName, writeData, joinedSize, writeRequests[first].fileOffset);
         }
         writeRequests.clear();
-        buffer->size = 0;
         lock.lock();
+        writtenBytes += buffer->size;
+        buffer->size = 0;
         freeBuffers.push_back(buffer);
         busyBufferCount--;
         freeCondition.notify_all();
+        reportIfDue(lock, false);
     }
 }

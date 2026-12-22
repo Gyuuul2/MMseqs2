@@ -21,7 +21,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <algorithm>
+#include <atomic>
 #include <map>
+#include <unordered_map>
 
 #ifdef OPENMP
 #include <omp.h>
@@ -355,6 +357,7 @@ void processSeqBatch(Parameters & par, DBWriter &seqWriter, DBWriter &hdrWriter,
 
 enum DataFileType { SEQUENCE_DATA, HEADER_DATA, HEADER_OFFSETS, DATA_FILE_TYPE_COUNT };
 static const char *const dataFileSuffixes[DATA_FILE_TYPE_COUNT] = {".", "_h.", "_h.index."};
+static const char *const dataFileWritePhases[DATA_FILE_TYPE_COUNT] = {"writing the sequence windows", "writing the header windows", "writing the header offset windows"};
 
 struct LengthRangeLayout {
     size_t length;
@@ -363,6 +366,10 @@ struct LengthRangeLayout {
     size_t startKey;
     size_t offsets[DATA_FILE_TYPE_COUNT];
     size_t file;
+
+    static bool compareByLength(const LengthRangeLayout &first, const LengthRangeLayout &second) {
+        return first.length > second.length;
+    }
 };
 
 struct InputSplit {
@@ -391,6 +398,7 @@ static void copyToCompressionUnits(char *buffer, size_t &written, const char *da
 
 struct SentLengthRow {
     uint64_t flush;
+    uint64_t spool;
     uint64_t length;
     uint64_t sequenceCount;
     uint64_t headerBytes;
@@ -429,6 +437,10 @@ static bool isLongerRange(const LengthRangeLayout &range, size_t length) {
     return range.length > length;
 }
 
+static bool isLongerRow(const SentLengthRow &row, size_t length) {
+    return row.length > length;
+}
+
 // sequences of one node that are next to each other in db.<file>
 struct SequenceRange {
     size_t node;
@@ -445,42 +457,41 @@ static bool isBeforeSequenceRange(size_t sentOffset, const SequenceRange &seqRan
     return sentOffset < seqRange.sentOffset;
 }
 
-// prints every 10 % of a node's bytes, also on the nodes besides the master
-static void printProgress(const char *step, size_t before, size_t after, size_t total, Timer &timer) {
-    if (total > 0 && after * 10 / total > before * 10 / total) {
-        Debug(Debug::INFO) << ((MMseqsNode::count > 1) ? "[node " + SSTR(MMseqsNode::rank) + "] " : "") << after * 100 / total << "% of " << step << " after "
-                           << static_cast<size_t>(timer.getTimediff()) << " s\n";
-    }
-}
-
-static void flushBufferToExchange(char *buffer, size_t bufferPos, char *sortedBuffer, ZSTD_CCtx *cctx, size_t lengthCount, size_t inputSplit, size_t inputSplitFlush,
+static void flushBufferToExchange(char *buffer, size_t bufferPos, char *sortedBuffer, ZSTD_CCtx *cctx, size_t inputSplit, size_t inputSplitFlush,
                                   FILE *exchangeFile, const std::string &exchangeFileName, FILE *sequenceFile, const std::string &sequenceFileName,
-                                  std::vector<SentFlush> &sentFlushes, size_t &exchangeBytes, size_t &sequenceBytes) {
-    std::vector<size_t> lengthBytes(DATA_FILE_TYPE_COUNT * lengthCount, 0);
-    for (size_t pos = 0; pos < bufferPos; ) {
-        size_t seqSize = strlen(buffer + pos) + 1;
-        size_t hdrSize = strlen(buffer + pos + seqSize) + 1;
-        lengthBytes[SEQUENCE_DATA * lengthCount + seqSize - 2] += seqSize;
-        lengthBytes[HEADER_DATA * lengthCount + seqSize - 2] += hdrSize;
-        lengthBytes[HEADER_OFFSETS * lengthCount + seqSize - 2] += sizeof(uint64_t);
-        pos += seqSize + hdrSize;
-    }
-
+                                  std::vector<SentFlush> &sentFlushes, size_t &exchangeBytes, size_t &sequenceBytes, size_t spool) {
     SentFlush flush;
     flush.inputSplit = inputSplit;
     flush.inputSplitFlush = inputSplitFlush;
-    for (size_t length = lengthCount; length-- > 0; ) {
-        if (lengthBytes[SEQUENCE_DATA * lengthCount + length] > 0) {
-            SentLengthRow row = {0, length, lengthBytes[SEQUENCE_DATA * lengthCount + length] / (length + 2), lengthBytes[HEADER_DATA * lengthCount + length], {}, {}};
+    std::unordered_map<size_t, size_t> lengthRows;
+    for (size_t pos = 0; pos < bufferPos; ) {
+        size_t seqSize = strlen(buffer + pos) + 1;
+        size_t hdrSize = strlen(buffer + pos + seqSize) + 1;
+        std::unordered_map<size_t, size_t>::iterator it = lengthRows.find(seqSize - 2);
+        if (it == lengthRows.end()) {
+            SentLengthRow row = {0, spool, seqSize - 2, 0, 0, {}, {}};
+            it = lengthRows.insert(std::make_pair(seqSize - 2, flush.rows.size())).first;
             flush.rows.push_back(row);
         }
+        flush.rows[it->second].sequenceCount++;
+        flush.rows[it->second].headerBytes += hdrSize;
+        pos += seqSize + hdrSize;
+    }
+    SORT_SERIAL(flush.rows.begin(), flush.rows.end(), SentLengthRow::compareByLength);
+
+    size_t rowCount = flush.rows.size();
+    std::vector<size_t> lengthBytes(DATA_FILE_TYPE_COUNT * rowCount);
+    for (size_t i = 0; i < rowCount; i++) {
+        lengthBytes[SEQUENCE_DATA * rowCount + i] = flush.rows[i].sequenceCount * (flush.rows[i].length + 2);
+        lengthBytes[HEADER_DATA * rowCount + i] = flush.rows[i].headerBytes;
+        lengthBytes[HEADER_OFFSETS * rowCount + i] = flush.rows[i].sequenceCount * sizeof(uint64_t);
     }
 
-    std::vector<size_t> lengthSortedOffsets(DATA_FILE_TYPE_COUNT * lengthCount, 0);
+    std::vector<size_t> lengthSortedOffsets(DATA_FILE_TYPE_COUNT * rowCount, 0);
     size_t sortedPos = 0;
     for (size_t fileType = 0; fileType < DATA_FILE_TYPE_COUNT; fileType++) {
         for (size_t i = 0; i < flush.rows.size(); i++) {
-            size_t lengthIndex = fileType * lengthCount + flush.rows[i].length;
+            size_t lengthIndex = fileType * rowCount + i;
             lengthSortedOffsets[lengthIndex] = sortedPos;
             for (size_t compressionUnit = 0; compressionUnit * MAX_UNIT_SIZE < lengthBytes[lengthIndex]; compressionUnit++) {
                 size_t unitOffset = compressionUnit * MAX_UNIT_SIZE;
@@ -491,13 +502,14 @@ static void flushBufferToExchange(char *buffer, size_t bufferPos, char *sortedBu
         }
     }
 
-    std::vector<size_t> lengthWrittenBytes(DATA_FILE_TYPE_COUNT * lengthCount, 0);
+    std::vector<size_t> lengthWrittenBytes(DATA_FILE_TYPE_COUNT * rowCount, 0);
     for (size_t pos = 0; pos < bufferPos; ) {
         size_t seqSize = strlen(buffer + pos) + 1;
         size_t hdrSize = strlen(buffer + pos + seqSize) + 1;
-        size_t seqIdx = SEQUENCE_DATA * lengthCount + seqSize - 2;
-        size_t hdrIdx = HEADER_DATA * lengthCount + seqSize - 2;
-        size_t offsetIdx = HEADER_OFFSETS * lengthCount + seqSize - 2;
+        size_t row = std::lower_bound(flush.rows.begin(), flush.rows.end(), seqSize - 2, isLongerRow) - flush.rows.begin();
+        size_t seqIdx = SEQUENCE_DATA * rowCount + row;
+        size_t hdrIdx = HEADER_DATA * rowCount + row;
+        size_t offsetIdx = HEADER_OFFSETS * rowCount + row;
         uint64_t headerOffset = lengthWrittenBytes[hdrIdx];
         copyToCompressionUnits(sortedBuffer + lengthSortedOffsets[seqIdx], lengthWrittenBytes[seqIdx], buffer + pos, seqSize);
         copyToCompressionUnits(sortedBuffer + lengthSortedOffsets[hdrIdx], lengthWrittenBytes[hdrIdx], buffer + pos + seqSize, hdrSize);
@@ -510,7 +522,7 @@ static void flushBufferToExchange(char *buffer, size_t bufferPos, char *sortedBu
     for (size_t fileType = 0; fileType < DATA_FILE_TYPE_COUNT; fileType++) {
         for (size_t i = 0; i < flush.rows.size(); i++) {
             flush.rows[i].starts[fileType] = compressedPos;
-            size_t lengthIndex = fileType * lengthCount + flush.rows[i].length;
+            size_t lengthIndex = fileType * rowCount + i;
             for (size_t compressionUnit = 0; compressionUnit * MAX_UNIT_SIZE < lengthBytes[lengthIndex]; compressionUnit++) {
                 uint64_t compressionUnitHeader[4];
                 memcpy(compressionUnitHeader, sortedBuffer + pos, UNIT_HEADER_SIZE);
@@ -561,11 +573,16 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         size_t totalSize = 0;
 #pragma omp parallel for schedule(dynamic, 1) num_threads(par.threads) reduction(+:totalSize)
         for (size_t i = 0; i < filenames.size(); i++) {
-            fileSizes[i] = FileUtil::getFileSize(filenames[i]);
-            if (fileSizes[i] == SIZE_MAX) {
+            struct stat sb;
+            if (FileUtil::statSharedFile(filenames[i], &sb) == false) {
                 Debug(Debug::ERROR) << "File " << filenames[i] << " does not exist\n";
                 EXIT(EXIT_FAILURE);
             }
+            if (S_ISREG(sb.st_mode) == false) {
+                Debug(Debug::ERROR) << "Cannot split " << filenames[i] << ": linfinity createdb needs a regular file\n";
+                EXIT(EXIT_FAILURE);
+            }
+            fileSizes[i] = sb.st_size;
             totalSize += fileSizes[i];
         }
 
@@ -588,7 +605,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                     delete kseq;
                 }
                 // pzstd files start with a skippable frame
-                if (isSplittable && Util::endsWith(".zst", filenames[i]) == true) {
+                if (isSplittable && (Util::endsWith(".zst", filenames[i]) || Util::endsWith(".zstd", filenames[i]))) {
                     FILE *handle = FileUtil::openFileOrDie(filenames[i].c_str(), "r", true);
                     uint32_t header[3];
                     isSplittable = fread(header, sizeof(uint32_t), 3, handle) == 3 && header[0] == ZSTD_MAGIC_SKIPPABLE_START && header[1] == 4;
@@ -606,7 +623,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         }
 
         if (unsplitFileCount > 0) {
-            Debug(Debug::WARNING) << unsplitFileCount << " input files larger than " << splitSize << " bytes cannot be split and are read by one thread each\n";
+            Debug(Debug::WARNING) << unsplitFileCount << " input files larger than " << MMseqsNode::formatBytes(splitSize) << " cannot be split and are read by one thread each\n";
             Debug(Debug::WARNING) << "Give FASTA uncompressed or compressed with pzstd\n";
         }
 
@@ -640,6 +657,8 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
             }
             MMseqsNode::publishRunFile(planPrefix + SSTR(node), planData);
         }
+        Debug(Debug::INFO) << "Converting sequences from " << filenames.size() << " files (" << MMseqsNode::formatBytes(totalSize) << " in " << inputSplitCount
+                           << " input splits) on " << MMseqsNode::count << " nodes\n";
     }
 
     std::string planFile = planPrefix + SSTR(MMseqsNode::rank);
@@ -655,11 +674,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         planPos = Util::skipLine(planPos);
         currPos = planPos - planText.c_str();
     }
-    FileUtil::remove(planFile.c_str());
-
-    if (MMseqsNode::isMaster()) {
-        Debug(Debug::INFO) << "Converting sequences from " << filenames.size() << " files on " << MMseqsNode::count << " nodes\n";
-    }
+    FileUtil::removeSharedFile(planFile);
 
     std::string phaseValues;
     Timer timer;
@@ -676,7 +691,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     for (size_t i = 0; i < nodeInputSplits.size(); i++) {
         size_t splitBytes = nodeInputSplits[i].end - nodeInputSplits[i].start;
         const std::string &name = filenames[nodeInputSplits[i].file];
-        bool isCompressed = Util::endsWith(".gz", name) || Util::endsWith(".bz2", name) || Util::endsWith(".zst", name);
+        bool isCompressed = Util::endsWith(".gz", name) || Util::endsWith(".bz2", name) || Util::endsWith(".zst", name) || Util::endsWith(".zstd", name);
         inputBytes += splitBytes;
         spoolSize += isCompressed ? splitBytes : splitBytes / 5 * 3;
     }
@@ -743,29 +758,37 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     }
     for (std::map<std::string, std::pair<size_t, size_t> >::const_iterator it = deviceSpools.begin(); nodeReason.empty() && it != deviceSpools.end(); ++it) {
         if (it->second.first > it->second.second) {
-            nodeReason = it->first + " has " + SSTR(it->second.second) + " free bytes, the spooled sequences may need " + SSTR(it->second.first);
+            nodeReason = it->first + " has " + MMseqsNode::formatBytes(it->second.second) + " (" + SSTR(it->second.second) + " bytes) free, the read sequences may need "
+                         + MMseqsNode::formatBytes(it->second.first) + " (" + SSTR(it->second.first) + " bytes)";
         }
     }
-    std::string spoolFile = par.localTmp + "/" + FileUtil::baseName(dataFile) + "_sent_sequences." + SSTR(MMseqsNode::rank) + ".XXXXXX";
-    FILE *spoolHandle = exchangeHandle;
+    std::vector<std::string> spoolFiles(1, exchangeFile);
+    std::vector<FILE *> spoolHandles(1, exchangeHandle);
     if (nodeReason.empty()) {
-        Debug(Debug::INFO) << "Spooling the sent sequences to " << par.localTmp << "\n";
-        int fd = mkstemp(&spoolFile[0]);
-        if (fd < 0 || unlink(spoolFile.c_str()) != 0 || (spoolHandle = fdopen(fd, "r+")) == NULL) {
-            Debug(Debug::ERROR) << "Cannot create " << spoolFile << "\n";
-            EXIT(EXIT_FAILURE);
+        Debug(Debug::INFO) << "Keeping the read sequences in --local-tmp " << par.localTmp << " instead of the shared temporary folder\n";
+        // one spool per thread, writes to one ext4 inode serialize
+        FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + 2 * threadCnt);
+        spoolFiles.assign(threadCnt, par.localTmp + "/" + FileUtil::baseName(dataFile) + "_sent_sequences." + SSTR(MMseqsNode::rank) + ".XXXXXX");
+        spoolHandles.assign(threadCnt, NULL);
+        for (size_t i = 0; i < spoolFiles.size(); i++) {
+            int fd = mkstemp(&spoolFiles[i][0]);
+            if (fd < 0 || unlink(spoolFiles[i].c_str()) != 0 || (spoolHandles[i] = fdopen(fd, "r+")) == NULL) {
+                Debug(Debug::ERROR) << "Cannot create " << spoolFiles[i] << "\n";
+                EXIT(EXIT_FAILURE);
+            }
         }
-    } else if (hasLocalTmp) {
-        MMseqsNode::reportUnusableLocalTmp("Cannot spool the sent sequences to --local-tmp " + par.localTmp + ": " + nodeReason);
+    } else if (hasLocalTmp && MMseqsNode::isMaster()) {
+        MMseqsNode::reportUnusableLocalTmp("Cannot write the read sequences to --local-tmp " + par.localTmp + ": " + nodeReason);
     }
     if (hasLocalTmp) {
-        MMseqsNode::addPhaseValue(phaseValues, "Local tmp", nodeReason.empty() ? "holds the sent sequences" : "not used, " + nodeReason);
+        MMseqsNode::addPhaseValue(phaseValues, "Local tmp", nodeReason.empty() ? "holds the read sequences" : "not used, " + nodeReason);
     }
-    bool isSpooled = spoolHandle != exchangeHandle;
-    size_t spoolBytes = 0;
+    bool isSpooled = spoolHandles[0] != exchangeHandle;
+    std::vector<size_t> spoolBytes(spoolHandles.size(), 0);
     size_t readBytes = 0;
     size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
     size_t entryBufferBytes = static_cast<size_t>(memoryLimit * 0.95) / (2 * threadCnt);
+    Debug::Progress progress(100);
 #pragma omp parallel num_threads(threadCnt) reduction(+:emptySequenceCount)
     {
         char *buffer = new(std::nothrow) char[entryBufferBytes];
@@ -777,6 +800,11 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
             Debug(Debug::ERROR) << "ZSTD_createCCtx() error\n";
             EXIT(EXIT_FAILURE);
         }
+        size_t spool = 0;
+#ifdef OPENMP
+        spool = isSpooled ? omp_get_thread_num() : 0;
+#endif
+        size_t &sequenceBytes = isSpooled ? spoolBytes[spool] : exchangeBytes;
 #pragma omp for schedule(dynamic, 1)
         for (size_t i = 0; i < nodeInputSplits.size(); i++) {
             size_t bufferPos = 0;
@@ -802,8 +830,8 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                         Debug(Debug::ERROR) << "Not enough memory for entry " << e.name.s << "\n";
                         EXIT(EXIT_FAILURE);
                     }
-                    flushBufferToExchange(buffer, bufferPos, sortedBuffer, cctx, lengthCount, i, inputSplitFlush++, exchangeHandle, exchangeFile,
-                                          spoolHandle, isSpooled ? spoolFile : exchangeFile, sentFlushes, exchangeBytes, isSpooled ? spoolBytes : exchangeBytes);
+                    flushBufferToExchange(buffer, bufferPos, sortedBuffer, cctx, i, inputSplitFlush++, exchangeHandle, exchangeFile,
+                                          spoolHandles[spool], spoolFiles[spool], sentFlushes, exchangeBytes, sequenceBytes, spool);
                     bufferPos = 0;
                     entryCount = 0;
                     lengthCount = 0;
@@ -821,15 +849,15 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                 entryCount++;
             }
             if (bufferPos > 0) {
-                flushBufferToExchange(buffer, bufferPos, sortedBuffer, cctx, lengthCount, i, inputSplitFlush, exchangeHandle, exchangeFile,
-                                      spoolHandle, isSpooled ? spoolFile : exchangeFile, sentFlushes, exchangeBytes, isSpooled ? spoolBytes : exchangeBytes);
+                flushBufferToExchange(buffer, bufferPos, sortedBuffer, cctx, i, inputSplitFlush, exchangeHandle, exchangeFile,
+                                      spoolHandles[spool], spoolFiles[spool], sentFlushes, exchangeBytes, sequenceBytes, spool);
             }
             delete kseq;
             size_t splitBytes = nodeInputSplits[i].end - nodeInputSplits[i].start;
             size_t readEnd;
 #pragma omp atomic capture
             readEnd = readBytes += splitBytes;
-            printProgress("the input read", readEnd - splitBytes, readEnd, inputBytes, timer);
+            MMseqsNode::printProgress(progress, readEnd - splitBytes, readEnd, inputBytes);
         }
         Util::releasePages(buffer, entryBufferBytes);
         Util::releasePages(sortedBuffer, entryBufferBytes);
@@ -868,22 +896,20 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         Debug(Debug::ERROR) << "Cannot write " << exchangeFile << "\n";
         EXIT(EXIT_FAILURE);
     }
-    if (fclose(exchangeHandle) != 0) {
-        Debug(Debug::ERROR) << "Cannot close " << exchangeFile << "\n";
-        EXIT(EXIT_FAILURE);
-    }
+    FileUtil::closeSharedFile(exchangeHandle, exchangeFile);
     if (isSpooled == false) {
         std::vector<SentLengthRow>().swap(sentRows);
     }
 
-    std::string nodeLines = MMseqsNode::barrier(exchange + ".index", nodeLine + "\n");
     MMseqsNode::addPhaseTime(phaseValues, "sending sequences", timer);
+    std::string nodeLines = MMseqsNode::barrier(exchange + ".index", nodeLine + "\n");
+    MMseqsNode::addPhaseTime(phaseValues, "waiting for the other nodes to send sequences", timer);
+    Timer partTimer;
 
     // every node computes the same layout
     std::vector<size_t> tableOffsets(MMseqsNode::count);
     std::vector<std::vector<LengthRangeLayout>> nodeHistograms(MMseqsNode::count);
-    std::vector<size_t> sequenceCount;
-    std::vector<size_t> headerBytes;
+    std::vector<LengthRangeLayout> globalHistogram;
     std::vector<std::vector<size_t>> nodeTableOffsets(MMseqsNode::count, std::vector<size_t>(1, 0));
     size_t totalEmptyCount = 0;
     char *nodeLinesPos = (char *) nodeLines.c_str();
@@ -896,12 +922,6 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
             range.sequenceCount = strtoull(nodeLinesPos, &nodeLinesPos, 10);
             range.headerBytes = strtoull(nodeLinesPos, &nodeLinesPos, 10);
             nodeHistograms[node].push_back(range);
-            if (range.length >= sequenceCount.size()) {
-                sequenceCount.resize(range.length + 1, 0);
-                headerBytes.resize(range.length + 1, 0);
-            }
-            sequenceCount[range.length] += range.sequenceCount;
-            headerBytes[range.length] += range.headerBytes;
             nodeTableOffsets[node].push_back(nodeTableOffsets[node].back() + strtoull(nodeLinesPos, &nodeLinesPos, 10));
         }
         nodeLinesPos++;
@@ -911,11 +931,17 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         Debug(Debug::WARNING) << totalEmptyCount << " sequences without residues are skipped\n";
     }
 
-    std::vector<LengthRangeLayout> globalHistogram;
-    for (size_t length = sequenceCount.size(); length-- > 0;) {
-        if (sequenceCount[length] > 0) {
-            LengthRangeLayout range = {length, sequenceCount[length], headerBytes[length], 0, {}, 0};
-            globalHistogram.push_back(range);
+    for (size_t node = 0; node < MMseqsNode::count; node++) {
+        std::vector<LengthRangeLayout> merged(globalHistogram.size() + nodeHistograms[node].size());
+        std::merge(globalHistogram.begin(), globalHistogram.end(), nodeHistograms[node].begin(), nodeHistograms[node].end(), merged.begin(), LengthRangeLayout::compareByLength);
+        globalHistogram.clear();
+        for (size_t i = 0; i < merged.size(); i++) {
+            if (globalHistogram.empty() == false && globalHistogram.back().length == merged[i].length) {
+                globalHistogram.back().sequenceCount += merged[i].sequenceCount;
+                globalHistogram.back().headerBytes += merged[i].headerBytes;
+            } else {
+                globalHistogram.push_back(merged[i]);
+            }
         }
     }
 
@@ -925,7 +951,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
             for (size_t fileIdx = 0; fileIdx < filenames.size(); fileIdx++) {
                 Debug(Debug::ERROR) << " - " << filenames[fileIdx] << "\n";
             }
-            Debug(Debug::ERROR) << "Please check your input files. Only files in fasta/fastq[.gz|bz2|zst] are supported\n";
+            Debug(Debug::ERROR) << "Please check your input files. Only files in fasta/fastq[.gz|.bz2|.zst] are supported\n";
         }
         EXIT(EXIT_FAILURE);
     }
@@ -999,11 +1025,11 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         }
         size_t freeSpace = FileUtil::getFreeSpace(FileUtil::dirName(dataFile).c_str());
         if (freeSpace < dataSize) {
-            Debug(Debug::ERROR) << FileUtil::dirName(dataFile) << " needs at least " << dataSize << " free bytes for the sequences of " << dataFile << ", but has " << freeSpace << "\n";
+            Debug(Debug::ERROR) << FileUtil::dirName(dataFile) << " needs at least " << dataSize << " free bytes for the sequences of " << dataFile << ", but has " << freeSpace << " free bytes\n";
             EXIT(EXIT_FAILURE);
         }
-        MMseqsNode::publishFile(dataFile + ".index", indexData);
-        MMseqsNode::publishFile(dataFile + ".file_keys", fileKeysText);
+        FileUtil::publishFile(dataFile + ".index", indexData);
+        FileUtil::publishFile(dataFile + ".file_keys", fileKeysText);
     }
 
     // resize early to fail on file size limits
@@ -1012,7 +1038,8 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         size_t dataBytes = dataFileBytes[fileType * MMseqsNode::count + MMseqsNode::rank];
         size_t truncatedSize = dataBytes + ((fileType == HEADER_OFFSETS) ? sizeof(uint64_t) : 0);
         if (ftruncate(fileno(dataFiles[fileType]), truncatedSize) != 0) {
-            Debug(Debug::ERROR) << "Cannot resize " << dataFileNames[fileType] << " to " << truncatedSize << " bytes: " << strerror(errno) << ". Run on more nodes if the file system limits the file size\n";
+            int error = errno;
+            Debug(Debug::ERROR) << "Cannot resize " << dataFileNames[fileType] << " to " << truncatedSize << " bytes: " << strerror(error) << ". Run on more nodes if the file system limits the file size\n";
             EXIT(EXIT_FAILURE);
         }
         if (fileType == HEADER_OFFSETS) {
@@ -1020,11 +1047,12 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         }
     }
 
-    // a page needs one writer, so the owner writes every page that is not inside the run of one other node
+    // one writer per page, the node of db.<file> writes the run edges of other nodes
     size_t pageSize = Util::getPageSize();
     std::vector<SequenceRange> sentRanges;
     std::vector<SequenceRange> edgeRanges;
-    std::vector<size_t> lengthSentOffsets(isSpooled ? sequenceCount.size() : 0, 0);
+    const std::vector<LengthRangeLayout> &sentHistogram = nodeHistograms[MMseqsNode::rank];
+    std::vector<size_t> binSentOffsets(isSpooled ? sentHistogram.size() : 0, 0);
     size_t sentSequenceSize = 0;
     size_t edgeSize = 0;
     if (isSpooled) {
@@ -1043,13 +1071,13 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                 size_t start = rangeOffsets[range];
                 rangeOffsets[range] += bin.sequenceCount * (bin.length + 2);
                 if (node == MMseqsNode::rank) {
-                    lengthSentOffsets[bin.length] = sentSequenceSize;
+                    binSentOffsets[i] = sentSequenceSize;
                     sentSequenceSize += bin.sequenceCount * (bin.length + 2);
                 }
                 if (nodeRanges.empty() == false && nodeRanges.back().file == globalHistogram[range].file && nodeRanges.back().end == start) {
                     nodeRanges.back().end = rangeOffsets[range];
                 } else {
-                    SequenceRange seqRange = {node, globalHistogram[range].file, start, rangeOffsets[range], 0, 0, 0, (node == MMseqsNode::rank) ? lengthSentOffsets[bin.length] : 0};
+                    SequenceRange seqRange = {node, globalHistogram[range].file, start, rangeOffsets[range], 0, 0, 0, (node == MMseqsNode::rank) ? binSentOffsets[i] : 0};
                     nodeRanges.push_back(seqRange);
                 }
             }
@@ -1076,39 +1104,61 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         }
     }
 
+    size_t seqSize = 0;
+    size_t headerSize = 0;
+    for (unsigned int file = 0; file < MMseqsNode::count; file++) {
+        seqSize += dataFileBytes[SEQUENCE_DATA * MMseqsNode::count + file];
+        headerSize += dataFileBytes[HEADER_DATA * MMseqsNode::count + file];
+    }
+    Debug(Debug::INFO) << "Writing the database" << (par.compressHeaders ? " and compressing the headers" : "") << ": " << key << " sequences of " << globalHistogram.size()
+                       << " lengths, " << MMseqsNode::formatBytes(seqSize) << " of sequences and " << MMseqsNode::formatBytes(headerSize) << " of headers in "
+                       << MMseqsNode::count << " files\n";
+
     // receive the compression units of this node
     double compressSeconds = 0;
+    double waitSeconds = 0;
     std::string tmpHeaderName = dataFileNames[HEADER_DATA] + ".tmp";
     {
         std::vector<FILE *> exchangeFiles(MMseqsNode::count, NULL);
         std::vector<std::vector<SentLengthRow> > nodeSentRows(MMseqsNode::count);
-        if (nodeLengthRanges.empty() == false) {
+        std::vector<std::pair<size_t, size_t> > nodeRowRanges(MMseqsNode::count, std::make_pair(0, 0));
+        for (size_t node = 0; node < MMseqsNode::count && nodeLengthRanges.empty() == false; node++) {
+            const std::vector<LengthRangeLayout> &histogram = nodeHistograms[node];
+            size_t firstLength = std::lower_bound(histogram.begin(), histogram.end(), nodeLengthRanges.front().length, isLongerRange) - histogram.begin();
+            size_t lastLength = std::lower_bound(histogram.begin(), histogram.end(), nodeLengthRanges.back().length - 1, isLongerRange) - histogram.begin();
+            nodeRowRanges[node] = std::make_pair(nodeTableOffsets[node][firstLength], nodeTableOffsets[node][lastLength]);
+        }
+        std::vector<std::string> sequenceFileNames(MMseqsNode::count);
+        for (size_t i = 0; i < sentRanges.size(); i++) {
+            sequenceFileNames[sentRanges[i].file] = dataFile + "." + SSTR(sentRanges[i].file);
+        }
+        // exchange and sequence files are open together, edge files later
+        size_t openFiles = 0;
+        for (size_t node = 0; node < MMseqsNode::count; node++) {
+            openFiles += (nodeRowRanges[node].first != nodeRowRanges[node].second) + (node != MMseqsNode::rank && sequenceFileNames[node].empty() == false);
+        }
+        size_t edgeFileCount = 0;
+        for (size_t i = 0; i < edgeRanges.size(); i++) {
+            edgeFileCount += (i == 0 || edgeRanges[i].node != edgeRanges[i - 1].node);
+        }
+        FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + std::max(openFiles + (isSpooled ? spoolHandles.size() : 0), edgeFileCount));
 #pragma omp parallel for schedule(dynamic, 1)
-            for (size_t node = 0; node < MMseqsNode::count; node++) {
-                const std::vector<LengthRangeLayout> &histogram = nodeHistograms[node];
-                size_t firstLength = std::lower_bound(histogram.begin(), histogram.end(), nodeLengthRanges.front().length, isLongerRange) - histogram.begin();
-                size_t lastLength = std::lower_bound(histogram.begin(), histogram.end(), nodeLengthRanges.back().length - 1, isLongerRange) - histogram.begin();
-                size_t firstRow = nodeTableOffsets[node][firstLength];
-                size_t lastRow = nodeTableOffsets[node][lastLength];
-                if (firstRow == lastRow) {
-                    continue;
-                }
-                std::string file = exchange + "." + SSTR(node);
-                // r+ to punch read bytes
-                exchangeFiles[node] = FileUtil::openFileOrDie(file.c_str(), "r+", true);
-                nodeSentRows[node].resize(lastRow - firstRow);
-                FileUtil::preadAll(fileno(exchangeFiles[node]), file.c_str(), (char *) nodeSentRows[node].data(),
-                                   nodeSentRows[node].size() * sizeof(SentLengthRow), tableOffsets[node] + firstRow * sizeof(SentLengthRow));
-                SORT_SERIAL(nodeSentRows[node].begin(), nodeSentRows[node].end(), SentLengthRow::compareByFlush);
+        for (size_t node = 0; node < MMseqsNode::count; node++) {
+            size_t firstRow = nodeRowRanges[node].first;
+            size_t lastRow = nodeRowRanges[node].second;
+            if (firstRow == lastRow) {
+                continue;
             }
+            std::string file = exchange + "." + SSTR(node);
+            nodeSentRows[node].resize(lastRow - firstRow);
+            // r+ to punch read bytes
+            exchangeFiles[node] = FileUtil::openSharedFile(file, "r+");
+            FileUtil::preadAll(fileno(exchangeFiles[node]), file.c_str(), (char *) nodeSentRows[node].data(),
+                               nodeSentRows[node].size() * sizeof(SentLengthRow), tableOffsets[node] + firstRow * sizeof(SentLengthRow));
+            SORT_SERIAL(nodeSentRows[node].begin(), nodeSentRows[node].end(), SentLengthRow::compareByFlush);
         }
 
         // one reader per flush and data file type
-        std::vector<LengthRangeLayout> lengthStarts(nodeLengthRanges.empty() ? 0 : nodeLengthRanges[0].length + 1);
-        for (size_t i = 0; i < nodeLengthRanges.size(); i++) {
-            lengthStarts[nodeLengthRanges[i].length] = nodeLengthRanges[i];
-        }
-
         std::vector<std::vector<MMseqsNode::ExchangeReader> > readers(DATA_FILE_TYPE_COUNT);
         std::vector<std::vector<std::vector<std::pair<size_t, size_t> > > > readerLengthOffsets(DATA_FILE_TYPE_COUNT);
         std::vector<std::pair<size_t, size_t> > rowHeaderStarts;
@@ -1117,12 +1167,12 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         for (size_t node = 0; node < MMseqsNode::count; node++) {
             const std::vector<SentLengthRow> &rows = nodeSentRows[node];
             for (size_t i = 0; i < rows.size(); i++) {
-                LengthRangeLayout &start = lengthStarts[rows[i].length];
+                LengthRangeLayout &start = *std::lower_bound(nodeLengthRanges.begin(), nodeLengthRanges.end(), rows[i].length, isLongerRange);
                 bool isFlushStart = i == 0 || rows[i - 1].flush != rows[i].flush;
                 for (size_t fileType = isSpooled ? HEADER_DATA : SEQUENCE_DATA; fileType < DATA_FILE_TYPE_COUNT; fileType++) {
                     if (isFlushStart) {
-                        MMseqsNode::ExchangeReader reader = { exchangeFiles[node], rows[i].starts[fileType], rows[i].ends[fileType],
-                                                               std::vector<char>(), 0, 0, 0, 0, NULL, rows[i].starts[fileType] };
+                        MMseqsNode::ExchangeReader reader = { exchangeFiles[node], exchange + "." + SSTR(node), rows[i].starts[fileType], rows[i].ends[fileType],
+                                                               std::vector<char>(), 0, 0, 0, 0, NULL, rows[i].starts[fileType], std::vector<char>(), 0, 0, { 0, 0 } };
                         readers[fileType].push_back(reader);
                         readerLengthOffsets[fileType].push_back(std::vector<std::pair<size_t, size_t> >());
                     }
@@ -1143,14 +1193,15 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         SORT_SERIAL(sentRows.begin(), sentRows.end(), SentLengthRow::compareByFlush);
         for (size_t i = 0; i < sentRows.size(); i++) {
             if (i == 0 || sentRows[i - 1].flush != sentRows[i].flush) {
-                MMseqsNode::ExchangeReader reader = { spoolHandle, sentRows[i].starts[SEQUENCE_DATA], sentRows[i].ends[SEQUENCE_DATA],
-                                                       std::vector<char>(), 0, 0, 0, 0, NULL, sentRows[i].starts[SEQUENCE_DATA] };
+                MMseqsNode::ExchangeReader reader = { spoolHandles[sentRows[i].spool], spoolFiles[sentRows[i].spool], sentRows[i].starts[SEQUENCE_DATA], sentRows[i].ends[SEQUENCE_DATA],
+                                                       std::vector<char>(), 0, 0, 0, 0, NULL, sentRows[i].starts[SEQUENCE_DATA], std::vector<char>(), 0, 0, { 0, 0 } };
                 readers[SEQUENCE_DATA].push_back(reader);
                 readerLengthOffsets[SEQUENCE_DATA].push_back(std::vector<std::pair<size_t, size_t> >());
             }
             readers[SEQUENCE_DATA].back().end = sentRows[i].ends[SEQUENCE_DATA];
-            readerLengthOffsets[SEQUENCE_DATA].back().push_back(std::make_pair(sentRows[i].length, lengthSentOffsets[sentRows[i].length]));
-            lengthSentOffsets[sentRows[i].length] += sentRows[i].sequenceCount * (sentRows[i].length + 2);
+            size_t &sentOffset = binSentOffsets[std::lower_bound(sentHistogram.begin(), sentHistogram.end(), sentRows[i].length, isLongerRange) - sentHistogram.begin()];
+            readerLengthOffsets[SEQUENCE_DATA].back().push_back(std::make_pair(sentRows[i].length, sentOffset));
+            sentOffset += sentRows[i].sequenceCount * (sentRows[i].length + 2);
         }
         receivedRowCount += sentRows.size();
         std::vector<SentLengthRow>().swap(sentRows);
@@ -1160,17 +1211,18 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
 
         // half for reader buffers, an eighth for writes
         size_t rowSize = sizeof(SentLengthRow) + (DATA_FILE_TYPE_COUNT + 1) * sizeof(std::pair<size_t, size_t>);
-        if (receivedRowCount * rowSize >= static_cast<size_t>(memoryLimit * 0.95)) {
-            Debug(Debug::ERROR) << "createdb needs more than " << receivedRowCount * rowSize << " bytes of memory for the " << receivedRowCount << " received length rows, but has " << static_cast<size_t>(memoryLimit * 0.95) << ". Run on more nodes or with more memory\n";
+        size_t usableMemory = static_cast<size_t>(memoryLimit * 0.95);
+        if (receivedRowCount * rowSize >= usableMemory) {
+            Debug(Debug::ERROR) << "createdb needs more than " << receivedRowCount * rowSize << " bytes of memory for the " << receivedRowCount << " received length rows, but has " << usableMemory << " bytes. Run on more nodes or with more memory\n";
             EXIT(EXIT_FAILURE);
         }
-        size_t receiveMemory = static_cast<size_t>(memoryLimit * 0.95) - receivedRowCount * rowSize;
+        size_t receiveMemory = usableMemory - receivedRowCount * rowSize;
         size_t readerBufferSize = receiveMemory / 2;
         size_t writeBufferSize = receiveMemory / 8;
         size_t frameSize = 1024 * 1024;
         if (par.compressHeaders && writeBufferSize < std::min(frameSize, headerDataBytes)) {
             Debug(Debug::ERROR) << "Not enough memory to compress the headers. The write buffer needs " << std::min(frameSize, headerDataBytes)
-                                << " bytes, it has " << writeBufferSize << ". Raise --split-memory-limit.\n";
+                                << " bytes, it has " << writeBufferSize << " bytes. Raise --split-memory-limit.\n";
             EXIT(EXIT_FAILURE);
         }
         size_t threadWriteSize = std::max((size_t) 1, writeBufferSize / par.threads);
@@ -1182,7 +1234,6 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
             Util::checkAllocation(writeBuffer, "Can not allocate write buffer memory in createdb");
         }
 
-        // --compress-headers
         size_t maxCompressedSize = ZSTD_compressBound(frameSize);
         FILE *tmpHeaderFile = NULL;
         char *compressedFrames = NULL;
@@ -1195,21 +1246,14 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         }
 
         std::vector<int> sequenceFds(MMseqsNode::count, -1);
-        std::vector<std::string> sequenceFileNames(MMseqsNode::count);
         std::string edgeFile = edges + "." + SSTR(MMseqsNode::rank);
         FILE *edgeHandle = isSpooled ? FileUtil::openAndDelete(edgeFile.c_str(), "w") : NULL;
-        for (size_t i = 0; i < sentRanges.size(); i++) {
-            size_t file = sentRanges[i].file;
-            if (sequenceFds[file] != -1) {
+        for (size_t file = 0; file < MMseqsNode::count; file++) {
+            if (sequenceFileNames[file].empty()) {
                 continue;
             }
-            sequenceFileNames[file] = dataFile + "." + SSTR(file);
             // write only, NFS may read partial pages of files open for reading
-            sequenceFds[file] = (file == MMseqsNode::rank) ? fileno(dataFiles[SEQUENCE_DATA]) : open(sequenceFileNames[file].c_str(), O_WRONLY | O_CLOEXEC);
-            if (sequenceFds[file] < 0) {
-                Debug(Debug::ERROR) << "Cannot open " << sequenceFileNames[file] << " for writing: " << strerror(errno) << "\n";
-                EXIT(EXIT_FAILURE);
-            }
+            sequenceFds[file] = (file == MMseqsNode::rank) ? fileno(dataFiles[SEQUENCE_DATA]) : FileUtil::openSharedFd(sequenceFileNames[file], O_WRONLY);
         }
 
         std::vector<std::pair<size_t, size_t> > compressionUnits;
@@ -1218,10 +1262,16 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         for (size_t fileType = 0; fileType < DATA_FILE_TYPE_COUNT; fileType++) {
             outputBytes += (isSpooled && fileType == SEQUENCE_DATA) ? sentSequenceSize : dataFileBytes[fileType * MMseqsNode::count + MMseqsNode::rank];
         }
-        size_t writtenBytes = 0;
+        Debug::Progress writeProgress(100);
+        size_t writtenPercent = 0;
+        std::atomic<size_t> writeTotal(outputBytes);
+        batchWriter.setReport([&](size_t writtenBytes) {
+            size_t percent = std::min(writtenBytes, writeTotal.load()) * 100 / std::max(writeTotal.load(), (size_t) 1);
+            MMseqsNode::printProgress(writeProgress, writtenPercent, percent, 100);
+            writtenPercent = std::max(writtenPercent, percent);
+        }, 15);
+        MMseqsNode::addPhaseTime(phaseValues, "preparing the writes", partTimer);
         for (size_t fileType = 0; fileType < DATA_FILE_TYPE_COUNT; fileType++) {
-            size_t fileTypeBegin = writtenBytes;
-            size_t fileTypeBytes = (isSpooled && fileType == SEQUENCE_DATA) ? sentSequenceSize : dataFileBytes[fileType * MMseqsNode::count + MMseqsNode::rank];
             bool isCompressedHeader = par.compressHeaders && fileType == HEADER_DATA;
             for (size_t writeBufferBegin = 0; writeBufferBegin != SIZE_MAX; ) {
                 compressionUnits.clear();
@@ -1283,12 +1333,13 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                                           frameTaskOffsets[task + 1] - frameTaskOffsets[task], compressedBytes + frameTaskOffsets[task]);
                     }
                     compressedBytes += frameTaskOffsets.back();
+                    writeTotal += frameTaskOffsets.back();
+                    writeTotal -= frameEnd - writeBufferBegin;
                     memmove(writeBuffer, writeBuffer + (frameEnd - writeBufferBegin), writeBufferEnd - frameEnd);
                     writeBufferBegin = (frameEnd == headerDataBytes) ? SIZE_MAX : frameEnd;
                     compressSeconds += compressTimer.getTimediff();
                 } else {
                     SORT_SERIAL(compressionUnits.begin(), compressionUnits.end());
-                    // merge adjacent compression units
                     for (size_t i = 0; i < compressionUnits.size(); i++) {
                         if (writes.empty() == false && writes.back().first + writes.back().second == compressionUnits[i].first
                             && writes.back().second + compressionUnits[i].second <= threadWriteSize) {
@@ -1304,7 +1355,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                             batchWriter.write(fileno(dataFiles[fileType]), dataFileNames[fileType].c_str(), data, writes[i].second, writes[i].first);
                             continue;
                         }
-                        // blocks inside a run go to db.<file>, its edges to the owner
+                        // blocks inside a run go to db.<file>, its edges to the node of that file
                         for (size_t pos = writes[i].first, end = pos + writes[i].second; pos < end; ) {
                             const SequenceRange &seqRange = *(std::upper_bound(sentRanges.begin(), sentRanges.end(), pos, isBeforeSequenceRange) - 1);
                             size_t from = seqRange.start + (pos - seqRange.sentOffset);
@@ -1328,38 +1379,40 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                     }
                     writeBufferBegin = nextOffset;
                 }
-                size_t writtenEnd = fileTypeBegin + std::min(writeBufferBegin, fileTypeBytes);
-                printProgress("the database written", writtenBytes, writtenEnd, outputBytes, timer);
-                writtenBytes = writtenEnd;
             }
+            MMseqsNode::addPhaseTime(phaseValues, dataFileWritePhases[fileType], partTimer);
         }
 
-        Timer writeCompletionTimer;
         batchWriter.waitWrites();
-        MMseqsNode::addPhaseTime(phaseValues, "writing sequences: waiting for writes", writeCompletionTimer);
+        MMseqsNode::addPhaseTime(phaseValues, "waiting for the writes", partTimer);
+        batchWriter.setReport(NULL, 0);
+        MMseqsNode::printProgress(writeProgress, writtenPercent, 100, 100);
         Util::releasePages(writeBuffer, writeBufferSize + MAX_UNIT_SIZE);
         delete[] writeBuffer;
         MMseqsNode::closeExchangeFiles(exchangeFiles, exchange);
-        MMseqsNode::addPhaseTime(phaseValues, "writing sequences: releasing exchange files", writeCompletionTimer);
 
         if (isSpooled) {
             for (unsigned int file = 0; file < MMseqsNode::count; file++) {
-                if (sequenceFds[file] != -1 && file != MMseqsNode::rank && close(sequenceFds[file]) != 0) {
-                    Debug(Debug::ERROR) << "Cannot close " << sequenceFileNames[file] << "\n";
+                if (sequenceFds[file] != -1 && file != MMseqsNode::rank) {
+                    FileUtil::closeSharedFd(sequenceFds[file], sequenceFileNames[file]);
+                }
+            }
+            FileUtil::closeSharedFile(edgeHandle, edgeFile);
+            for (size_t i = 0; i < spoolHandles.size(); i++) {
+                if (fclose(spoolHandles[i]) != 0) {
+                    Debug(Debug::ERROR) << "Cannot close " << spoolFiles[i] << "\n";
                     EXIT(EXIT_FAILURE);
                 }
             }
-            if (fclose(edgeHandle) != 0 || fclose(spoolHandle) != 0) {
-                Debug(Debug::ERROR) << "Cannot close " << edgeFile << " or " << spoolFile << "\n";
-                EXIT(EXIT_FAILURE);
-            }
-            MMseqsNode::addPhaseTime(phaseValues, "writing sequences: closing sequence files", writeCompletionTimer);
             MMseqsNode::addSentExchangeBytes(edgeSize, edgeSize);
+            MMseqsNode::addPhaseTime(phaseValues, "closing the files shared with other nodes", partTimer);
+            Timer waitTimer;
             MMseqsNode::barrier(edges + ".index");
-            MMseqsNode::addPhaseTime(phaseValues, "writing sequences: waiting for sequence edges", writeCompletionTimer);
-            FileUtil::remove(exchangeFile.c_str());
+            waitSeconds = waitTimer.getTimediff();
+            MMseqsNode::addPhaseSeconds(phaseValues, "waiting for the other nodes to send the sequences on shared pages", waitSeconds);
+            FileUtil::removeSharedFile(exchangeFile);
 
-            // write the edges of the runs of other nodes, one read per node and chunk
+            // write the run edges of other nodes, one read per node and chunk
             size_t chunkSize = std::max(2 * pageSize, writeBufferSize / par.threads);
             std::vector<size_t> chunkOffsets(1, 0);
             std::vector<FILE *> edgeFiles(MMseqsNode::count, NULL);
@@ -1369,7 +1422,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                     chunkOffsets.push_back(i + 1);
                 }
                 if (edgeFiles[edgeRanges[i].node] == NULL) {
-                    edgeFiles[edgeRanges[i].node] = FileUtil::openFileOrDie((edges + "." + SSTR(edgeRanges[i].node)).c_str(), "r", true);
+                    edgeFiles[edgeRanges[i].node] = FileUtil::openSharedFile(edges + "." + SSTR(edgeRanges[i].node), "r");
                 }
             }
             size_t chunkCount = chunkOffsets.size() - 1;
@@ -1382,7 +1435,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                     const SequenceRange &last = edgeRanges[chunkOffsets[chunk + 1] - 1];
                     size_t size = last.edgeOffset + (last.directStart - last.start) + (last.end - last.directEnd) - first.edgeOffset;
                     edgeBuffer.resize(size);
-                    FileUtil::preadAll(fileno(edgeFiles[first.node]), edges.c_str(), edgeBuffer.data(), size, first.edgeOffset);
+                    FileUtil::preadAll(fileno(edgeFiles[first.node]), (edges + "." + SSTR(first.node)).c_str(), edgeBuffer.data(), size, first.edgeOffset);
                     for (size_t i = chunkOffsets[chunk]; i < chunkOffsets[chunk + 1]; i++) {
                         const SequenceRange &seqRange = edgeRanges[i];
                         const char *data = edgeBuffer.data() + (seqRange.edgeOffset - first.edgeOffset);
@@ -1392,7 +1445,8 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                 }
             }
             MMseqsNode::closeExchangeFiles(edgeFiles, edges);
-            MMseqsNode::addPhaseTime(phaseValues, "writing sequences: writing sequence edges", writeCompletionTimer);
+            MMseqsNode::addPhaseSeconds(phaseValues, "writing the run edges", partTimer.getTimediff() - waitSeconds);
+            partTimer.reset();
         }
 
         if (par.compressHeaders) {
@@ -1410,43 +1464,36 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                 Debug(Debug::ERROR) << "Can not write to data file " << tmpHeaderName << "\n";
                 EXIT(EXIT_FAILURE);
             }
-            if (fclose(tmpHeaderFile) != 0) {
-                Debug(Debug::ERROR) << "Cannot close data file " << tmpHeaderName << "\n";
-                EXIT(EXIT_FAILURE);
-            }
-            MMseqsNode::addPhaseTime(phaseValues, "writing sequences: closing headers", writeCompletionTimer);
+            FileUtil::closeSharedFile(tmpHeaderFile, tmpHeaderName);
         }
     }
 
-    Timer closeTimer;
 #pragma omp parallel for schedule(dynamic, 1)
     for (size_t i = 0; i < DATA_FILE_TYPE_COUNT; i++) {
-        if (fclose(dataFiles[i]) != 0) {
-            Debug(Debug::ERROR) << "Cannot close data file " << dataFileNames[i] << "\n";
-            EXIT(EXIT_FAILURE);
-        }
+        FileUtil::closeSharedFile(dataFiles[i], dataFileNames[i]);
     }
-    MMseqsNode::addPhaseTime(phaseValues, "writing sequences: closing database files", closeTimer);
+    MMseqsNode::addPhaseTime(phaseValues, "closing the sequence files", partTimer);
 
     if (par.compressHeaders) {
         FileUtil::move(tmpHeaderName.c_str(), dataFileNames[HEADER_DATA].c_str());
         MMseqsNode::addPhaseSeconds(phaseValues, "compressing headers", compressSeconds);
     }
-    MMseqsNode::addPhaseSeconds(phaseValues, "writing sequences", timer.getTimediff() - compressSeconds);
+    MMseqsNode::addPhaseSeconds(phaseValues, "writing sequences", timer.getTimediff() - compressSeconds - waitSeconds);
     std::vector<std::string> exchanges;
     exchanges.push_back(exchange);
     if (isSpooled) {
         exchanges.push_back(edges);
     }
     MMseqsNode::removeExchanges(dataFile, exchanges.back(), exchanges, phaseValues);
+    MMseqsNode::writeNodeLog(dataFile);
 
     if (MMseqsNode::isMaster()) {
-        FileUtil::remove((dataFile + ".local_tmp").c_str());
+        FileUtil::removeSharedFile(dataFile + ".local_tmp");
         std::string sourceData;
         for (size_t i = 0; i < filenames.size(); i++) {
             sourceData += SSTR(i) + "\t" + FileUtil::baseName(filenames[i]) + "\n";
         }
-        MMseqsNode::publishFile(dataFile + ".source", sourceData);
+        FileUtil::publishFile(dataFile + ".source", sourceData);
         int headerDbType = DBReader<DBKeyType>::setExtendedDbtype(Parameters::DBTYPE_GENERIC_DB, Parameters::DBTYPE_EXTENDED_LINFINITY);
         DBWriter::writeDbtypeFile((dataFile + "_h").c_str(), headerDbType, par.compressHeaders);
         int dbType = DBReader<DBKeyType>::setExtendedDbtype(Parameters::DBTYPE_AMINO_ACIDS, Parameters::DBTYPE_EXTENDED_LINFINITY);
@@ -1548,20 +1595,22 @@ int createdb(int argc, const char **argv, const Command& command) {
         par.shuffleDatabase = true;
     }
 
-    if ((par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_SOFT || par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH)
-        && par.filenames[0] == "stdin") {
-        if (MMseqsNode::count > 1) {
-            Debug(Debug::ERROR) << "Stdin input cannot be combined with --createdb-mode " << par.createdbMode << " on multiple nodes\n";
-            EXIT(EXIT_FAILURE);
-        }
-        Debug(Debug::WARNING) << "Stdin input cannot be combined with --createdb-mode " << par.createdbMode << "\n";
+    if (par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH && par.filenames[0] == "stdin") {
+        Debug(Debug::ERROR) << "Stdin input cannot be combined with --createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+
+    if (par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_SOFT && par.filenames[0] == "stdin") {
+        Debug(Debug::WARNING) << "Stdin input cannot be combined with --createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_SOFT << "\n";
         Debug(Debug::WARNING) << "We recompute with --createdb-mode 1\n";
         par.createdbMode = Parameters::SEQUENCE_SPLIT_MODE_HARD;
     }
 
     if ((par.maskMode == 1 || par.maskNrepeats > 0) && par.createdbMode != Parameters::SEQUENCE_SPLIT_MODE_GPU) {
-        Debug(Debug::WARNING) << "Masking can only be used with --createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_GPU << "\n";
-        Debug(Debug::WARNING) << "We recompute with --mask 0 or --mask-n-repeat 0\n";
+        if (MMseqsNode::isMaster()) {
+            Debug(Debug::WARNING) << "Masking can only be used with --createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_GPU << "\n";
+            Debug(Debug::WARNING) << "We recompute with --mask 0 or --mask-n-repeat 0\n";
+        }
         par.maskMode = false;
         par.maskNrepeats = 0;
     }
@@ -1569,8 +1618,10 @@ int createdb(int argc, const char **argv, const Command& command) {
     const unsigned int shuffleSplits = par.shuffleDatabase ? 32 : 1;
     if ((par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_SOFT || par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH)
         && par.compressed) {
-        Debug(Debug::WARNING) << "Compressed database cannot be combined with --createdb-mode " << par.createdbMode << "\n";
-        Debug(Debug::WARNING) << "We recompute with --compressed 0\n";
+        if (MMseqsNode::isMaster()) {
+            Debug(Debug::WARNING) << "Compressed database cannot be combined with --createdb-mode " << par.createdbMode << "\n";
+            Debug(Debug::WARNING) << "We recompute with --compressed 0\n";
+        }
         par.compressed = 0;
     }
 
@@ -1583,14 +1634,16 @@ int createdb(int argc, const char **argv, const Command& command) {
     }
 
     if (par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH && par.identifierOffset != 0) {
-        Debug(Debug::WARNING) << "Identifier offset cannot be combined with --createdb-mode " << par.createdbMode << "\n";
-        Debug(Debug::WARNING) << "We recompute with --id-offset 0\n";
+        if (MMseqsNode::isMaster()) {
+            Debug(Debug::WARNING) << "Identifier offset cannot be combined with --createdb-mode " << par.createdbMode << "\n";
+            Debug(Debug::WARNING) << "We recompute with --id-offset 0\n";
+        }
         par.identifierOffset = 0;
     }
 
-    if (par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH && par.dbType == 2) {
+    if (par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH && par.dbType == 2 && MMseqsNode::isMaster()) {
         Debug(Debug::WARNING) << "Nucleotide database cannot be combined with --createdb-mode " << par.createdbMode << "\n";
-        Debug(Debug::WARNING) << "We recompute with --dbtype 1\n";
+        Debug(Debug::WARNING) << "We write an amino acid database instead\n";
     }
 
     if(par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH) {

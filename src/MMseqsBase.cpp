@@ -86,7 +86,7 @@ std::vector<Command> baseCommands = {
         {"easy-lin8clust",       easylin8clust,        &par.easylin8clustworkflow, COMMAND_EASY,
                 "Fast linear time clustering of protein FASTA files on one or many nodes",
                 "mmseqs easy-lin8clust examples/DB.fasta result tmp\n\n"
-                "# Many nodes of an sbatch allocation, tmp shared by the nodes (srun needs -c)\n"
+                "# Many nodes of an sbatch allocation, result and tmp shared by the nodes (srun needs -c)\n"
                 "mmseqs easy-lin8clust *.fasta result /shared/tmp --node-runner \"srun --kill-on-bad-exit=1 -N 4 --ntasks-per-node=1 -c 64\"\n\n"
                 "# Lin8clust output, one part per node\n"
                 "#  - result_rep_seq.fasta.<node>: Representative sequences\n"
@@ -314,7 +314,7 @@ std::vector<Command> baseCommands = {
                                                            {"clusterDB", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::clusterDb },
                                                            {"tmpDir", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::directory }}},
         {"lin8clust",         lin8clust,         &par.lin8clustworkflow,          COMMAND_MAIN,
-                "Fast linear time clustering of a --createdb-mode 3 database on one or many nodes",
+                "Fast linear time clustering of a linfinity database (--createdb-mode 3) on one or many nodes",
                 "# Linear-time clustering of FASTA file\n"
                 "mmseqs createdb examples/DB.fasta sequenceDB --createdb-mode 3\n"
                 "mmseqs lin8clust sequenceDB clusterDB tmp\n\n"

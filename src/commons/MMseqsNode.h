@@ -2,12 +2,14 @@
 #define MMSEQS_NODE_H
 
 #include "IndexTypes.h"
+#include "Debug.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
 #include <string>
 #include <vector>
+#include <sys/stat.h>
 
 class Timer;
 class Parameters;
@@ -43,15 +45,19 @@ public:
     static inline bool isMaster() {
         return rank == MASTER;
     }
+    // with two or more nodes the master only clusters
+    static inline unsigned int getFirstAlignNode() {
+        return (count > 1) ? 1 : 0;
+    }
 
-    static void sleepBeforePoll(unsigned int polls, unsigned int maxShift = 4);
-    // a --local-tmp that cannot be used is reported and the run goes on in the shared folder
     static void reportUnusableLocalTmp(const std::string &reason);
+    static std::string checkLocalTmp(const Parameters &par);
 
     class WaitWarning {
     public:
         WaitWarning();
         void check(const std::string &what);
+        bool isDue() const;
         void reset();
 
     private:
@@ -59,30 +65,103 @@ public:
         size_t nextSeconds;
     };
 
-    static void publishFile(const std::string &file, const std::string &content);
-    static std::string readFile(const std::string &file);
     static void publishRunFile(const std::string &file, const std::string &content);
     static std::string waitForRunFile(const std::string &file);
+    static bool readRunFile(const std::string &file, std::string &content);
     static void waitForRunFilesChange(const std::string &prefix, std::string &content);
     static std::string gatherRunFiles(const std::string &prefix);
+    static void listDirectory(const std::string &directory, std::vector<std::string> &names);
 
-    static void publishLog(FILE *file, const std::string &log, size_t key, size_t size, size_t takenItemCount = 0);
-    static bool readLogProgress(const std::string &log, size_t &key, size_t &size, size_t *takenItemCount = NULL);
+    struct PolledFile {
+        PolledFile() : fd(-1), isModeKnown(false), isOpenedPerRead(false), isRenamedOnPublish(false), invalidLineSince(0), invalidLineAttempts(0) {}
+        explicit PolledFile(const std::string &file, bool isRenamedOnPublish = false)
+            : file(file), fd(-1), isModeKnown(false), isOpenedPerRead(false), isRenamedOnPublish(isRenamedOnPublish), invalidLineSince(0), invalidLineAttempts(0) {}
+        PolledFile(const PolledFile &) = delete;
+        PolledFile &operator=(const PolledFile &) = delete;
+        ~PolledFile();
+        void publish(const std::string &content);
+        bool read(std::string &content);
+        // 0 while missing, a transient error is retried
+        size_t read(char *data, size_t size, size_t offset);
+        void decideMode();
+
+        std::string file;
+        int fd;
+        bool isModeKnown;
+        bool isOpenedPerRead;
+        // writer and readers of the file set it, a kept fd would read the replaced file
+        bool isRenamedOnPublish;
+        std::vector<char> buffer;
+        time_t invalidLineSince;
+        unsigned int invalidLineAttempts;
+    };
+
+    // a stream cannot write its lost pages again
+    static void publishLog(FILE *file, const std::string &log, PolledFile &progress, size_t key, size_t size);
+    static void publishLog(int &fd, const std::string &log, PolledFile &progress, size_t key, const char *data, size_t size, size_t offset);
     static void waitForLog(const std::string &log, size_t &key, size_t &size);
     static bool readLog(const std::string &log, size_t from, size_t to, char *data, bool wait = true);
     static void removeLog(const std::string &log);
 
-    static void publishExchangeFile(FILE *file, const std::string &fileName, size_t size, const std::string &indexFile, const std::vector<uint64_t> &line);
-    static size_t readExchangeIndexLines(const std::string &indexFile, size_t firstLine, size_t lineWords, std::vector<uint64_t> &lines);
-    static size_t waitForExchangeIndexLines(const std::string &indexFile, size_t &nextLine, size_t lineWords, std::vector<uint64_t> &lines, bool wait);
+    struct LogWriter {
+        explicit LogWriter(const std::string &file) : file(file), fd(-1), chunks(0), offset(0) {}
+        std::string file;
+        int fd;
+        uint64_t chunks;
+        size_t offset;
+    };
+    // end of the chunks read so far, a failed checksum is a chunk not fully visible yet
+    struct LogReader {
+        explicit LogReader(const std::string &file = "") : file(file), offset(0), chunks(0), key(0), size(0), failedSince(0), failedReads(0) {}
+        std::string file;
+        size_t offset;
+        uint64_t chunks;
+        size_t key;
+        size_t size;
+        time_t failedSince;
+        size_t failedReads;
+        std::vector<char> buffer;
+    };
+    static void appendLog(LogWriter &log, size_t key, const char *data, size_t size);
+    // appends new chunks to words, at least one, then until maxSize bytes
+    static bool readLog(LogReader &log, std::vector<uint64_t> &words, size_t maxSize);
+    static std::string describeLog(const LogReader &log);
+
+    // a call on a shared file, other threads see it until it returns
+    class IoCall {
+    public:
+        IoCall(const char *op, const char *file);
+        IoCall(const char *op, const std::string &file) : IoCall(op, file.c_str()) {}
+        ~IoCall();
+        // oldest call in flight for a second or more, empty without one
+        static std::string describeOldest();
+        struct Slot;
+
+    private:
+        Slot *slot;
+    };
+
+    // a wrong header ends the run unless mayRewrite, which needs region checksums for the data
+    static void checkExchangeFile(const std::string &fileName, size_t size, uint64_t exchangeFileNumber, const char *stage, bool mayRewrite);
+    static void publishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, size_t size, const std::string &indexFile, const std::vector<uint64_t> &line,
+                                    bool mayRewrite);
+    // a written line that stays invalid ends the run
+    static size_t readExchangeIndexLines(PolledFile &index, size_t firstLine, size_t lineWords, std::vector<uint64_t> &lines);
     static const size_t EXCHANGE_FILE_HEADER_BYTES = 2 * sizeof(uint64_t);
-    static FILE *createExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber, const char *mode = "w");
+    static FILE *createExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber);
     static void writeExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber, const char *data, size_t size, const std::string &indexFile,
                                   const std::vector<uint64_t> &line, int threads);
+    // data bytes written with the header, the caller writes the rest
+    static size_t getExchangeHeadSize(size_t size);
+    static void finishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, const char *data, size_t size, const std::string &indexFile,
+                                   const std::vector<uint64_t> &line, int writeError);
     static int tryOpenExchangeFile(const std::string &file, size_t expectedSize, uint64_t expectedNumber,
                                    size_t &observedSize, uint64_t &observedNumber, int &lastError, int openFlags = 0);
     static int waitForExchangeFile(const std::string &file, size_t size, uint64_t exchangeFileNumber);
-    static bool tryPreadAll(int fd, char *data, size_t size, size_t offset, int &readError);
+    static uint64_t getExchangeFileMagic();
+    static uint64_t getRecordChecksum(const char *data, size_t size);
+    static std::string describeExchangeFile(size_t size, size_t observedSize, uint64_t fileNumber, uint64_t observedFileNumber, int error);
+    static void checkRegion(const char *data, size_t size, uint64_t checksum, const char *fileName, size_t fileOffset);
 
     static std::string barrier(const std::string &file, const std::string &content = "");
     static void removeOnceRead(const std::string &file);
@@ -91,33 +170,34 @@ public:
     static void addPhaseTime(std::string &content, const std::string &phase, Timer &timer);
     static void addPhaseSeconds(std::string &content, const std::string &phase, double seconds);
     static void addNodeLog(const std::string &values);
+    static void writeNodeLog(const std::string &file);
+    // for a Debug::Progress(100)
+    static void printProgress(Debug::Progress &progress, size_t before, size_t after, size_t total);
+    static std::string formatBytes(size_t bytes);
 
     class WorkQueue {
     public:
         WorkQueue(const std::string &name, size_t itemCount);
         size_t takeNextItem();
-        size_t takeNextItemInOrder();
-        size_t getTakenItemCount() const;
-        unsigned int getNode(size_t item) const;
         void removeTakenItemFiles();
+        size_t getItemCount(size_t node) const;
 
     private:
         bool takeItem(size_t item);
+        size_t getItem(size_t node, size_t round) const;
 
         const std::string name;
         const size_t itemCount;
-        size_t nextItem;
-        size_t nextOrderedItem;
+        size_t nextRound;
         std::vector<size_t> itemsLeft;
         size_t nextNode;
     };
 
     static size_t getSmallestMemoryLimit(const std::string &file, size_t memoryLimit, int threads = 0, const std::string &localDirectory = "", size_t *localNodes = NULL);
-    // Reserve tmpfs sequence copies only in linfinity paths; localCopyBytes is for a module-owned copy.
-    static size_t getMemoryLimit(const Parameters &par, size_t localCopyBytes = 0);
 
     struct ExchangeReader {
         FILE *file;
+        std::string fileName;
         size_t pos;
         size_t end;
         std::vector<char> buffer;
@@ -127,10 +207,21 @@ public:
         size_t lastRecord;
         char *ownRecords;
         size_t punchEnd;
+        std::vector<char> encoded;
+        size_t encodedPos;
+        size_t encodedEnd;
+        ClusterPair previous;
     };
+
+    // threadOffsets and cuts become encoded offsets
+    static void encodeExchangeRecords(const char *records, std::vector<size_t> &threadOffsets, std::vector<size_t> &cuts, size_t skipBegin, size_t skipEnd,
+                                      bool isClusterPair, bool (*compare)(const ClusterPair &, const ClusterPair &), std::vector<std::vector<char> > &threadRecords);
 
     static size_t writeExchangeTable(int fd, const std::string &fileName, const std::vector<size_t> &flushOffsets, size_t columns, const std::vector<size_t> &tail, size_t tableOffset);
     static void readExchangeTableColumns(int fd, const std::string &fileName, size_t tableOffset, size_t flushCount, size_t column, std::vector<size_t> &offsets);
+    // table, its offset and flush count end the file
+    static size_t closeExchangeTableFile(FILE *file, const std::string &fileName, const std::vector<size_t> &flushOffsets, size_t columns, size_t tableOffset);
+    static int openExchangeTableFile(const std::string &fileName, size_t &tableOffset, size_t &flushCount);
     static size_t getExchangeFileOffset(size_t offset, size_t ownBegin, size_t ownEnd) {
         return offset - (std::min(offset, ownEnd) - std::min(offset, ownBegin));
     }
@@ -181,6 +272,7 @@ public:
         const std::vector<size_t> &nodeKeyOffsets;
         std::vector<size_t> *balancedKeyOffsets;
         std::vector<size_t> binOffsets;
+        std::vector<size_t> binByteOffsets;
         std::vector<size_t> indexData;
         size_t writtenSize;
         size_t keptPairCount;
@@ -191,10 +283,14 @@ public:
                                         uint64_t *representativeBits = NULL, const std::vector<size_t> &cluKeyOffsets = std::vector<size_t>(), size_t firstKey = 0, size_t keyCount = 0,
                                         std::vector<size_t> *balancedKeyOffsets = NULL);
     static void removeExchanges(const std::string &prefix, const std::string &lastExchange, const std::vector<std::string> &exchanges, std::string phaseValues = "");
+    static size_t findSplitEnd(DBReader<DBKeyType> &cluDb, size_t splitBegin, size_t splitOffset, size_t splitSize, size_t splitEntries, size_t entryEnd);
+    static std::string getSeedMemberRequestsFile(const std::string &db, size_t node);
 
     static void readKeyBits(int fd, const std::string &fileName, size_t fileOffset, size_t fileFirstKey, size_t from, size_t to, size_t firstKey, uint64_t *bits);
     static uint64_t *readRepresentativeBits(const std::string &db, const std::vector<size_t> &fileKeyOffsets, size_t firstKey, size_t keyCount);
-    static void writeRepresentativeBits(const std::string &db, DBReader<DBKeyType> &seqDbr, const uint64_t *bits, size_t firstKey, size_t keyCount);
+    static void writeRepresentativeBits(const std::string &db, DBReader<DBKeyType> &seqDbr, const uint64_t *bits, size_t firstKey, size_t keyCount,
+                                        const std::vector<size_t> &rangeSeedMemberCounts = std::vector<size_t>());
+    static void gatherRepresentativeIndex(const std::string &db);
 
     static std::vector<size_t> getClusterKeyOffsets(const std::string &barrierFile, const std::string &clu, size_t keyCount, const std::string &firstKeySource = "");
     static std::vector<size_t> getBalancedClusterKeyOffsets(const std::string &file, const std::string &clu, size_t keyCount);

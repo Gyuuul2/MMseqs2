@@ -18,7 +18,6 @@ int result2flat(int argc, const char **argv, const Command &command) {
     Parameters &par = Parameters::getInstance();
     par.parseParameters(argc, argv, command, true, 0, 0);
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db1.c_str())) & Parameters::DBTYPE_EXTENDED_LINFINITY;
-    // linfinity: every node writes <out>.<node>
     std::string nodeSuffix = isLinfinity ? "." + SSTR(MMseqsNode::rank) : "";
 
     DBReader<DBKeyType> querydb_header(par.hdr1.c_str(), isLinfinity ? (par.db1 + ".file_keys").c_str() : par.hdr1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX|DBReader<DBKeyType>::USE_DATA|DBReader<DBKeyType>::USE_LINFINITY);
@@ -40,13 +39,16 @@ int result2flat(int argc, const char **argv, const Command &command) {
     }
 
     std::string fastaFile = par.db4 + nodeSuffix;
-    FILE *fastaFP = FileUtil::openAndDelete(fastaFile.c_str(), "w");
+    FILE *fastaFP = isLinfinity ? FileUtil::openAndDelete(fastaFile.c_str(), "w") : fopen(fastaFile.c_str(), "w");
 
-    // linfinity: splits of the node file keys whose sequences and names fit
+    // splits of the node keys whose sequences and names fit
     std::vector<size_t> splitKeyOffsets;
     std::vector<size_t> cluKeyOffsets;
+    Timer timer;
+    double waitSeconds = 0;
     if (isLinfinity) {
-        cluKeyOffsets = MMseqsNode::getClusterKeyOffsets(par.db4 + ".cluster_key_offsets", par.db3, seqDbr.getSize());
+        cluKeyOffsets = MMseqsNode::getClusterKeyOffsets(par.db3 + "_fasta.cluster_key_offsets", par.db3, seqDbr.getSize());
+        waitSeconds = timer.getTimediff();
         std::vector<size_t> fileKeyOffsets = seqDbr.getFileKeyOffsets(MMseqsNode::count);
         size_t fileFirstKey = fileKeyOffsets[MMseqsNode::rank];
         size_t fileEndKey = fileKeyOffsets[MMseqsNode::rank + 1];
@@ -66,6 +68,7 @@ int result2flat(int argc, const char **argv, const Command &command) {
                 splitKeyOffsets.push_back(keyEnd);
             }
         }
+        Debug(Debug::INFO) << "Writing the representative sequences to " << par.db4 << ".<node>, one file per node\n";
     }
     size_t splitCount = isLinfinity ? splitKeyOffsets.size() - 1 : 1;
 
@@ -74,12 +77,19 @@ int result2flat(int argc, const char **argv, const Command &command) {
     std::vector<std::string> taskFastaText(tasksPerBatch);
     std::vector<size_t> taskOffsets(tasksPerBatch + 1);
     size_t fastaBytes = 0;
+    // file bytes from writtenBytes to fastaBytes, written in aligned pieces
+    std::vector<char> writeBuffer;
+    size_t writtenBytes = 0;
     std::vector<DBKeyType> repKeys;
-    Timer timer;
+    timer.reset();
     double loadSeconds = 0;
     double formatSeconds = 0;
     double writeSeconds = 0;
+    Debug::Progress progress(splitCount);
     for (size_t split = 0; split < splitCount; split++) {
+        if (isLinfinity) {
+            progress.updateProgress();
+        }
         size_t splitEnd = isLinfinity ? 0 : dbr_data.getSize();
         if (isLinfinity) {
             querydb_header.loadData(splitKeyOffsets[split], splitKeyOffsets[split + 1]);
@@ -129,7 +139,7 @@ int result2flat(int argc, const char **argv, const Command &command) {
                         buffer.append(headerStr);
                         buffer.push_back('\n');
 
-                        // linfinity: sequence with newline, without null byte
+                        // sequence with newline, without the null byte
                         if (isLinfinity) {
                             buffer.append(seqDbr.getData(key, thread_idx), seqDbr.getSeqLen(key) + 1);
                             continue;
@@ -189,10 +199,28 @@ int result2flat(int argc, const char **argv, const Command &command) {
             for (size_t task = batchBegin; task < batchEnd; task++) {
                 taskOffsets[task - batchBegin + 1] = taskOffsets[task - batchBegin] + taskFastaText[task - batchBegin].size();
             }
+            if (isLinfinity) {
+                size_t bufferedBytes = taskOffsets[batchEnd - batchBegin] - writtenBytes;
+                if (writeBuffer.size() < bufferedBytes) {
+                    writeBuffer.resize(bufferedBytes);
+                }
 #pragma omp parallel for schedule(dynamic, 1)
-            for (size_t task = batchBegin; task < batchEnd; task++) {
-                const std::string &buffer = taskFastaText[task - batchBegin];
-                FileUtil::pwriteAll(fileno(fastaFP), fastaFile.c_str(), buffer.data(), buffer.size(), taskOffsets[task - batchBegin]);
+                for (size_t task = batchBegin; task < batchEnd; task++) {
+                    const std::string &buffer = taskFastaText[task - batchBegin];
+                    memcpy(writeBuffer.data() + taskOffsets[task - batchBegin] - writtenBytes, buffer.data(), buffer.size());
+                }
+                // concurrent writes share no page
+                size_t alignedBytes = bufferedBytes / BatchReader::MAX_READ_REQUEST_SIZE * BatchReader::MAX_READ_REQUEST_SIZE;
+#pragma omp parallel for schedule(dynamic, 1)
+                for (size_t offset = 0; offset < alignedBytes; offset += BatchReader::MAX_READ_REQUEST_SIZE) {
+                    FileUtil::pwriteAll(fileno(fastaFP), fastaFile.c_str(), writeBuffer.data() + offset, BatchReader::MAX_READ_REQUEST_SIZE, writtenBytes + offset);
+                }
+                memmove(writeBuffer.data(), writeBuffer.data() + alignedBytes, bufferedBytes - alignedBytes);
+                writtenBytes += alignedBytes;
+            } else {
+                for (size_t task = batchBegin; task < batchEnd; task++) {
+                    fwrite(taskFastaText[task - batchBegin].data(), sizeof(char), taskFastaText[task - batchBegin].size(), fastaFP);
+                }
             }
             fastaBytes = taskOffsets[batchEnd - batchBegin];
             writeSeconds += timer.getTimediff();
@@ -200,17 +228,22 @@ int result2flat(int argc, const char **argv, const Command &command) {
         }
     }
 
-    if (fclose(fastaFP) != 0) {
+    if (isLinfinity) {
+        FileUtil::pwriteAll(fileno(fastaFP), fastaFile.c_str(), writeBuffer.data(), fastaBytes - writtenBytes, writtenBytes);
+        FileUtil::closeSharedFile(fastaFP, fastaFile);
+    } else if (fclose(fastaFP) != 0) {
         Debug(Debug::ERROR) << "Cannot close file " << fastaFile << "\n";
         EXIT(EXIT_FAILURE);
     }
     if (isLinfinity) {
-        writeSeconds += timer.getTimediff();
+        double closeSeconds = timer.getTimediff();
         std::string phaseValues;
+        MMseqsNode::addPhaseSeconds(phaseValues, "waiting for the other nodes", waitSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "loading sequences", loadSeconds);
         MMseqsNode::addPhaseSeconds(phaseValues, "formatting sequences", formatSeconds);
-        MMseqsNode::addPhaseSeconds(phaseValues, "writing sequences", writeSeconds);
+        MMseqsNode::addPhaseSeconds(phaseValues, "writing sequences", writeSeconds + closeSeconds);
         MMseqsNode::addNodeLog(phaseValues);
+        MMseqsNode::writeNodeLog(par.db3 + "_fasta");
         seqDbr.close();
     } else {
         targetdb_header.close();

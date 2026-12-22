@@ -4,9 +4,12 @@
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
+
+#include "Timer.h"
 
 #ifdef HAVE_IO_URING
 struct io_uring_sqe;
@@ -16,9 +19,6 @@ struct io_uring_cqe;
 enum StorageKind { STORAGE_LOCAL_FLASH, STORAGE_LOCAL_DISK, STORAGE_MEMORY, STORAGE_PARALLEL_FS, STORAGE_NFS, STORAGE_UNKNOWN };
 StorageKind getStorageKind(int fd);
 const char *getStorageName(StorageKind storage);
-// MMSEQS_IO_MODE
-enum IoMode { IO_MODE_AUTO, IO_MODE_BUFFERED, IO_MODE_DIRECT };
-IoMode getIoMode();
 
 class BatchReader {
 public:
@@ -50,10 +50,18 @@ public:
     int getMaxInflightRequests() const {
         return maxInflightRequests;
     }
+    bool usesIoUring() const {
+#ifdef HAVE_IO_URING
+        return ringFd >= 0;
+#else
+        return false;
+#endif
+    }
 
 private:
     void startRead(const std::vector<ReadRequest> &requests, bool callingThreadReads);
     void readWithPread();
+    bool retryRead(const ReadRequest &request, int &error);
 
     StorageKind storage;
     int maxInflightRequests;
@@ -71,6 +79,9 @@ private:
     bool isRingWorkerCountLimited;
     unsigned int inflightReadRequestCount;
     unsigned int inflightReadLimit;
+    std::vector<ReadRequest> failedReadRequests;
+    int failedReadError;
+    const char *failedReadFileName;
     char *ring;
     size_t ringSize;
     io_uring_sqe *sqes;
@@ -93,6 +104,9 @@ public:
     void write(int fd, const char *fileName, const char *data, size_t size, size_t fileOffset);
     // no caller may be in write
     void waitWrites();
+    // waiting callers or write threads call report about every reportSeconds, waitWrites at the end
+    void setReport(const std::function<void(size_t)> &report, double reportSeconds);
+    // seconds with a caller waiting for a buffer or in waitWrites
 
 private:
     static const size_t BUFFER_SIZE = 64 * 1024 * 1024;
@@ -115,6 +129,8 @@ private:
     };
     void queueCopiedBuffer(Buffer *buffer);
     void writeBuffers(char *joinedWrites);
+    void wait(std::unique_lock<std::mutex> &lock);
+    void reportIfDue(std::unique_lock<std::mutex> &lock, bool isDue);
 
     const size_t bufferSize;
     char *memory;
@@ -128,6 +144,11 @@ private:
     std::condition_variable freeCondition;
     std::condition_variable fullCondition;
     std::vector<std::thread> writeThreads;
+    size_t writtenBytes;
+    std::function<void(size_t)> report;
+    double reportSeconds;
+    Timer reportTimer;
+    bool isReporting;
 };
 
 #endif

@@ -13,10 +13,19 @@ class Sequence;
 // SWIPE: one query against one target per SIMD lane
 class SwipeAligner {
 public:
-    SwipeAligner(BaseMatrix *subMat, size_t maxSeqLen, bool aaBiasCorrection, float aaBiasCorrectionScale, int gapOpen, int gapExtend);
+    // one per matrix and scale, shared by all aligners
+    struct BiasTable {
+        std::vector<int8_t> bias;
+        std::vector<int> offsets;
+    };
+
+    SwipeAligner(BaseMatrix *subMat, const BiasTable *biasTable, size_t maxSeqLen, bool aaBiasCorrection, int gapOpen, int gapExtend);
     ~SwipeAligner();
 
     void initQuery(const Sequence *query);
+
+    static BiasTable createBiasTable(const BaseMatrix *subMat, float scale);
+    static void computeQueryBias(BaseMatrix *subMat, const Sequence *q, bool aaBiasCorrection, const BiasTable &biasTable, std::vector<int8_t> &bias);
 
     // word 0 starts in 8 bit lanes, 1 in 16 bit, 2 if 16 bit saturates
     void alignForward(size_t count, const unsigned char *const *targets, const int *targetLengths, s_align *aligns);
@@ -24,7 +33,6 @@ public:
     void alignBanded(size_t count, const unsigned char *const *targets, const int *targetLengths, const int *diagonals,
                      s_align *aligns, std::string *backtraces, const int *columnEnds, const int *minScores);
 
-    // frees the buffers that grow with the batches; the next batch allocates them again
     void release();
 
 private:
@@ -50,16 +58,15 @@ private:
                    s_align *aligns, std::string *backtraces);
 
     BaseMatrix *subMat;
+    const BiasTable *biasTable;
     int alphabetSize;
     bool aaBiasCorrection;
-    float aaBiasCorrectionScale;
     int gapOpen;
     int gapExtend;
 
     int queryLength;
     std::vector<unsigned char> query;
     std::vector<int8_t> bias;
-    float *queryBiasBuffer;
 
     int matrixBias;
     int byteBias;
@@ -95,12 +102,11 @@ class SwipeExtender {
 public:
     static const int LANES = VECSIZE_INT * 4;
 
-    SwipeExtender(BaseMatrix *subMat, size_t maxSeqLen, bool aaBiasCorrection, float aaBiasCorrectionScale, int gapOpen, int gapExtend);
+    SwipeExtender(BaseMatrix *subMat, int gapOpen, int gapExtend, size_t memoryLimit, int threads);
     ~SwipeExtender();
 
-    size_t addQuery(const Sequence *query);
+    size_t addQuery(const Sequence *query, const int16_t *queryBias);
     void clearQueries();
-    // frees the buffers that grow with the batches; the next batch allocates them again
     void release();
 
     void extendBanded(size_t count, const size_t *queryIds, const unsigned char *const *targets, const int *targetLengths, const int *seedQueries,
@@ -110,13 +116,6 @@ public:
         size_t pos = queryOffsets[queryId] + queryPos;
         return subMat->subMatrix[queries[pos]][targetLetter] + biases[pos];
     }
-
-    size_t extensionActiveLaneRowCount;
-    size_t extensionTotalLaneRowCount;
-    size_t byteExtensionActiveLaneRowCount;
-    size_t byteExtensionTotalLaneRowCount;
-    size_t longExtensionCount;
-    size_t rerunExtensionCount;
 
 private:
     // a dead cell is this far below the best score of its lane
@@ -137,19 +136,17 @@ private:
                     s_align *aligns, std::string *backtraces);
 
     BaseMatrix *subMat;
-    bool aaBiasCorrection;
-    float aaBiasCorrectionScale;
     int gapOpen;
     int gapExtend;
     int matrixBias;
+    size_t memoryLimit;
+    size_t threadMemory;
 
     // forward then reversed
     std::vector<unsigned char> queries;
     std::vector<int8_t> biases;
     std::vector<size_t> queryOffsets;
     std::vector<int> queryLengths;
-    std::vector<int8_t> bias;
-    float *queryBiasBuffer;
 
     int8_t *scoreRows;
 
