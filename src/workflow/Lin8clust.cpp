@@ -12,6 +12,7 @@
 extern void setLinclustWorkflowDefaults(Parameters *p);
 extern void setLinclust2AutomagicParameters(Parameters &par, bool isNucleotide, bool isLinfinity);
 extern void setLinclust2SecondIterationParameters(Parameters &par);
+extern void setLinclustClusthashParameters(Parameters &par, bool isLinclust2);
 
 int lin8clust(int argc, const char **argv, const Command& command) {
     Parameters& par = Parameters::getInstance();
@@ -94,8 +95,7 @@ int lin8clust(int argc, const char **argv, const Command& command) {
     }
 
     // # 0. clust hash
-    par.seqIdThr = std::max(0.9f, par.seqIdThr);
-    par.alphabetSize = MultiParam<NuclAA<int>>(NuclAA<int>(Parameters::CLUST_HASH_DEFAULT_ALPH_SIZE, 5));
+    setLinclustClusthashParameters(par, true);
     cmd.addVariable("CLUSTHASHFAST_PAR", par.createParameterString(par.clusthashfast).c_str());
 
     std::string program = tmpDir + "/lin8clust.sh";

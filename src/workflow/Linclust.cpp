@@ -69,6 +69,12 @@ void setLinclust2SecondIterationParameters(Parameters &par) {
     }
 }
 
+// clusthash members are not aligned, linclust2 halves their seq. id distance
+void setLinclustClusthashParameters(Parameters &par, bool isLinclust2) {
+    par.seqIdThr = isLinclust2 ? std::max(0.9f, (1.0f + par.seqIdThr) / 2.0f) : std::max(0.9f, par.seqIdThr);
+    par.alphabetSize = MultiParam<NuclAA<int>>(NuclAA<int>(Parameters::CLUST_HASH_DEFAULT_ALPH_SIZE, 5));
+}
+
 int linclust(int argc, const char **argv, const Command& command) {
     Parameters& par = Parameters::getInstance();
     setLinclustWorkflowDefaults(&par);
@@ -277,8 +283,7 @@ int linclust(int argc, const char **argv, const Command& command) {
     }
     float prevSeqId = par.seqIdThr;
     // # 0. clust hash
-    par.seqIdThr = std::max(0.9f, par.seqIdThr);
-    par.alphabetSize = MultiParam<NuclAA<int>>(NuclAA<int>(Parameters::CLUST_HASH_DEFAULT_ALPH_SIZE, 5));
+    setLinclustClusthashParameters(par, par.linclustVersion == 2);
     cmd.addVariable("CLUSTHASH", par.clustHash ? "TRUE" : NULL);
     cmd.addVariable("CLUSTHASH_PAR", par.createParameterString(par.clusthash).c_str());
     cmd.addVariable("CLUSTHASHFAST_PAR", par.createParameterString(par.clusthashfast).c_str());
