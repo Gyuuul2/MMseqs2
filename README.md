@@ -152,7 +152,7 @@ To search with multiple servers, call the `search` or `cluster` workflow with th
     RUNNER="mpirun -pernode -np 42" mmseqs search queryDB targetDB resultDB tmp
 
 ### Clustering billions of sequences on many nodes (lin8clust)
-`easy-lin8clust` and `lin8clust` run the steps of `linclust --linclust-version 2` (`clusthashfast`, `kmermatcher`, `align2clust` and `mergeclusters`) on one or many nodes. They cluster protein sequences only. The nodes exchange data only through files, so the database, the temporary folder and the output have to be on storage shared by all nodes.
+`easy-lin8clust` and `lin8clust` run the steps of `linclust --linclust-version 2` (`clusthashfast`, `kmermatcher`, `align2clust` and `mergeclusters`) on one or many nodes. They cluster protein and nucleotide sequences. The nodes exchange data only through files, so the database, the temporary folder and the output have to be on storage shared by all nodes.
 
 Inside a SLURM allocation, pass the command that starts one task per node with `--node-runner`. `srun` steps do not inherit `--cpus-per-task`, so give `-c`:
 

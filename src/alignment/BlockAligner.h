@@ -22,6 +22,10 @@ public:
     void initQuery(Sequence* query);
     void setQuery(Sequence* query);
     const int16_t* getQueryCompBias();
+    // identities compare nucleotide codes, the letters may be IUPAC or lower case
+    static const char* getIdentityData(Sequence* sequence) {
+        return Parameters::isEqualDbtype(sequence->getSeqType(), Parameters::DBTYPE_NUCLEOTIDES) ? reinterpret_cast<const char*>(sequence->numSequence) : sequence->getSeqData();
+    }
 
     typedef struct UngappedAln_res {
         int bitScore;
@@ -41,15 +45,17 @@ public:
             bitScore(bitScore), qcov(qcov), tcov(tcov), eval(eval), alnLen(alnLen), qStart(qStart), tStart(tStart), qEnd(qEnd), tEnd(tEnd), diagonalLen(diagonalLen), score(score), diagonal(diagonal) {}
     } UngappedAln_res;
 
+    // an exact diagonal is aligned alone, otherwise every diagonal equal to it modulo 2^16 is tried
     BlockAligner::UngappedAln_res ungappedAlign(
         Sequence* target,
-        const unsigned short diagonal
+        int diagonal,
+        bool isExactDiagonal = false
     );
-    // ungappedAlign of up to UNGAPPED_LANES targets on their diagonals, the targets in the SIMD lanes
-    void ungappedAlignTargets(Sequence** targets, const unsigned short* diagonals, size_t count, UngappedAln_res* results);
+    // ungappedAlign of up to UNGAPPED_LANES targets on their diagonals, the targets in the SIMD lanes, query and target lengths summing to at most 65536
+    void ungappedAlignTargets(Sequence** targets, const int* diagonals, size_t count, UngappedAln_res* results, bool isExactDiagonal);
     static const int UNGAPPED_LANES = VECSIZE_INT * 4;
     // heuristic best ungapped diagonal (queryPos - dbPos)
-    unsigned short computeBestDiagonal(Sequence* target, int minDiag, int maxDiag);
+    int computeBestDiagonal(Sequence* target, int minDiag, int maxDiag);
     BlockAligner::UngappedAln_res hammingDistance(
         Sequence* target, const unsigned short diagonal);
 
@@ -140,6 +146,7 @@ private:
     SizeRange range;
 
     bool compBiasCorrection;
+    bool hasQueryCompBias;
 
     int dbtype;
     // costs to open and extend a gap
@@ -168,6 +175,18 @@ private:
 
     UngappedAln_res getUngappedAlnRes(Sequence* target, const DistanceCalculator::LocalAlignment& alignment);
     std::vector<int16_t> laneScores;
+
+    // ungappedAlignmentByDiagonal, in byte lanes if hasUngappedDiagonalTables
+    DistanceCalculator::LocalAlignment ungappedAlignDiagonal(Sequence* target, int diagonal);
+    struct UngappedDiagonalTables {
+        int8_t rowOffsets[UNGAPPED_LANES];
+        int8_t pairScores[2][UNGAPPED_LANES];
+        int8_t transposeUp[4][UNGAPPED_LANES];
+        int8_t transposeDown[4][UNGAPPED_LANES];
+        int8_t transposeMask[4][UNGAPPED_LANES];
+        int8_t laneGroupMask[VECSIZE_INT / 4][UNGAPPED_LANES];
+    } ungappedDiagonalTables;
+    bool hasUngappedDiagonalTables;
 
     // computeBestDiagonal
     int8_t* diagSubMatrix;
