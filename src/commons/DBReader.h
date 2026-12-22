@@ -317,8 +317,8 @@ public:
         return ((__atomic_load_n(&entryMarks[id / 64], __ATOMIC_RELAXED) >> (id % 64)) & 1) != 0;
     }
     // every thread of the team must call it; bytes: entry lengths, with an index file sizeof(Index) more per entry
-    void loadMarkedEntries(size_t bytes);
-    size_t getBufferSizeAfterLoad(size_t bytes) const { return std::max(loadedBuffer.allocatedSize, bytes); }
+    // into the buffer of the caller if they fit, otherwise into an own one
+    void loadMarkedEntries(size_t bytes, char *buffer = NULL, size_t bufferSize = 0);
     size_t getMarkedEntriesMemory() const { return (size / 64 + 1) * (sizeof(uint64_t) + sizeof(LoadedEntries)); }
     // read buffer of each thread in loadMarkedEntries
     static const size_t MARKED_READ_SIZE = 1024 * 1024;

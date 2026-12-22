@@ -18,6 +18,7 @@
 #include "NucleotideMatrix.h"
 #include "MemoryMapped.h"
 #include <atomic>
+#include <climits>
 #include <cstdlib>
 #include <thread>
 #include <mutex>
@@ -62,6 +63,8 @@ struct KeyBits {
 
 // accepted targets of a result whose members are not checked yet
 struct WaitingResult {
+    // a copy, the members replace the sequences of the window
+    std::string repSeq;
     std::vector<DBLocalId> memberIds;
     std::vector<std::pair<size_t, unsigned short>> targets;
     std::string aln;
@@ -1273,13 +1276,13 @@ static void writeIndexByPosition(DBReader<DBKeyType> &reader, char *indexText, s
     size_t splits = std::max((positionCount + splitSize - 1) / splitSize, (size_t) 1);
     size_t bufferSize = std::max(std::min(splitSize, memory / (static_cast<size_t>(threads) * splits * sizeof(DBReader<DBKeyType>::Index))), (size_t) 1);
     size_t *splitCounts = new(std::nothrow) size_t[splits];
-    Util::checkAllocation(splitCounts, "Can not allocate splitCounts memory in align2clust");
+    Util::checkAllocation(splitCounts, "Can not allocate splitCounts memory in Align2Clust");
     memset(splitCounts, 0, splits * sizeof(size_t));
     size_t entryCount = 0;
 #pragma omp parallel reduction(+: entryCount)
     {
         DBReader<DBKeyType>::Index *splitBuffers = new(std::nothrow) DBReader<DBKeyType>::Index[splits * bufferSize];
-        Util::checkAllocation(splitBuffers, "Can not allocate splitBuffers memory in align2clust");
+        Util::checkAllocation(splitBuffers, "Can not allocate splitBuffers memory in Align2Clust");
         std::vector<size_t> bufferCounts(splits, 0);
         std::vector<DBReader<DBKeyType>::Index> entries;
 #pragma omp for schedule(dynamic, 16)
@@ -1317,7 +1320,7 @@ static void writeIndexByPosition(DBReader<DBKeyType> &reader, char *indexText, s
         EXIT(EXIT_FAILURE);
     }
     DBReader<DBKeyType>::Index *splitEntries = new(std::nothrow) DBReader<DBKeyType>::Index[2 * splitSize];
-    Util::checkAllocation(splitEntries, "Can not allocate splitEntries memory in align2clust");
+    Util::checkAllocation(splitEntries, "Can not allocate splitEntries memory in Align2Clust");
     for (size_t split = 0; split < splits; split++) {
         size_t first = split * splitSize;
         FileUtil::preadAll(fd, file.c_str(), (char *) splitEntries, splitCounts[split] * sizeof(DBReader<DBKeyType>::Index), first * sizeof(DBReader<DBKeyType>::Index));
@@ -1344,6 +1347,14 @@ static void writeIndexByPosition(DBReader<DBKeyType> &reader, char *indexText, s
 
 static const size_t PREF_INDEX_WINDOWS = 4;
 static const size_t PREF_INDEX_WINDOWS_LEFT = 2;
+// minimum window share of the waiting results
+static const double MIN_WAITING_SHARE = 0.125;
+
+// shortest and longest member length, USHRT_MAX if unknown
+struct MemberLengths {
+    unsigned short shortest;
+    unsigned short longest;
+};
 
 struct WindowPlan {
     // not available to the reorder buffer
@@ -1353,7 +1364,7 @@ struct WindowPlan {
     size_t sequenceBytes;
     size_t prefBufferSize;
     size_t prefIndexReps;
-    // for the sequences
+    // for the sequences, in windows also for the prefilter
     size_t freeMemory;
     bool isPrefBatched;
     bool canReadSequencesInWindows;
@@ -1361,6 +1372,7 @@ struct WindowPlan {
     bool isSequenceWindowed;
     bool areMembersWindowed;
     bool isSeqIndexWindowed;
+    // false if the cluster entries are mapped
     bool isClusterLoaded;
 };
 
@@ -1370,8 +1382,8 @@ static size_t getPrefIndexReps(size_t freeMemory, size_t sequenceBytes, size_t d
     return std::min(dbSize, std::max(PREF_INDEX_WINDOWS * swipeQueueReps, static_cast<size_t>(static_cast<double>(freeMemory) / std::max(prefIndexBytes + sequenceBytes, (size_t) 1) * dbSize)));
 }
 
-// one window of the prefilter index and of the prefilter, the rest for the sequences
-static WindowPlan planSequenceWindows(WindowPlan plan, size_t memoryLimit, size_t usedMemory, size_t prefBytes, size_t dbSize, size_t swipeQueueReps, bool areMembersWindowed) {
+// one window of the prefilter index, the rest for the prefilter and the sequences
+static WindowPlan planSequenceWindows(WindowPlan plan, size_t memoryLimit, size_t usedMemory, size_t dbSize, size_t swipeQueueReps, bool areMembersWindowed) {
     plan.isSequenceWindowed = true;
     plan.areMembersWindowed = areMembersWindowed;
     plan.reservedMemory = memoryLimit;
@@ -1380,8 +1392,6 @@ static WindowPlan planSequenceWindows(WindowPlan plan, size_t memoryLimit, size_
     // prefIds and waitingIds
     size_t prefIndexMemory = plan.prefIndexReps * (sizeof(DBReader<DBKeyType>::Index) + (areMembersWindowed ? 2 : 1) * sizeof(DBLocalId));
     plan.freeMemory = plan.splitMemory - std::min(plan.splitMemory, prefIndexMemory);
-    plan.prefBufferSize = std::min(plan.freeMemory / 8, prefBytes);
-    plan.freeMemory -= plan.prefBufferSize;
     return plan;
 }
 
@@ -1444,19 +1454,22 @@ static WindowPlan planWindows(DBReader<DBKeyType> &alnDbr, DBReader<DBKeyType> *
     size_t markMemory = seqDbr->getMarkedEntriesMemory() + ((cluSeqDbr != NULL) ? cluSeqDbr->getMarkedEntriesMemory() : 0);
     size_t minSequenceWindow = std::max(maxSeqLen + 2, markMemory);
     size_t usedMemory = indexBytes + alignMemory + markMemory + alnDbr.getMarkedEntriesMemory() + static_cast<size_t>(threads) * DBReader<DBKeyType>::MARKED_READ_SIZE;
-    // keep the cluster entries in memory if the windows stay large enough
-    size_t clusterMemory = (cluDbr != NULL && cluDbr->isCompressed() == DBReader<DBKeyType>::UNCOMPRESSED) ? cluDbr->getDataSize() + cluDbr->getMarkedEntriesMemory() : 0;
-    // only set cover reads the members after the targets, a greedy rep needs the assignments of the earlier reps
+    // only set cover reads the members after the targets
     bool areMembersWindowed = cluDbr != NULL && mode == Parameters::SET_COVER;
-    WindowPlan sequenceWindows = planSequenceWindows(plan, memoryLimit, usedMemory + clusterMemory, prefBytes, dbSize, swipeQueueReps, areMembersWindowed);
-    sequenceWindows.isClusterLoaded = clusterMemory > 0;
+    // compressed cluster entries are mapped
+    bool canLoadCluster = cluDbr != NULL && cluDbr->isCompressed() == DBReader<DBKeyType>::UNCOMPRESSED;
+    usedMemory += areMembersWindowed ? dbSize * sizeof(MemberLengths) + (canLoadCluster ? cluDbr->getMarkedEntriesMemory() : 0) : 0;
+    // greedy keeps the cluster entries in memory if the windows stay large enough
+    size_t clusterMemory = (canLoadCluster && areMembersWindowed == false) ? cluDbr->getDataSize() + cluDbr->getMarkedEntriesMemory() : 0;
+    WindowPlan sequenceWindows = planSequenceWindows(plan, memoryLimit, usedMemory + clusterMemory, dbSize, swipeQueueReps, areMembersWindowed);
+    sequenceWindows.isClusterLoaded = canLoadCluster;
     if (sequenceWindows.freeMemory < minSequenceWindow && clusterMemory > 0) {
-        sequenceWindows = planSequenceWindows(plan, memoryLimit, usedMemory, prefBytes, dbSize, swipeQueueReps, areMembersWindowed);
+        sequenceWindows = planSequenceWindows(plan, memoryLimit, usedMemory, dbSize, swipeQueueReps, areMembersWindowed);
     }
     // window the sequence index too if needed
     if (sequenceWindows.freeMemory < minSequenceWindow && getKeyBitsMemory(seqDbr) > 0 && cluDbr == NULL) {
         usedMemory = usedMemory - seqIndexBytes - alignMemory + alignMemorySeqIndexWindowed;
-        sequenceWindows = planSequenceWindows(plan, memoryLimit, usedMemory, prefBytes, dbSize, swipeQueueReps, areMembersWindowed);
+        sequenceWindows = planSequenceWindows(plan, memoryLimit, usedMemory, dbSize, swipeQueueReps, areMembersWindowed);
         sequenceWindows.isSeqIndexWindowed = true;
         minSequenceWindow = maxSeqLen + 2;
     }
@@ -1561,10 +1574,10 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
     }
     // deferred sets would read outside their window
     isDeferring = isDeferring && plan.isSequenceWindowed == false;
-    Debug(Debug::INFO) << "Prefilter " << MMseqsNode::formatBytes(alnDbr.getTotalDataSize()) << (plan.isPrefBatched ? " read in windows of " + MMseqsNode::formatBytes(plan.prefBufferSize) : " mapped")
-                       << (plan.isPrefIndexWindowed ? ", its index in windows of " + SSTR(plan.prefIndexReps) + " entries" : "")
-                       << (plan.isSequenceWindowed ? ", sequences in windows of " + MMseqsNode::formatBytes(plan.freeMemory) : "")
-                       << (plan.isSeqIndexWindowed ? " with their index" : "")
+    Debug(Debug::INFO) << "Prefilter " << MMseqsNode::formatBytes(alnDbr.getTotalDataSize()) << (plan.isSequenceWindowed ? " and sequences" : "")
+                       << (plan.isPrefBatched ? " read in windows of " + MMseqsNode::formatBytes(plan.isSequenceWindowed ? plan.freeMemory : plan.prefBufferSize) : " mapped")
+                       << (plan.isPrefIndexWindowed ? ", the prefilter index in windows of " + SSTR(plan.prefIndexReps) + " entries" : "")
+                       << (plan.isSeqIndexWindowed ? ", the sequence index with the sequences" : "")
                        << " (sequences " << MMseqsNode::formatBytes(plan.sequenceBytes) << ", free memory " << MMseqsNode::formatBytes(plan.freeMemory) << ")\n";
     if (par.preloadMode == Parameters::PRELOAD_MODE_MMAP_TOUCH) {
         seqDbr->readMmapedDataInMemory();
@@ -1608,7 +1621,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
     unsigned int *seqLengths = NULL;
     if (plan.isSeqIndexWindowed) {
         seqLengths = new(std::nothrow) unsigned int[dbSize];
-        Util::checkAllocation(seqLengths, "Can not allocate seqLengths memory in align2clust");
+        Util::checkAllocation(seqLengths, "Can not allocate seqLengths memory in Align2Clust");
         seqIndexFd = FileUtil::openSharedFd(seqIndexFile, O_RDWR | O_CREAT | O_TRUNC);
         FileUtil::remove(seqIndexFile.c_str());
         writeIndexByPosition(*seqDbr, seqIndexText, seqIndexTextSize, dbSize, keyBits, seqDbr, NULL, seqLengths, 0, plan.splitMemory, par.threads, seqIndexFd, seqIndexFile);
@@ -1629,7 +1642,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         }
         if (alreadyDescending == false) {
             lengthOrder = new(std::nothrow) DBLocalId[dbSize];
-            Util::checkAllocation(lengthOrder, "Can not allocate lengthOrder memory in align2clust");
+            Util::checkAllocation(lengthOrder, "Can not allocate lengthOrder memory in Align2Clust");
 #pragma omp parallel for schedule(static)
             for (size_t i = 0; i < dbSize; i++) {
                 lengthOrder[i] = static_cast<DBLocalId>(i);
@@ -1693,7 +1706,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
     const std::string prefIndexFile = par.db3 + "_pref_index";
     if (plan.isPrefIndexWindowed) {
         DBLocalId *positions = new(std::nothrow) DBLocalId[dbSize];
-        Util::checkAllocation(positions, "Can not allocate positions memory in align2clust");
+        Util::checkAllocation(positions, "Can not allocate positions memory in Align2Clust");
 #pragma omp parallel for schedule(static)
         for (size_t i = 0; i < dbSize; i++) {
             positions[getRepresentativeId(prefRepSizePair, lengthOrder, i)] = i;
@@ -1732,29 +1745,35 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
     const size_t prefWindowReps = plan.isPrefIndexWindowed ? std::max(plan.prefIndexReps / PREF_INDEX_WINDOWS, (size_t) 1) : SIZE_MAX;
     size_t markedBytes = 0;
     size_t markedMemberBytes = 0;
-    size_t sequenceWindow = 0;
     size_t nextRep = 0;
     // load the members after the alignments of a window
     std::vector<WaitingResult> waitingResults;
     size_t waitingBytes = 0;
     size_t maxWaitingBytes = 0;
     size_t waitingEnd = 0;
-    size_t memberWindow = 0;
+    // sequences, their index and prefilter entries, then members and cluster entries
+    char *windowBuffer = NULL;
+    size_t windowBufferSize = plan.freeMemory;
+    size_t sequenceWindow = 0;
+    size_t prefWindow = 0;
+    // equal parts first, then the shares the last window used
+    size_t usedPrefBytes = 0;
+    double prefShare = 0.5;
+    double waitingShare = MIN_WAITING_SHARE;
     bool isOverrunReported = false;
-    const auto prepareWindowBuffer = [&](DBReader<DBKeyType> *reader, size_t windowSize) {
+    // the entries of a single rep can be larger than their window
+    const auto warnIfOverrun = [&](size_t windowSize) {
         if (markedBytes > windowSize && isOverrunReported == false) {
-            Debug(Debug::WARNING) << "The sequences of one representative need " << MMseqsNode::formatBytes(markedBytes)
+            Debug(Debug::WARNING) << "The entries of one representative need " << MMseqsNode::formatBytes(markedBytes)
                                   << ", more than their window of " << MMseqsNode::formatBytes(windowSize) << ". Raise --split-memory-limit\n";
             isOverrunReported = true;
-        }
-        if (reader->getBufferSizeAfterLoad(markedBytes) > windowSize) {
-            reader->releaseDataPages();
         }
     };
     // prefilter entry of each position of the index window
     DBLocalId *prefIds = NULL;
     // waiting result of each position of the index window
     DBLocalId *waitingIds = NULL;
+    MemberLengths *memberLengths = NULL;
     if (plan.isSequenceWindowed) {
         seqDbr->openMarkedEntries(seqIndexFd, seqIndexFile);
         if (cluSeqDbr != NULL) {
@@ -1763,15 +1782,19 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         if (plan.isClusterLoaded) {
             cluDbr->openMarkedEntries();
         }
+        windowBuffer = new(std::nothrow) char[plan.freeMemory];
+        Util::checkAllocation(windowBuffer, "Can not allocate windowBuffer memory in Align2Clust");
         prefIds = new(std::nothrow) DBLocalId[plan.prefIndexReps];
-        Util::checkAllocation(prefIds, "Can not allocate prefIds memory in align2clust");
+        Util::checkAllocation(prefIds, "Can not allocate prefIds memory in Align2Clust");
         if (plan.areMembersWindowed) {
             waitingIds = new(std::nothrow) DBLocalId[plan.prefIndexReps];
-            Util::checkAllocation(waitingIds, "Can not allocate waitingIds memory in align2clust");
+            Util::checkAllocation(waitingIds, "Can not allocate waitingIds memory in Align2Clust");
 #pragma omp parallel for schedule(static)
             for (size_t i = 0; i < plan.prefIndexReps; i++) {
                 waitingIds[i] = DB_LOCAL_ID_INVALID;
             }
+            memberLengths = new(std::nothrow) MemberLengths[dbSize];
+            Util::checkAllocation(memberLengths, "Can not allocate memberLengths memory in Align2Clust");
         }
     }
 #pragma omp parallel
@@ -1812,9 +1835,14 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         std::vector<std::pair<size_t, unsigned short>> acceptedTargets;
         std::vector<size_t> acceptedTargetOffsets(1, 0);
         bool matcherInitialized = false;
+        std::unordered_map<DBLocalId, std::string> waitingRepSeqs;
         const auto mapRep = [&](Sequence &rep, BlockAligner &aligner, DBKeyType repKey) {
             size_t repId = getId(keyBits, seqDbr, repKey);
-            querySeqBuffer.assign(seqDbr->getData(repId, threadIdx), seqDbr->getSeqLenFromLoadedIndex(repId));
+            if (plan.areMembersWindowed) {
+                querySeqBuffer = waitingRepSeqs[repId];
+            } else {
+                querySeqBuffer.assign(seqDbr->getData(repId, threadIdx), seqDbr->getSeqLenFromLoadedIndex(repId));
+            }
             rep.mapSequence(repId, repKey, querySeqBuffer.c_str(), querySeqBuffer.size());
             aligner.setQuery(&rep);
         };
@@ -1833,6 +1861,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
             acceptedTargets.clear();
             acceptedTargetAln.clear();
             acceptedTargetOffsets.assign(1, 0);
+            waitingRepSeqs.clear();
         };
 
         // true while the targets of a window are aligned
@@ -1863,9 +1892,11 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                     if (waiting.targets.empty() && waiting.aln.empty()) {
                         continue;
                     }
+                    size_t repId = pendingResults[r].representativeId;
+                    waiting.repSeq.assign(seqDbr->getData(repId, threadIdx), seqDbr->getSeqLenFromLoadedIndex(repId));
                     waiting.memberIds.swap(pendingResults[r].memberIds);
                     // the array of results grows by doubling
-                    size_t bytes = 2 * sizeof(WaitingResult) + waiting.memberIds.capacity() * sizeof(DBLocalId) + waiting.targets.capacity() * (sizeof(waiting.targets[0]) + 2 * sizeof(DBLocalId))
+                    size_t bytes = 2 * sizeof(WaitingResult) + waiting.repSeq.capacity() + waiting.memberIds.capacity() * sizeof(DBLocalId) + waiting.targets.capacity() * (sizeof(waiting.targets[0]) + 2 * sizeof(DBLocalId))
                                    + waiting.aln.capacity() + waiting.targetAln.capacity() * sizeof(std::string);
                     for (size_t t = 0; t < waiting.targetAln.size(); t++) {
                         bytes += waiting.targetAln[t].capacity();
@@ -2032,10 +2063,10 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
 
         size_t windowBegin = 0;
         size_t prefIndexEnd = 0;
-        size_t prefEnd = 0;
-        size_t sequenceEnd = 0;
         // bytes this thread reserved and has not used
         size_t threadBytes = 0;
+        // prefilter entries of the reps whose sequences this thread marked
+        size_t threadPrefBytes = 0;
         std::vector<size_t> repSeqIds;
         std::vector<size_t> repMemberIds;
         std::vector<DBKeyType> memberKeys;
@@ -2043,14 +2074,9 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
             return (seqLengths != NULL) ? seqLengths[id] + 2 + sizeof(DBReader<DBKeyType>::Index) : seqDbr->getEntryLen(id);
         };
         // skip a target with a member that the lengths exclude
-        const auto canCoverMembers = [&](size_t repLength, DBKeyType targetKey) -> bool {
-            for (char *data = cluDbr->getData(getId(cluKeyBits, cluDbr, targetKey), threadIdx); *data != '\0'; data = Util::skipLine(data)) {
-                DBKeyType key = Util::fast_atoi<DBKeyType>(data);
-                if (key != targetKey && canCoverMember(par, repLength, cluSeqDbr->getSeqLen(getId(cluSeqKeyBits, cluSeqDbr, key))) == false) {
-                    return false;
-                }
-            }
-            return true;
+        const auto canCoverMembers = [&](size_t repLength, size_t targetId) -> bool {
+            const MemberLengths &lengths = memberLengths[targetId];
+            return lengths.longest == USHRT_MAX || (canCoverMember(par, repLength, lengths.shortest) && canCoverMember(par, repLength, lengths.longest));
         };
         // mark what a rep needs, false if it does not fit into the window
         const auto markPrefEntry = [&](size_t i, size_t windowSize) -> bool {
@@ -2058,10 +2084,22 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 return true;
             }
             size_t prefId = prefIds[i % plan.prefIndexReps];
-            if (reserveWindowBytes(alnDbr.getEntryLenFromLoadedIndex(prefId), plan.prefBufferSize / par.threads / 64, windowSize, threadBytes, markedBytes) == false) {
+            if (reserveWindowBytes(alnDbr.getEntryLenFromLoadedIndex(prefId), prefWindow / par.threads / 64, windowSize, threadBytes, markedBytes) == false) {
                 return false;
             }
             alnDbr.markEntry(prefId);
+            return true;
+        };
+        const auto markCluster = [&](size_t targetId, size_t windowSize) -> bool {
+            if (plan.isClusterLoaded == false) {
+                return true;
+            }
+            size_t cluId = getId(cluKeyBits, cluDbr, seqDbr->getDbKey(targetId));
+            size_t entryBytes = cluDbr->getEntryLen(cluId);
+            if (reserveWindowBytes(entryBytes, plan.freeMemory / par.threads / 64, windowSize, threadBytes, markedBytes) == false) {
+                return false;
+            }
+            threadBytes += cluDbr->markEntry(cluId) ? 0 : entryBytes;
             return true;
         };
         // the sequences in repSeqIds and the members in repMemberIds
@@ -2105,7 +2143,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 size_t targetId = getId(keyBits, seqDbr, targetKey);
                 // assigned targets are not aligned
                 if (loadAssignedCluster(assignedCluster, targetId) == DB_LOCAL_ID_INVALID && seqDbr->isEntryMarked(targetId) == false
-                    && (plan.areMembersWindowed == false || canCoverMembers(getSeqLen(rep), targetKey))) {
+                    && (plan.areMembersWindowed == false || canCoverMembers(getSeqLen(rep), targetId))) {
                     repSeqIds.push_back(targetId);
                 }
             }
@@ -2119,7 +2157,23 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                     }
                 }
             }
-            return markSeqIds(windowSize);
+            if (markSeqIds(windowSize) == false) {
+                return false;
+            }
+            threadPrefBytes += alnDbr.getEntryLenFromLoadedIndex(prefIds[i % plan.prefIndexReps]);
+            return true;
+        };
+        const auto markWaitingClusters = [&](size_t i, size_t windowSize) -> bool {
+            size_t waitingId = waitingIds[i % plan.prefIndexReps];
+            if (waitingId == DB_LOCAL_ID_INVALID || loadAssignedCluster(assignedCluster, getRepresentativeId(prefRepSizePair, lengthOrder, i)) != DB_LOCAL_ID_INVALID) {
+                return true;
+            }
+            for (const std::pair<size_t, unsigned short> &waitingTarget : waitingResults[waitingId].targets) {
+                if (loadAssignedCluster(assignedCluster, waitingTarget.first) == DB_LOCAL_ID_INVALID && markCluster(waitingTarget.first, windowSize) == false) {
+                    return false;
+                }
+            }
+            return true;
         };
         const auto markMembers = [&](size_t i, size_t windowSize) -> bool {
             size_t waitingId = waitingIds[i % plan.prefIndexReps];
@@ -2143,7 +2197,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
             return markSeqIds(windowSize);
         };
         // windowEnd is the first rep that does not fit
-        const auto fillWindow = [&](size_t end, size_t windowSize, const auto &markRep) {
+        const auto fillWindow = [&](size_t end, size_t windowSize, const auto &markRep, int chunkSize = 16) {
 #pragma omp single
             {
                 windowEnd = end;
@@ -2151,7 +2205,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 markedMemberBytes = 0;
                 markRep(windowBegin, SIZE_MAX);
             }
-#pragma omp for schedule(dynamic, 16) nowait
+#pragma omp for schedule(dynamic, chunkSize) nowait
             for (size_t i = windowBegin + 1; i < end; i++) {
                 if (i < __atomic_load_n(&windowEnd, __ATOMIC_RELAXED) && markRep(i, windowSize) == false) {
 #pragma omp critical
@@ -2159,62 +2213,97 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 }
             }
             __sync_fetch_and_sub(&markedBytes, threadBytes);
+            __sync_fetch_and_add(&usedPrefBytes, threadPrefBytes);
             threadBytes = 0;
+            threadPrefBytes = 0;
 #pragma omp barrier
         };
-        if (plan.isClusterLoaded) {
+        // the marked entries go behind the sequences, which get the rest of the window
+        const auto loadBehindSequences = [&](DBReader<DBKeyType> *reader) {
+#pragma omp single
+            {
+                warnIfOverrun(windowBufferSize);
+                sequenceWindow = windowBufferSize - ((markedBytes <= windowBufferSize) ? markedBytes : 0);
+            }
+            // NULL for mapped cluster entries
+            if (reader != NULL) {
+                reader->loadMarkedEntries(markedBytes, windowBuffer + sequenceWindow, windowBufferSize - sequenceWindow);
+            }
+        };
+        if (plan.isClusterLoaded && plan.areMembersWindowed == false) {
 #pragma omp for schedule(static)
             for (size_t id = 0; id < cluDbr->getSize(); id++) {
                 cluDbr->markEntry(id);
             }
             cluDbr->loadMarkedEntries(cluDbr->getDataSize());
         }
+        // the lengths need every cluster once
+        while (plan.areMembersWindowed && windowBegin < dbSize) {
+            fillWindow(dbSize, windowBufferSize, markCluster, 1000);
+            loadBehindSequences(plan.isClusterLoaded ? cluDbr : NULL);
+#pragma omp for schedule(dynamic, 1000) nowait
+            for (size_t id = windowBegin; id < windowEnd; id++) {
+                getClusterMembers(cluDbr, cluKeyBits, seqDbr->getDbKey(id), threadIdx, memberKeys);
+                MemberLengths &lengths = memberLengths[id];
+                lengths.shortest = USHRT_MAX;
+                lengths.longest = memberKeys.empty() ? USHRT_MAX : 0;
+                for (size_t k = 0; k < memberKeys.size(); k++) {
+                    size_t memberLength = cluSeqDbr->getSeqLen(getId(cluSeqKeyBits, cluSeqDbr, memberKeys[k]));
+                    unsigned short length = static_cast<unsigned short>(std::min(memberLength, (size_t) USHRT_MAX));
+                    lengths.shortest = std::min(lengths.shortest, length);
+                    lengths.longest = std::max(lengths.longest, length);
+                }
+            }
+            windowBegin = windowEnd;
+#pragma omp barrier
+        }
+        windowBegin = 0;
         // none if the waiting results need their members first
         const auto takeNextRep = [&]() -> size_t {
             return (__atomic_load_n(&waitingBytes, __ATOMIC_RELAXED) <= maxWaitingBytes) ? __sync_fetch_and_add(&nextRep, 1) : SIZE_MAX;
         };
         while (windowBegin < endRange) {
-            if (plan.isSequenceWindowed && windowBegin == sequenceEnd) {
-                if (windowBegin == prefEnd) {
-                    if (windowBegin == prefIndexEnd) {
-                        prefIndexEnd = std::min(dbSize, windowBegin + plan.prefIndexReps);
+            if (plan.isSequenceWindowed) {
+                if (windowBegin == prefIndexEnd) {
+                    prefIndexEnd = std::min(dbSize, windowBegin + plan.prefIndexReps);
 #pragma omp single
-                        alnDbr.loadIndex(prefIndexFd, prefIndexFile, windowBegin, prefIndexEnd);
-                        // the index window is in file order, its keys are positions
+                    alnDbr.loadIndex(prefIndexFd, prefIndexFile, windowBegin, prefIndexEnd);
+                    // the index window is in file order, its keys are positions
 #pragma omp for schedule(static)
-                        for (size_t id = windowBegin; id < prefIndexEnd; id++) {
-                            prefIds[alnDbr.getDbKey(id) % plan.prefIndexReps] = id;
-                        }
-                    }
-                    fillWindow(prefIndexEnd, plan.prefBufferSize, markPrefEntry);
-                    prefEnd = windowEnd;
-                    alnDbr.loadMarkedEntries(markedBytes);
-                }
-                // the waiting sets of set cover grow with the database
-#pragma omp single
-                {
-                    sequenceWindow = plan.freeMemory - std::min(plan.freeMemory / 2, setCoverBytes.load());
-                    maxWaitingBytes = plan.areMembersWindowed ? sequenceWindow / 8 : 0;
-                }
-                // half for the targets, the rest for the waiting results and the members of their targets
-                fillWindow(prefEnd, plan.areMembersWindowed ? sequenceWindow / 2 : sequenceWindow, markSequences);
-                sequenceEnd = windowEnd;
-#pragma omp single
-                {
-                    prepareWindowBuffer(seqDbr, plan.areMembersWindowed ? sequenceWindow / 2 : sequenceWindow);
-                    if (cluSeqDbr != NULL && seqDbr->getBufferSizeAfterLoad(markedBytes - markedMemberBytes) + cluSeqDbr->getBufferSizeAfterLoad(markedMemberBytes) > sequenceWindow - maxWaitingBytes) {
-                        // greedy reads the members with the targets
-                        if (plan.areMembersWindowed == false) {
-                            seqDbr->releaseDataPages();
-                        }
-                        cluSeqDbr->releaseDataPages();
+                    for (size_t id = windowBegin; id < prefIndexEnd; id++) {
+                        prefIds[alnDbr.getDbKey(id) % plan.prefIndexReps] = id;
                     }
                 }
-                seqDbr->loadMarkedEntries(markedBytes - markedMemberBytes);
+#pragma omp single
+                {
+                    // the waiting sets of set cover grow with the database
+                    size_t windowMemory = plan.freeMemory - std::min(plan.freeMemory / 2, setCoverBytes.load());
+                    maxWaitingBytes = plan.areMembersWindowed ? static_cast<size_t>(waitingShare * windowMemory) : 0;
+                    windowBufferSize = windowMemory - maxWaitingBytes;
+                    Util::releasePages(windowBuffer + windowBufferSize, plan.freeMemory - windowBufferSize);
+                    prefWindow = static_cast<size_t>(prefShare * windowBufferSize);
+                    usedPrefBytes = 0;
+                }
+                fillWindow(prefIndexEnd, prefWindow, markPrefEntry);
+                size_t prefEnd = windowEnd;
+                loadBehindSequences(&alnDbr);
+                fillWindow(prefEnd, sequenceWindow, markSequences);
+                size_t seqBytes = markedBytes - markedMemberBytes;
+#pragma omp single
+                {
+                    if (usedPrefBytes > 0) {
+                        prefShare = static_cast<double>(usedPrefBytes) / (usedPrefBytes + markedBytes);
+                    }
+                    warnIfOverrun(sequenceWindow);
+                    nextRep = windowBegin;
+                }
+                seqDbr->loadMarkedEntries(seqBytes, windowBuffer, sequenceWindow);
+                // greedy reads the members with the targets
                 if (cluSeqDbr != NULL && plan.areMembersWindowed == false) {
-                    cluSeqDbr->loadMarkedEntries(markedMemberBytes);
+                    size_t memberOffset = std::min(sequenceWindow, seqBytes);
+                    cluSeqDbr->loadMarkedEntries(markedMemberBytes, windowBuffer + memberOffset, sequenceWindow - memberOffset);
                 }
-            } else if (plan.isSequenceWindowed == false && plan.isPrefBatched) {
+            } else if (plan.isPrefBatched) {
                 // the first pass only starts reading the first window
                 if (threadIdx == 0) {
                     windowEnd = nextWindowEnd;
@@ -2248,13 +2337,6 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                     }
                     SORT_SERIAL(nextWindowIds.begin(), nextWindowIds.end());
                     alnDbr.prefetchData(nextWindowIds);
-                }
-            }
-            if (plan.isSequenceWindowed) {
-#pragma omp single
-                {
-                    windowEnd = sequenceEnd;
-                    nextRep = windowBegin;
                 }
             }
             for (size_t i = takeNextRep(); i < windowEnd; i = takeNextRep()) {
@@ -2301,7 +2383,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                     hit_t hit = QueryMatcher::parsePrefilterHit(alignmentData);
                     size_t targetId = getId(keyBits, seqDbr, hit.seqId);
                     // markSequences did not load the other targets
-                    if (plan.areMembersWindowed ? (targetId == queryId || (loadAssignedCluster(assignedCluster, targetId) == DB_LOCAL_ID_INVALID && canCoverMembers(queryLength, hit.seqId)))
+                    if (plan.areMembersWindowed ? (targetId == queryId || (loadAssignedCluster(assignedCluster, targetId) == DB_LOCAL_ID_INVALID && canCoverMembers(queryLength, targetId)))
                                                 : (mode == Parameters::SET_COVER || loadAssignedCluster(assignedCluster, targetId) == DB_LOCAL_ID_INVALID)) {
                         targetsWithDiagonal.push_back(std::make_pair(targetId, hit));
                     }
@@ -2452,16 +2534,24 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
 #pragma omp single
                 {
                     waitingEnd = std::min(nextRep, windowEnd);
-                    memberWindow = sequenceWindow - maxWaitingBytes - std::min(sequenceWindow / 2, seqDbr->getBufferSizeAfterLoad(0));
+                    if (usedPrefBytes > 0) {
+                        // scaled to all reps of the window, a full part ends the alignments early
+                        double neededBytes = static_cast<double>(waitingBytes) / (waitingEnd - windowBegin) * (windowEnd - windowBegin);
+                        waitingShare = std::max(MIN_WAITING_SHARE, neededBytes / (neededBytes + usedPrefBytes + markedBytes));
+                    }
                 }
                 while (windowBegin < waitingEnd) {
-                    fillWindow(waitingEnd, memberWindow, markMembers);
+                    // the cluster entries are much smaller than the members
+                    fillWindow(waitingEnd, windowBufferSize / 2, markWaitingClusters);
+                    size_t clusterEnd = windowEnd;
+                    loadBehindSequences(plan.isClusterLoaded ? cluDbr : NULL);
+                    fillWindow(clusterEnd, sequenceWindow, markMembers);
 #pragma omp single
                     {
-                        prepareWindowBuffer(cluSeqDbr, memberWindow);
+                        warnIfOverrun(sequenceWindow);
                         nextRep = windowBegin;
                     }
-                    cluSeqDbr->loadMarkedEntries(markedBytes);
+                    cluSeqDbr->loadMarkedEntries(markedBytes, windowBuffer, sequenceWindow);
                     // take and push the reps in order
                     for (size_t i = __sync_fetch_and_add(&nextRep, 1); i < windowEnd; i = __sync_fetch_and_add(&nextRep, 1)) {
                         if (acceptedTargets.size() + pendingResults.size() >= maxTargets) {
@@ -2485,6 +2575,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                         // the members of assigned reps and targets were not marked
                         if (loadAssignedCluster(assignedCluster, result.representativeId) == DB_LOCAL_ID_INVALID) {
                             result.memberIds.swap(waiting.memberIds);
+                            waitingRepSeqs[result.representativeId].swap(waiting.repSeq);
                             if (includeAlignFiles) {
                                 pendingAln.back().swap(waiting.aln);
                             }
@@ -2565,11 +2656,14 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
     }
     if (plan.isSequenceWindowed) {
         seqDbr->releaseDataPages();
-        if (cluSeqDbr != NULL) {
+        if (cluDbr != NULL) {
+            cluDbr->releaseDataPages();
             cluSeqDbr->releaseDataPages();
         }
+        delete[] windowBuffer;
         delete[] prefIds;
         delete[] waitingIds;
+        delete[] memberLengths;
         delete[] seqLengths;
     }
     if (prefRepSizePair != NULL) {

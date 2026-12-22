@@ -1479,12 +1479,17 @@ template <typename T> void DBReader<T>::openMarkedEntries(int indexFd, const std
     memset(entryMarks, 0, (size / 64 + 1) * sizeof(uint64_t));
 }
 
-template <typename T> void DBReader<T>::loadMarkedEntries(size_t bytes) {
+template <typename T> void DBReader<T>::loadMarkedEntries(size_t bytes, char *buffer, size_t bufferSize) {
     const size_t blockCount = size / 64 + 1;
 #pragma omp single
     {
-        if (bytes > loadedBuffer.allocatedSize) {
+        if (loadedBuffer.allocatedSize > 0) {
             releaseDataPages();
+        }
+        if (bytes <= bufferSize) {
+            loadedBuffer.buffer = buffer;
+        } else {
+            Util::releasePages(buffer, bufferSize);
             loadedBuffer.buffer = allocateReadBuffer(bytes);
             loadedBuffer.allocatedSize = bytes;
         }
@@ -1526,8 +1531,8 @@ template <typename T> void DBReader<T>::loadMarkedEntries(size_t bytes) {
             loadedEntries[block].bufferOffset = bufferOffset;
             bufferOffset += blockSize;
         }
-        if (bufferOffset > loadedBuffer.allocatedSize) {
-            Debug(Debug::ERROR) << "The marked entries of " << dataFileName << " need " << bufferOffset << " bytes, more than the buffer of " << loadedBuffer.allocatedSize << " bytes\n";
+        if (bufferOffset > bytes) {
+            Debug(Debug::ERROR) << "The marked entries of " << dataFileName << " need " << bufferOffset << " bytes, more than the buffer of " << bytes << " bytes\n";
             EXIT(EXIT_FAILURE);
         }
     }
@@ -1746,7 +1751,7 @@ template <typename T> void DBReader<T>::setLocalBlocks(const std::string &localD
 
 template <typename T> void DBReader<T>::setLocalBlock(size_t block) {
     localBlocks[block] = 1;
-    // a cached block now counts as local
+    // count a cached block as local
     const std::map<size_t, BatchReader::ReadRequest>::const_iterator cached = cachedBlocks.find(block);
     cachedLocalBlockSize += (cached != cachedBlocks.end()) ? cached->second.size : 0;
 }
@@ -2226,9 +2231,12 @@ template <typename T> void DBReader<T>::releaseDataPages() {
     if (batchReader != NULL) {
         batchReader->waitAsyncRead();
         freeBlocks(size, SIZE_MAX);
-        Util::releasePages(loadedBuffer.buffer, loadedBuffer.allocatedSize);
-        free(loadedBuffer.buffer);
-        decrementMemory(loadedBuffer.allocatedSize);
+        // without a size it is the buffer of the caller of loadMarkedEntries
+        if (loadedBuffer.allocatedSize > 0) {
+            Util::releasePages(loadedBuffer.buffer, loadedBuffer.allocatedSize);
+            free(loadedBuffer.buffer);
+            decrementMemory(loadedBuffer.allocatedSize);
+        }
         loadedBuffer = EntryReadBuffer();
         Util::releasePages(prefetchBuffer.buffer, prefetchBuffer.allocatedSize);
         free(prefetchBuffer.buffer);

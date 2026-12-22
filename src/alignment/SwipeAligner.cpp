@@ -1144,7 +1144,7 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
 
     const ExtendJob *laneJobs[SWIPE_MAX_LANES];
     int laneOffsets[SWIPE_MAX_LANES];
-    int laneRows[SWIPE_MAX_LANES];
+    int laneRows[SWIPE_MAX_LANES] = {};
     int laneEnds[SWIPE_MAX_LANES];
     int columnBeginRows[SWIPE_MAX_LANES];
     int columnEndRows[SWIPE_MAX_LANES];
@@ -1152,9 +1152,9 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
     const int8_t *laneBiases[SWIPE_MAX_LANES];
     const unsigned char *laneLetters[SWIPE_MAX_LANES];
     size_t laneStarts[SWIPE_MAX_LANES];
-    int bestRows[SWIPE_MAX_LANES];
-    int bestColumns[SWIPE_MAX_LANES];
-    int floors[SWIPE_MAX_LANES];
+    int bestRows[SWIPE_MAX_LANES] = {};
+    int bestColumns[SWIPE_MAX_LANES] = {};
+    int floors[SWIPE_MAX_LANES] = {};
     T laneBests[SWIPE_MAX_LANES] = {};
     T rises[SWIPE_MAX_LANES] = {};
     T laneDropped[SWIPE_MAX_LANES] = {};
@@ -1596,7 +1596,7 @@ void SwipeExtender::extendBanded(size_t count, const size_t *queryIds, const uns
         extendJobs.push_back(job);
     }
     while (extendJobs.empty() == false) {
-        // most rows first, 8 bit before 16 bit
+        // narrowest band first, 8 bit before 16 bit, then most rows
         SORT_SERIAL(extendJobs.begin(), extendJobs.end(), [this, targetLengths](const ExtendJob &a, const ExtendJob &b) {
             if (a.left + a.right != b.left + b.right) {
                 return a.left + a.right < b.left + b.right;
