@@ -12,6 +12,7 @@
 #include "itoa.h"
 #include "Timer.h"
 #include "BatchReader.h"
+#include "S3Client.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -738,7 +739,7 @@ size_t MMseqsNode::readExchangeIndexLines(PolledFile &index, size_t firstLine, s
 }
 
 FILE *MMseqsNode::createExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber) {
-    FILE *file = FileUtil::openAndDelete(fileName.c_str(), "w");
+    FILE *file = S3Client::isEnabled() ? S3Client::createUpload(fileName) : FileUtil::openAndDelete(fileName.c_str(), "w");
     ExchangeFileHeader header = { getExchangeFileMagic(), exchangeFileNumber };
     if (fwrite(&header, sizeof(header), 1, file) != 1 || fflush(file) != 0) {
         Debug(Debug::ERROR) << "Cannot write " << fileName << "\n";
@@ -986,7 +987,6 @@ size_t MMseqsNode::WorkQueue::takeNextItem() {
         if (takeItem(getItem(node, itemsLeft[node]))) {
             return getItem(node, itemsLeft[node]);
         }
-        itemsLeft[node] = 0;
     }
     return itemCount;
 }
@@ -1061,7 +1061,7 @@ size_t MMseqsNode::writeExchangeTable(int fd, const std::string &fileName, const
         }
     }
     table.insert(table.end(), tail.begin(), tail.end());
-    FileUtil::pwriteAll(fd, fileName.c_str(), (const char *) table.data(), table.size() * sizeof(size_t), tableOffset);
+    S3Client::write(fd, fileName.c_str(), (const char *) table.data(), table.size() * sizeof(size_t), tableOffset);
     return tableOffset + table.size() * sizeof(size_t);
 }
 
@@ -1560,15 +1560,15 @@ void MMseqsNode::encodeExchangeRecords(const char *records, std::vector<size_t> 
         size_t encodedSize = 0;
         size_t cut = std::upper_bound(cuts.begin(), cuts.end(), threadOffsets[thread]) - cuts.begin();
         ClusterPair previous = { 0, 0 };
-        bool isRunStart = true;
+        bool isDeltaReset = true;
         for (size_t pos = threadOffsets[thread]; pos < threadOffsets[thread + 1];) {
             for (; cut < cuts.size() && cuts[cut] <= pos; cut++) {
                 cutEncodedOffsets[cut] = encodedSize;
-                isRunStart = true;
+                isDeltaReset = true;
             }
             if (pos >= skipBegin && pos < skipEnd) {
                 pos = skipEnd;
-                isRunStart = true;
+                isDeltaReset = true;
                 continue;
             }
             ClusterPair pair;
@@ -1583,11 +1583,11 @@ void MMseqsNode::encodeExchangeRecords(const char *records, std::vector<size_t> 
                 encoded.resize(std::max(2 * encoded.size(), encodedSize + maxSize));
             }
             char *data = encoded.data() + encodedSize;
-            if (isRunStart) {
+            if (isDeltaReset) {
                 previous.repKey = 0;
                 previous.memberKey = 0;
                 *data++ = 0;
-                isRunStart = false;
+                isDeltaReset = false;
             }
             DBKeyType key = byMember ? pair.memberKey : pair.repKey;
             DBKeyType otherKey = byMember ? pair.repKey : pair.memberKey;
@@ -2179,7 +2179,7 @@ void MMseqsNode::readClusterKeys(const std::string &clu, const std::vector<size_
     }
 }
 
-void MMseqsNode::writeClusterThreadEntries(FILE *dataFile, const std::string &dataFileName, FILE *indexFile, const std::string &indexFileName,
+void MMseqsNode::writeClusterThreadEntries(BatchWriter &batchWriter, FILE *dataFile, const std::string &dataFileName, FILE *indexFile, const std::string &indexFileName,
                                            std::vector<std::string> &threadData, std::vector<std::vector<uint64_t> > &threadEntries, size_t &dataSize, size_t &indexSize) {
     int threads = static_cast<int>(threadData.size());
     std::vector<size_t> threadDataOffsets(threads + 1);
@@ -2196,8 +2196,8 @@ void MMseqsNode::writeClusterThreadEntries(FILE *dataFile, const std::string &da
         for (size_t i = 1; i < entries.size(); i += 2) {
             entries[i] += threadDataOffsets[thread];
         }
-        FileUtil::pwriteAll(fileno(dataFile), dataFileName.c_str(), threadData[thread].data(), threadData[thread].size(), threadDataOffsets[thread]);
-        FileUtil::pwriteAll(fileno(indexFile), indexFileName.c_str(), (const char *) entries.data(), entries.size() * sizeof(uint64_t), threadEntryOffsets[thread]);
+        batchWriter.write(fileno(dataFile), dataFileName.c_str(), threadData[thread].data(), threadData[thread].size(), threadDataOffsets[thread]);
+        batchWriter.write(fileno(indexFile), indexFileName.c_str(), (const char *) entries.data(), entries.size() * sizeof(uint64_t), threadEntryOffsets[thread]);
     }
     dataSize = threadDataOffsets[threads];
     indexSize = threadEntryOffsets[threads];
@@ -2206,7 +2206,9 @@ void MMseqsNode::writeClusterThreadEntries(FILE *dataFile, const std::string &da
 void MMseqsNode::closeClusterFiles(FILE *dataFile, const std::string &dataFileName, FILE *indexFile, const std::string &indexFileName, size_t dataSize, size_t indexSize) {
     uint64_t endEntry[2] = { static_cast<uint64_t>(DB_KEY_INVALID), static_cast<uint64_t>(dataSize) };
     FileUtil::pwriteAll(fileno(indexFile), indexFileName.c_str(), (const char *) endEntry, sizeof(endEntry), indexSize);
-    FileUtil::closeSharedFile(dataFile, dataFileName);
+    if (dataFile != NULL) {
+        FileUtil::closeSharedFile(dataFile, dataFileName);
+    }
     FileUtil::closeSharedFile(indexFile, indexFileName);
 }
 
@@ -2242,6 +2244,7 @@ void MMseqsNode::writeClusterPairs(const std::string &index, const std::string &
     FILE *indexFile = FileUtil::openAndDelete(resultIndex.c_str(), "w");
     size_t dataSize = 0;
     size_t indexSize = 0;
+    BatchWriter batchWriter(memoryLimit / 16, par.threads, fileno(dataFile));
 
     std::vector<char> records;
     std::vector<ClusterPair> singletons;
@@ -2334,11 +2337,12 @@ void MMseqsNode::writeClusterPairs(const std::string &index, const std::string &
                     }
                 }
             }
-            writeClusterThreadEntries(dataFile, resultDb, indexFile, resultIndex, threadData, threadEntries, dataSize, indexSize);
+            writeClusterThreadEntries(batchWriter, dataFile, resultDb, indexFile, resultIndex, threadData, threadEntries, dataSize, indexSize);
             previousRepKey = getLastRepKey(pairs, singletons.data(), pairCount, singletonCount);
         } while (pairCount > 0);
     }
 
+    batchWriter.waitWrites();
     if (previousRepKey != DB_KEY_INVALID) {
         FileUtil::pwriteAll(fileno(dataFile), resultDb.c_str(), "\0", 1, dataSize);
         dataSize++;

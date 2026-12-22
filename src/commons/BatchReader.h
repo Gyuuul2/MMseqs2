@@ -6,6 +6,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -16,7 +17,7 @@ struct io_uring_sqe;
 struct io_uring_cqe;
 #endif
 
-enum StorageKind { STORAGE_LOCAL_FLASH, STORAGE_LOCAL_DISK, STORAGE_MEMORY, STORAGE_PARALLEL_FS, STORAGE_NFS, STORAGE_UNKNOWN };
+enum StorageKind { STORAGE_LOCAL_FLASH, STORAGE_LOCAL_DISK, STORAGE_MEMORY, STORAGE_PARALLEL_FS, STORAGE_NFS, STORAGE_S3, STORAGE_UNKNOWN };
 StorageKind getStorageKind(int fd);
 const char *getStorageName(StorageKind storage);
 
@@ -43,6 +44,8 @@ public:
     void readAsync(const std::vector<ReadRequest> &requests);
     void waitAsyncRead();
     void readSync(const std::vector<ReadRequest> &requests);
+    // one request from S3 or with pread, false and error set if a pread fails
+    static bool preadRequest(const ReadRequest &request, size_t pageSize, int &error);
 
     StorageKind getStorage() const {
         return storage;
@@ -102,6 +105,8 @@ public:
     ~BatchWriter();
 
     void write(int fd, const char *fileName, const char *data, size_t size, size_t fileOffset);
+    // whole pages of later writes to fd go through fileName opened again with O_DIRECT, if fd is on a local device
+    void setDirectFile(int fd, const std::string &fileName);
     // no caller may be in write
     void waitWrites();
     // waiting callers or write threads call report about every reportSeconds, waitWrites at the end
@@ -110,6 +115,8 @@ public:
 
 private:
     static const size_t BUFFER_SIZE = 64 * 1024 * 1024;
+    // buffers end at a multiple of a common Lustre stripe size where they can
+    static const size_t STRIPE_SIZE = 4 * 1024 * 1024;
     struct WriteRequest {
         int fd;
         const char *fileName;
@@ -134,6 +141,7 @@ private:
 
     const size_t bufferSize;
     char *memory;
+    size_t allocatedSize;
     std::vector<Buffer> buffers;
     std::vector<Buffer *> freeBuffers;
     std::deque<Buffer *> fullBuffers;
@@ -149,6 +157,8 @@ private:
     double reportSeconds;
     Timer reportTimer;
     bool isReporting;
+    int bufferedFd;
+    int directFd;
 };
 
 #endif

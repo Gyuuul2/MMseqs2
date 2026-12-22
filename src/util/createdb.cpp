@@ -437,6 +437,10 @@ static bool isLongerRange(const LengthRangeLayout &range, size_t length) {
     return range.length > length;
 }
 
+static bool isBeforeFile(const LengthRangeLayout &range, size_t file) {
+    return range.file < file;
+}
+
 static bool isLongerRow(const SentLengthRow &row, size_t length) {
     return row.length > length;
 }
@@ -495,7 +499,7 @@ static void flushBufferToExchange(char *buffer, size_t bufferPos, char *sortedBu
             lengthSortedOffsets[lengthIndex] = sortedPos;
             for (size_t compressionUnit = 0; compressionUnit * MAX_UNIT_SIZE < lengthBytes[lengthIndex]; compressionUnit++) {
                 size_t unitOffset = compressionUnit * MAX_UNIT_SIZE;
-                uint64_t compressionUnitHeader[4] = { flush.rows[i].length, unitOffset, std::min(MAX_UNIT_SIZE, lengthBytes[lengthIndex] - unitOffset) };
+                uint64_t compressionUnitHeader[UNIT_HEADER_SIZE / sizeof(uint64_t)] = { flush.rows[i].length, unitOffset, std::min(MAX_UNIT_SIZE, lengthBytes[lengthIndex] - unitOffset) };
                 memcpy(sortedBuffer + sortedPos, compressionUnitHeader, UNIT_HEADER_SIZE);
                 sortedPos += UNIT_HEADER_SIZE + compressionUnitHeader[2];
             }
@@ -524,7 +528,7 @@ static void flushBufferToExchange(char *buffer, size_t bufferPos, char *sortedBu
             flush.rows[i].starts[fileType] = compressedPos;
             size_t lengthIndex = fileType * rowCount + i;
             for (size_t compressionUnit = 0; compressionUnit * MAX_UNIT_SIZE < lengthBytes[lengthIndex]; compressionUnit++) {
-                uint64_t compressionUnitHeader[4];
+                uint64_t compressionUnitHeader[UNIT_HEADER_SIZE / sizeof(uint64_t)];
                 memcpy(compressionUnitHeader, sortedBuffer + pos, UNIT_HEADER_SIZE);
                 const char *data = sortedBuffer + pos + UNIT_HEADER_SIZE;
                 char *compressed = buffer + compressedPos + UNIT_HEADER_SIZE;
@@ -685,7 +689,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     std::vector<SentFlush> sentFlushes;
     size_t exchangeBytes = 0;
     size_t emptySequenceCount = 0;
-    size_t threadCnt = std::max((size_t) 1, std::min((size_t) par.threads, nodeInputSplits.size()));
+    size_t localThreads = std::max((size_t) 1, std::min((size_t) par.threads, nodeInputSplits.size()));
     size_t inputBytes = 0;
     size_t spoolSize = 0;
     for (size_t i = 0; i < nodeInputSplits.size(); i++) {
@@ -767,9 +771,9 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     if (nodeReason.empty()) {
         Debug(Debug::INFO) << "Keeping the read sequences in --local-tmp " << par.localTmp << " instead of the shared temporary folder\n";
         // one spool per thread, writes to one ext4 inode serialize
-        FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + 2 * threadCnt);
-        spoolFiles.assign(threadCnt, par.localTmp + "/" + FileUtil::baseName(dataFile) + "_sent_sequences." + SSTR(MMseqsNode::rank) + ".XXXXXX");
-        spoolHandles.assign(threadCnt, NULL);
+        FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + 2 * localThreads);
+        spoolFiles.assign(localThreads, par.localTmp + "/" + FileUtil::baseName(dataFile) + "_sent_sequences." + SSTR(MMseqsNode::rank) + ".XXXXXX");
+        spoolHandles.assign(localThreads, NULL);
         for (size_t i = 0; i < spoolFiles.size(); i++) {
             int fd = mkstemp(&spoolFiles[i][0]);
             if (fd < 0 || unlink(spoolFiles[i].c_str()) != 0 || (spoolHandles[i] = fdopen(fd, "r+")) == NULL) {
@@ -787,9 +791,9 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     std::vector<size_t> spoolBytes(spoolHandles.size(), 0);
     size_t readBytes = 0;
     size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
-    size_t entryBufferBytes = static_cast<size_t>(memoryLimit * 0.95) / (2 * threadCnt);
+    size_t entryBufferBytes = static_cast<size_t>(memoryLimit * 0.95) / (2 * localThreads);
     Debug::Progress progress(100);
-#pragma omp parallel num_threads(threadCnt) reduction(+:emptySequenceCount)
+#pragma omp parallel num_threads(localThreads) reduction(+:emptySequenceCount)
     {
         char *buffer = new(std::nothrow) char[entryBufferBytes];
         Util::checkAllocation(buffer, "Can not allocate buffer memory in createdb");
@@ -1023,9 +1027,9 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
             fileKeysText += SSTR(fileFirstKey) + "\t" + SSTR(fileKeyCount) + "\n";
             fileFirstKey += fileKeyCount;
         }
-        size_t freeSpace = FileUtil::getFreeSpace(FileUtil::dirName(dataFile).c_str());
+        size_t freeSpace = FileUtil::getAvailableSpace(FileUtil::dirName(dataFile).c_str());
         if (freeSpace < dataSize) {
-            Debug(Debug::ERROR) << FileUtil::dirName(dataFile) << " needs at least " << dataSize << " free bytes for the sequences of " << dataFile << ", but has " << freeSpace << " free bytes\n";
+            Debug(Debug::ERROR) << "Not enough free space in " << FileUtil::dirName(dataFile) << " for the sequences of " << dataFile << ": need " << dataSize << " bytes, have " << freeSpace << " bytes\n";
             EXIT(EXIT_FAILURE);
         }
         FileUtil::publishFile(dataFile + ".index", indexData);
@@ -1063,11 +1067,14 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         std::vector<SequenceRange> nodeRanges;
         for (unsigned int node = 0; node < MMseqsNode::count; node++) {
             nodeRanges.clear();
-            for (size_t i = 0, range = 0; i < nodeHistograms[node].size(); i++) {
-                const LengthRangeLayout &bin = nodeHistograms[node][i];
-                while (globalHistogram[range].length != bin.length) {
-                    range++;
-                }
+            const std::vector<LengthRangeLayout> &histogram = nodeHistograms[node];
+            // node n starts with db.<n>, so that the nodes write different files at a time
+            std::vector<LengthRangeLayout>::const_iterator firstFileRange = std::lower_bound(globalHistogram.begin(), globalHistogram.end(), node, isBeforeFile);
+            size_t firstBin = (firstFileRange == globalHistogram.end()) ? 0 : std::lower_bound(histogram.begin(), histogram.end(), firstFileRange->length, isLongerRange) - histogram.begin();
+            for (size_t j = 0; j < histogram.size(); j++) {
+                size_t i = (firstBin + j) % histogram.size();
+                const LengthRangeLayout &bin = histogram[i];
+                size_t range = std::lower_bound(globalHistogram.begin(), globalHistogram.end(), bin.length, isLongerRange) - globalHistogram.begin();
                 size_t start = rangeOffsets[range];
                 rangeOffsets[range] += bin.sequenceCount * (bin.length + 2);
                 if (node == MMseqsNode::rank) {
@@ -1192,14 +1199,15 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         // read the spool in the order of the receiving nodes
         SORT_SERIAL(sentRows.begin(), sentRows.end(), SentLengthRow::compareByFlush);
         for (size_t i = 0; i < sentRows.size(); i++) {
-            if (i == 0 || sentRows[i - 1].flush != sentRows[i].flush) {
+            size_t &sentOffset = binSentOffsets[std::lower_bound(sentHistogram.begin(), sentHistogram.end(), sentRows[i].length, isLongerRange) - sentHistogram.begin()];
+            // a reader only goes forward in the sent sequences, which wrap around inside a flush
+            if (i == 0 || sentRows[i - 1].flush != sentRows[i].flush || sentOffset < readerLengthOffsets[SEQUENCE_DATA].back().back().second) {
                 MMseqsNode::ExchangeReader reader = { spoolHandles[sentRows[i].spool], spoolFiles[sentRows[i].spool], sentRows[i].starts[SEQUENCE_DATA], sentRows[i].ends[SEQUENCE_DATA],
                                                        std::vector<char>(), 0, 0, 0, 0, NULL, sentRows[i].starts[SEQUENCE_DATA], std::vector<char>(), 0, 0, { 0, 0 } };
                 readers[SEQUENCE_DATA].push_back(reader);
                 readerLengthOffsets[SEQUENCE_DATA].push_back(std::vector<std::pair<size_t, size_t> >());
             }
             readers[SEQUENCE_DATA].back().end = sentRows[i].ends[SEQUENCE_DATA];
-            size_t &sentOffset = binSentOffsets[std::lower_bound(sentHistogram.begin(), sentHistogram.end(), sentRows[i].length, isLongerRange) - sentHistogram.begin()];
             readerLengthOffsets[SEQUENCE_DATA].back().push_back(std::make_pair(sentRows[i].length, sentOffset));
             sentOffset += sentRows[i].sequenceCount * (sentRows[i].length + 2);
         }
@@ -1213,7 +1221,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         size_t rowSize = sizeof(SentLengthRow) + (DATA_FILE_TYPE_COUNT + 1) * sizeof(std::pair<size_t, size_t>);
         size_t usableMemory = static_cast<size_t>(memoryLimit * 0.95);
         if (receivedRowCount * rowSize >= usableMemory) {
-            Debug(Debug::ERROR) << "createdb needs more than " << receivedRowCount * rowSize << " bytes of memory for the " << receivedRowCount << " received length rows, but has " << usableMemory << " bytes. Run on more nodes or with more memory\n";
+            Debug(Debug::ERROR) << "Not enough memory for the " << receivedRowCount << " received length rows: need more than " << receivedRowCount * rowSize << " bytes, have " << usableMemory << " bytes. Run on more nodes or with more memory\n";
             EXIT(EXIT_FAILURE);
         }
         size_t receiveMemory = usableMemory - receivedRowCount * rowSize;
@@ -1314,7 +1322,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                                 char *compressedFrame = compressedFrames + task * framesPerTask * maxCompressedSize + frameTaskOffsets[task + 1];
                                 size_t compressedSize = ZSTD_compressCCtx(cctx, compressedFrame, maxCompressedSize, writeBuffer + frame * frameSize, size, 3);
                                 if (ZSTD_isError(compressedSize)) {
-                                    Debug(Debug::ERROR) << "ZSTD_compress " << ZSTD_getErrorName(compressedSize) << "\n";
+                                    Debug(Debug::ERROR) << "Cannot compress headers: " << ZSTD_getErrorName(compressedSize) << "\n";
                                     EXIT(EXIT_FAILURE);
                                 }
                                 seekTable[2 * (firstFrame + frame)] = compressedSize;
@@ -1392,11 +1400,6 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         MMseqsNode::closeExchangeFiles(exchangeFiles, exchange);
 
         if (isSpooled) {
-            for (unsigned int file = 0; file < MMseqsNode::count; file++) {
-                if (sequenceFds[file] != -1 && file != MMseqsNode::rank) {
-                    FileUtil::closeSharedFd(sequenceFds[file], sequenceFileNames[file]);
-                }
-            }
             FileUtil::closeSharedFile(edgeHandle, edgeFile);
             for (size_t i = 0; i < spoolHandles.size(); i++) {
                 if (fclose(spoolHandles[i]) != 0) {
@@ -1405,11 +1408,18 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                 }
             }
             MMseqsNode::addSentExchangeBytes(edgeSize, edgeSize);
-            MMseqsNode::addPhaseTime(phaseValues, "closing the files shared with other nodes", partTimer);
             Timer waitTimer;
             MMseqsNode::barrier(edges + ".index");
             waitSeconds = waitTimer.getTimediff();
             MMseqsNode::addPhaseSeconds(phaseValues, "waiting for the other nodes to send the sequences on shared pages", waitSeconds);
+            // fsync once all nodes wrote, an fsync stalls the writes of other nodes to the same file
+            for (unsigned int file = 0; file < MMseqsNode::count; file++) {
+                if (sequenceFds[file] != -1 && file != MMseqsNode::rank) {
+                    FileUtil::closeSharedFd(sequenceFds[file], sequenceFileNames[file]);
+                }
+            }
+            MMseqsNode::addPhaseSeconds(phaseValues, "closing the files shared with other nodes", partTimer.getTimediff() - waitSeconds);
+            partTimer.reset();
             FileUtil::removeSharedFile(exchangeFile);
 
             // write the run edges of other nodes, one read per node and chunk
@@ -1445,8 +1455,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                 }
             }
             MMseqsNode::closeExchangeFiles(edgeFiles, edges);
-            MMseqsNode::addPhaseSeconds(phaseValues, "writing the run edges", partTimer.getTimediff() - waitSeconds);
-            partTimer.reset();
+            MMseqsNode::addPhaseTime(phaseValues, "writing the run edges", partTimer);
         }
 
         if (par.compressHeaders) {

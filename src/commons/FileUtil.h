@@ -86,6 +86,8 @@ public:
     static std::string baseName(const std::string &file);
 
     static size_t getFreeSpace(const char *dir);
+    // without the blocks reserved for root
+    static size_t getAvailableSpace(const char *dir);
 
     static std::string getCurrentWorkingDirectory();
 

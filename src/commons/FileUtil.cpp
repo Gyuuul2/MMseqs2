@@ -567,6 +567,14 @@ size_t FileUtil::getFreeSpace(const char *path) {
     return stat.f_bfree * stat.f_frsize;
 }
 
+size_t FileUtil::getAvailableSpace(const char *path) {
+    struct statvfs stat;
+    if (statvfs(path, &stat) != 0) {
+        return SIZE_MAX;
+    }
+    return stat.f_bavail * stat.f_frsize;
+}
+
 
 std::string FileUtil::getRealPathFromSymLink(const std::string path){
     char *p = realpath(path.c_str(), NULL);

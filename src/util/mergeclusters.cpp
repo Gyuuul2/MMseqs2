@@ -18,9 +18,9 @@ int mergeclusters(int argc, const char **argv, const Command &command) {
     par.parseParameters(argc, argv, command, true, true, 0);
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db1.c_str())) & Parameters::DBTYPE_EXTENDED_LINFINITY;
     if (isLinfinity) {
-        DBReader<DBKeyType> dbr(par.hdr1.c_str(), (par.db1 + ".file_keys").c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_LINFINITY);
-        dbr.open(DBReader<DBKeyType>::NOSORT);
-        std::vector<size_t> nodeKeyOffsets = dbr.getEvenNodeKeyOffsets(MMseqsNode::count);
+        DBReader<DBKeyType> headerReader(par.hdr1.c_str(), (par.db1 + ".file_keys").c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_LINFINITY);
+        headerReader.open(DBReader<DBKeyType>::NOSORT);
+        std::vector<size_t> nodeKeyOffsets = headerReader.getEvenNodeKeyOffsets(MMseqsNode::count);
         bool hasSecondClu = par.filenames.size() > 3;
         // clusthashfast keeps its singletons in representative bits
         std::string representativeDb = par.filenames[2] + "_redundancy";
@@ -28,9 +28,9 @@ int mergeclusters(int argc, const char **argv, const Command &command) {
         std::vector<size_t> firstCluKeyOffsets;
         if (hasSecondClu || hasRepBits) {
             std::string firstKeyFile = hasRepBits ? representativeDb + ".bits." + SSTR(MMseqsNode::rank) : "";
-            firstCluKeyOffsets = MMseqsNode::getClusterKeyOffsets(par.db2 + ".cluster_key_offsets", par.filenames[2], dbr.getSize(), firstKeyFile);
+            firstCluKeyOffsets = MMseqsNode::getClusterKeyOffsets(par.db2 + ".cluster_key_offsets", par.filenames[2], headerReader.getSize(), firstKeyFile);
         }
-        dbr.close();
+        headerReader.close();
 
         // an earlier mergeclusters output keeps its node files
         bool keepCluFiles = hasSecondClu && hasRepBits == false;

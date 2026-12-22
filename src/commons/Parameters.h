@@ -300,10 +300,10 @@ public:
     static const int SEQUENCE_SPLIT_MODE_SOFT = 1;
     static const int SEQUENCE_SPLIT_MODE_GPU = 2;
     static const int SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH = 3;
-    static const int CLUST_LINEAR_DEFAULT_NUM_COUNT_TABLE = 2;   // count-table iters (symmetric cov-mode)
-    static const int CLUST_LINEAR_DEFAULT_NUM_ADJACENCY = 4;     // adjacency iters (non-symmetric cov-mode)
-    static const int CLUST_LINEAR_SYMMETRIC_NUM_ADJACENCY = 1;   // adjacency iters (symmetric cov-mode)
-    static const int CLUST_LINEAR2_NUM_ADJACENCY = 5;            // adjacency iters of linclust2 and lin8clust (non-symmetric cov-mode)
+    static const int CLUST_LINEAR_DEFAULT_NUM_COUNT_TABLE = 2;
+    static const int CLUST_LINEAR_DEFAULT_NUM_ADJACENCY = 4;
+    static const int CLUST_LINEAR_SYMMETRIC_NUM_ADJACENCY = 1;
+    static const int CLUST_LINEAR2_NUM_ADJACENCY = 5;
     static constexpr float CLUST_LINEAR_DIAG_COV_SCALE = 0.95f;
     static constexpr float CLUST_LINEAR_DIAG_BAND_COV_SCALE = 0.9f; // align2clust --diagonal-mode 1 diagonal band
 
@@ -467,6 +467,7 @@ public:
     std::string spacedKmerPattern;       // User-specified kmer pattern
     std::string localTmp;                // Local temporary path
     bool localTmpFallback;               // warn instead of stopping when align2clust cannot use --local-tmp
+    std::string s3Tmp;                   // S3 temporary path
 
 
     // ALIGNMENT
@@ -873,6 +874,7 @@ public:
     PARAMETER(PARAM_SPACED_KMER_PATTERN)
     PARAMETER(PARAM_LOCAL_TMP)
     PARAMETER(PARAM_LOCAL_TMP_FALLBACK)
+    PARAMETER(PARAM_S3_TMP)
     std::vector<MMseqsParameter*> prefilter;
     std::vector<MMseqsParameter*> ungappedprefilter;
     std::vector<MMseqsParameter*> gappedprefilter;
@@ -1245,6 +1247,7 @@ public:
 
     std::vector<MMseqsParameter*> empty;
     std::vector<MMseqsParameter*> onlyverbosity;
+    std::vector<MMseqsParameter*> rmdb;
     std::vector<MMseqsParameter*> view;
     std::vector<MMseqsParameter*> verbandcompression;
     std::vector<MMseqsParameter*> onlythreads;

@@ -164,7 +164,7 @@ static size_t loadReadChunk(DBReader<DBKeyType> &reader, size_t firstKey, size_t
 static std::vector<std::pair<size_t, size_t>> setupHashRanges(DBReader<DBKeyType> &reader, const BaseMatrix *subMat, size_t maxSeqLen,
                                                               size_t firstKey, size_t seqCount, size_t readChunkSeqCount, size_t maxRangeSeqCount) {
     size_t *hashDist = new(std::nothrow) size_t[USHRT_MAX + 1];
-    Util::checkAllocation(hashDist, "Can not allocate hashDist memory");
+    Util::checkAllocation(hashDist, "Can not allocate hashDist memory in clusthashfast");
     memset(hashDist, 0, sizeof(size_t) * (USHRT_MAX + 1));
     for (size_t readChunkBegin = 0; readChunkBegin < seqCount; readChunkBegin += readChunkSeqCount) {
         size_t readChunkEnd = loadReadChunk(reader, firstKey, seqCount, readChunkSeqCount, readChunkBegin);
@@ -317,7 +317,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     DBReader<DBKeyType> reader(par.db1.c_str(), par.db1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_LINFINITY);
     reader.open(DBReader<DBKeyType>::NOSORT);
     if (Parameters::isEqualDbtype(reader.getDbtype(), Parameters::DBTYPE_AMINO_ACIDS) == false) {
-        Debug(Debug::ERROR) << "clusthashfast only supports amino acid databases\n";
+        Debug(Debug::ERROR) << "Only amino acid databases are supported\n";
         EXIT(EXIT_FAILURE);
     }
 
@@ -378,18 +378,21 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
     size_t bitWords = isLinfinity ? (localKeyCount + 63) / 64 : 0;
     uint64_t *representativeBits = new(std::nothrow) uint64_t[bitWords]();
-    Util::checkAllocation(representativeBits, "Can not allocate representative bit memory");
+    Util::checkAllocation(representativeBits, "Can not allocate representative bit memory in clusthashfast");
     // key, newline, entry end and index entry, doubled for growth
     size_t writeSeqBytes = 2 * (20 + 1 + 1 + 2 * sizeof(uint64_t));
     // a sixteenth of the memory limit for one large cluster
     size_t writeBufferBytes = std::min(localKeyCount, std::max(par.threads * WRITE_SEQS_PER_THREAD, memoryLimit / 16 / writeSeqBytes)) * writeSeqBytes;
-    if (bitWords * sizeof(uint64_t) + writeBufferBytes >= memoryLimit) {
+    // one write of all threads
+    size_t writeBehindBytes = isLinfinity ? std::min(localKeyCount, par.threads * WRITE_SEQS_PER_THREAD) * writeSeqBytes : 0;
+    if (bitWords * sizeof(uint64_t) + writeBufferBytes + writeBehindBytes >= memoryLimit) {
         Debug(Debug::ERROR) << "Not enough memory to run clusthashfast. Memory limit: " << memoryLimit
-                            << " bytes, the representative bits and write buffers need: " << bitWords * sizeof(uint64_t) + writeBufferBytes << " bytes.\n"
+                            << " bytes, the representative bits and write buffers need: " << bitWords * sizeof(uint64_t) + writeBufferBytes + writeBehindBytes << " bytes.\n"
                             << "Raise RAM size or --split-memory-limit.\n";
         EXIT(EXIT_FAILURE);
     }
-    size_t splitMemoryLimit = static_cast<size_t>(static_cast<double>(memoryLimit - bitWords * sizeof(uint64_t) - writeBufferBytes) * 0.95);
+    size_t splitMemoryLimit = static_cast<size_t>(static_cast<double>(memoryLimit - bitWords * sizeof(uint64_t) - writeBufferBytes - writeBehindBytes) * 0.95);
+    BatchWriter *batchWriter = isLinfinity ? new BatchWriter(writeBehindBytes, par.threads, fileno(resultDataFile)) : NULL;
 
     // group lengths that fit into splits
     size_t readChunkBytes = std::min(BatchReader::MAX_INFLIGHT_READ_SIZE, splitMemoryLimit / 4);
@@ -467,7 +470,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
             Util::releasePages(hashIdPairs, allocatedHashEntryCount * sizeof(HashEntry));
             delete[] hashIdPairs;
             hashIdPairs = new(std::nothrow) HashEntry[hashedSeqCapacity];
-            Util::checkAllocation(hashIdPairs, "Can not allocate hash entry memory");
+            Util::checkAllocation(hashIdPairs, "Can not allocate hash entry memory in clusthashfast");
             allocatedHashEntryCount = hashedSeqCapacity;
         }
 
@@ -477,7 +480,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
         char *batchSeqs = NULL;
         if (isLargeLength) {
             memberBits = new(std::nothrow) MemberBits[splitSeqCount / 64 + 1];
-            Util::checkAllocation(memberBits, "Can not allocate member bit memory");
+            Util::checkAllocation(memberBits, "Can not allocate member bit memory in clusthashfast");
         }
 
         if (isCopyingSeqs && canStoreHashIdPairs) {
@@ -715,7 +718,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                     }
                 }
                 if (isLinfinity) {
-                    MMseqsNode::writeClusterThreadEntries(resultDataFile, resultDb, resultIndexFile, resultIndex, threadClusterText, threadEntries, resultDataBytes, resultIndexBytes);
+                    MMseqsNode::writeClusterThreadEntries(*batchWriter, resultDataFile, resultDb, resultIndexFile, resultIndex, threadClusterText, threadEntries, resultDataBytes, resultIndexBytes);
                     continue;
                 }
                 for (int thread = 0; thread < par.threads; thread++) {
@@ -769,7 +772,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                         data.push_back('\0');
                     }
                 }
-                MMseqsNode::writeClusterThreadEntries(resultDataFile, resultDb, resultIndexFile, resultIndex, threadClusterText, threadEntries, resultDataBytes, resultIndexBytes);
+                MMseqsNode::writeClusterThreadEntries(*batchWriter, resultDataFile, resultDb, resultIndexFile, resultIndex, threadClusterText, threadEntries, resultDataBytes, resultIndexBytes);
             }
             Util::releasePages(splitPairs, splitSeqCount * sizeof(ClusterPair));
             delete[] splitPairs;
@@ -790,6 +793,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
 
     if (isLinfinity) {
         std::string phaseValues;
+        delete batchWriter;
         MMseqsNode::addPhaseTime(phaseValues, "hashing sequences", timer);
         MMseqsNode::closeClusterFiles(resultDataFile, resultDb, resultIndexFile, resultIndex, resultDataBytes, resultIndexBytes);
         MMseqsNode::addPhaseTime(phaseValues, "closing cluster files", timer);
