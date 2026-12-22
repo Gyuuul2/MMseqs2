@@ -4,9 +4,9 @@
 #include "DownloadDatabase.h"
 
 #ifdef MMSEQS_INT64_IDS
-const char* MMSEQS_CURRENT_INDEX_VERSION = "16-64";
+const char* MMSEQS_CURRENT_INDEX_VERSION = "17-64";
 #else
-const char* MMSEQS_CURRENT_INDEX_VERSION = "16";
+const char* MMSEQS_CURRENT_INDEX_VERSION = "17";
 #endif
 
 Parameters& par = Parameters::getInstance();
@@ -791,6 +791,13 @@ std::vector<Command> baseCommands = {
                 "<i:sequenceDB> <o:alignmentDB>",
                 CITATION_MMSEQS2, {{"sequenceDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, &DbValidator::sequenceDb },
                                                           {"alignmentDB", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::alignmentDb }}},
+        {"clusthashfast",        clusthashfast,        &par.clusthashfast,        COMMAND_CLUSTER,
+                "Fast hash-based clustering of equal length sequences",
+                NULL,
+                "Gyuri Kim <gyuribio@snu.ac.kr>",
+                "<i:sequenceDB> <o:clusterDB>",
+                CITATION_MMSEQS2, {{"sequenceDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, &DbValidator::sequenceDb },
+                                   {"clusterDB", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::clusterDb }}},
         {"mergeclusters",        mergeclusters,        &par.threadsandcompression,COMMAND_CLUSTER,
                 "Merge multiple cascaded clustering steps",
                 NULL,
