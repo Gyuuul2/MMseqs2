@@ -117,7 +117,7 @@ int linclust(int argc, const char **argv, const Command& command) {
     }
 
     if (includeCountTableSet == false) {
-        if (nonSymetric) {
+        if (nonSymetric || par.diagonalMode == Parameters::DIAGONAL_MODE_UNGAPPED) {
             par.includeCountTable = false;
             par.countTableIteration = 0;
         } else {
@@ -144,6 +144,11 @@ int linclust(int argc, const char **argv, const Command& command) {
         EXIT(EXIT_FAILURE);
     }
     
+    if (DBReader<DBKeyType>::getExtendedDbtype(dbType) & Parameters::DBTYPE_EXTENDED_LINFINITY) {
+        Debug(Debug::ERROR) << "--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << " databases are clustered with lin8clust.\n";
+        EXIT(EXIT_FAILURE);
+    }
+
     if (par.linclustVersion == 2
         && Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_AMINO_ACIDS) == false) {
         Debug(Debug::ERROR) << "linclust version 2 clusters amino acid databases only. "
@@ -194,7 +199,6 @@ int linclust(int argc, const char **argv, const Command& command) {
         cmd.addVariable("MERGECLU_PAR", par.createParameterString(par.threadsandcompression).c_str());
 
     } else if (par.linclustVersion == 2) {
-        par.alphabetSize = alphabetSize;
         par.kmerSize = kmerSize;
         bool prevspacedKmer = par.spacedKmer;
         bool prevmaskMode = par.maskMode;
@@ -222,6 +226,7 @@ int linclust(int argc, const char **argv, const Command& command) {
         par.spacedKmer = prevspacedKmer;
         par.maskMode = prevmaskMode;
         par.kmersPerSequenceScale = prevKmersPerSequenceScale;
+        par.alphabetSize = alphabetSize;
     }
     float prevSeqId = par.seqIdThr;
     // # 0. clust hash
