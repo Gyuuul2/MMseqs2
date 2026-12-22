@@ -808,7 +808,12 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
         }
         progress.updateProgress();
     }
+    Util::releasePages(hashIdPairs, allocatedHashEntryCount * sizeof(HashEntry));
+    delete[] hashIdPairs;
 
+    const int dbtype = reader.getDbtype();
+    const int isCompressed = reader.isCompressed();
+    const size_t dbSize = reader.getSize();
     if (isLinfinity) {
         std::string phaseValues;
         delete batchWriter;
@@ -824,6 +829,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
         MMseqsNode::addNodeLog(phaseValues);
         MMseqsNode::writeNodeLog(par.db2);
     } else {
+        reader.close();
         // unsorted only if a length was split into hash ranges
         resultWriter.close(false, needsSort);
         representativeWriter.close(false, needsSort);
@@ -831,7 +837,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
 
     if (MMseqsNode::isMaster()) {
         DBReader<DBKeyType>::softlinkDb(par.db1, representativeDb, DBFiles::DATA);
-        DBWriter::writeDbtypeFile(representativeDb.c_str(), reader.getDbtype(), reader.isCompressed());
+        DBWriter::writeDbtypeFile(representativeDb.c_str(), dbtype, isCompressed);
         if (isLinfinity) {
             DBReader<DBKeyType> representativeReader(representativeDb.c_str(), (representativeDb + ".index").c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_LINFINITY);
             representativeReader.open(DBReader<DBKeyType>::NOSORT);
@@ -844,13 +850,13 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
         } else {
             DBReader<DBKeyType>::softlinkDb(par.db1, representativeDb, DBFiles::SEQUENCE_ANCILLARY);
         }
-        Debug(Debug::INFO) << "Size of the sequence database: " << reader.getSize() << "\n";
+        Debug(Debug::INFO) << "Size of the sequence database: " << dbSize << "\n";
         Debug(Debug::INFO) << "Number of clusters: " << clusters << "\n";
     }
     delete[] representativeBits;
-    Util::releasePages(hashIdPairs, allocatedHashEntryCount * sizeof(HashEntry));
-    delete[] hashIdPairs;
     delete subMat;
-    reader.close();
+    if (isLinfinity) {
+        reader.close();
+    }
     return EXIT_SUCCESS;
 }
