@@ -266,10 +266,10 @@ int kmersearch(int argc, const char **argv, const Command &command) {
                 dbw.close();
             } else {
                 if (Parameters::isEqualDbtype(queryDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)) {
-                    writeKmersToDisk<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev, short>(tmpFiles.first, kmers,
-                                                                                          kmerCount );
+                    writeKmersToDisk<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev<short>, short>(tmpFiles.first, kmers,
+                                                                                                 kmerCount );
                 } else {
-                    writeKmersToDisk<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry, short>(tmpFiles.first, kmers, kmerCount );
+                    writeKmersToDisk<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry<short>, short>(tmpFiles.first, kmers, kmerCount );
                 }
             }
             delete[] kmers;
@@ -283,9 +283,9 @@ int kmersearch(int argc, const char **argv, const Command &command) {
         writer.open(); // 1 GB buffer
         std::vector<char> empty;
         if(Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES)) {
-            mergeKmerFilesAndOutput<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev>(writer, splitFiles, empty);
+            mergeKmerFilesAndOutput<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRev<short>, short>(writer, splitFiles, empty);
         }else{
-            mergeKmerFilesAndOutput<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry>(writer, splitFiles, empty);
+            mergeKmerFilesAndOutput<Parameters::DBTYPE_AMINO_ACIDS, KmerEntry<short>, short>(writer, splitFiles, empty);
         }
         for (size_t i = 0; i < splitFiles.size(); i++) {
             std::string splitFilesDone = splitFiles[i] + ".done";
