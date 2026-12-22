@@ -483,7 +483,7 @@ bool FileUtil::needsDirectoryRefresh(const std::string &file) {
     return storage == STORAGE_NFS || storage == STORAGE_UNKNOWN;
 }
 
-// Lustre and GPFS drop the unsynced pages of a node they evict, NFS reports write errors at close
+// Lustre and GPFS drop the unsynced pages of evicted nodes
 static bool needsSyncBeforeClose(const std::string &file) {
     StorageKind storage = getDirectoryStorageKind(file);
     return storage == STORAGE_PARALLEL_FS || storage == STORAGE_UNKNOWN;
@@ -1025,7 +1025,7 @@ std::string FileUtil::copyToLocalDir(const std::string &db, const std::string &l
         totalBytes += chunkBytes[chunkCount];
     }
     chunks.resize(isReservingOnly ? 0 : chunkCount);
-    // without fallocate the first chunk on a full device ends the copy
+    // without fallocate a full device ends the copy
     size_t failedChunk = chunks.size();
     // up to 64 large reads from shared storage
     int copyThreads = std::max(1, std::min(std::min(threads, 64), (int) chunks.size()));

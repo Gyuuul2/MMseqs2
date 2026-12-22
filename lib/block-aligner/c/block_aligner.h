@@ -332,7 +332,7 @@ uintptr_t block_len_cigar(const struct Cigar *cigar);
 void block_free_cigar(struct Cigar *cigar);
 
 /**
- * Most bytes the trace and CIGAR string of an alignment of these lengths can use.
+ * Upper bound on the trace and CIGAR bytes for these lengths.
  */
 uintptr_t block_trace_bytes(uintptr_t query_len, uintptr_t reference_len, uintptr_t max_size);
 

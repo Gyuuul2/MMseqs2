@@ -140,7 +140,7 @@ private:
 
     int gapOpen;
     int gapExtend;
-    // a dead cell is this far below the best score of its lane
+    // X-drop below the lane best
     int floorDistance;
     int matrixBias;
     size_t memoryLimit;
