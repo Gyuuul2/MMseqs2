@@ -5,14 +5,18 @@
 #include "BatchReader.h"
 
 #include <cstddef>
+#include <cerrno>
 #include <cstring>
 #include <climits>
 #include <algorithm>
+#include <map>
+#include <mutex>
 #include <stdio.h>
 #include <fcntl.h>
 #include <unistd.h>
 
 #include <sys/stat.h>
+#include <dirent.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/mman.h>
@@ -103,8 +107,14 @@ void FileUtil::deleteTempFiles(const std::list<std::string> &tmpFiles) {
 void FileUtil::preadAll(int fd, const char *fileName, char *data, size_t size, size_t offset) {
     for (size_t done = 0; done < size;) {
         const ssize_t count = pread(fd, data + done, size - done, offset + done);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
         if (count <= 0) {
-            Debug(Debug::ERROR) << "Cannot read " << fileName << "\n";
+            const int readError = (count < 0) ? errno : 0;
+            Debug(Debug::ERROR) << "Cannot read " << fileName << " at offset " << offset + done
+                                << " (" << size - done << " bytes remaining): "
+                                << (readError == 0 ? "end of file" : strerror(readError)) << "\n";
             EXIT(EXIT_FAILURE);
         }
         done += count;
@@ -114,12 +124,28 @@ void FileUtil::preadAll(int fd, const char *fileName, char *data, size_t size, s
 void FileUtil::pwriteAll(int fd, const char *fileName, const char *data, size_t size, size_t offset) {
     for (size_t done = 0; done < size;) {
         const ssize_t count = pwrite(fd, data + done, size - done, offset + done);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
         if (count <= 0) {
-            Debug(Debug::ERROR) << "Cannot write " << fileName << "\n";
+            const int writeError = (count < 0) ? errno : 0;
+            Debug(Debug::ERROR) << "Cannot write " << fileName << " at offset " << offset + done << ": " << (writeError == 0 ? "no bytes written" : strerror(writeError)) << "\n";
             EXIT(EXIT_FAILURE);
         }
         done += count;
     }
+}
+
+void FileUtil::punchHole(int fd, size_t offset, size_t size) {
+#ifdef FALLOC_FL_PUNCH_HOLE
+    static int warned = 0;
+    if (size > 0 && fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, size) != 0 && errno == EOPNOTSUPP
+        && __sync_bool_compare_and_swap(&warned, 0, 1)) {
+        Debug(Debug::WARNING) << "Exchange files are not freed while read on this file system, so they need more temporary disk space\n";
+    }
+#else
+    (void) fd; (void) offset; (void) size;
+#endif
 }
 
 void FileUtil::writeFile(const std::string &pathToFile, const unsigned char *data, size_t len) {
@@ -138,6 +164,79 @@ void FileUtil::writeFile(const std::string &pathToFile, const unsigned char *dat
     if (close(fd) != 0) {
         Debug(Debug::ERROR) << "Error closing file " << pathToFile << "!\n";
         EXIT(EXIT_FAILURE);
+    }
+}
+
+std::string FileUtil::readFile(const std::string &file) {
+    FILE *handle = openFileOrDie(file.c_str(), "r", true);
+    struct stat sb;
+    if (fstat(fileno(handle), &sb) != 0) {
+        Debug(Debug::ERROR) << "Cannot read " << file << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    std::string content(sb.st_size, '\0');
+    size_t readSize = content.empty() ? 0 : fread(&content[0], sizeof(char), content.size(), handle);
+    int closeResult = fclose(handle);
+    if (readSize != content.size() || closeResult != 0) {
+        Debug(Debug::ERROR) << "Cannot read " << file << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    return content;
+}
+
+void FileUtil::publishFile(const std::string &file, const std::string &content) {
+    std::string tmpFile = file + ".tmp";
+    FILE *handle = openAndDelete(tmpFile.c_str(), "w");
+    if (fwrite(content.c_str(), sizeof(char), content.size(), handle) != content.size()) {
+        Debug(Debug::ERROR) << "Cannot write " << tmpFile << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    if (fflush(handle) != 0 || fsync(fileno(handle)) != 0) {
+        Debug(Debug::ERROR) << "Cannot flush " << tmpFile << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    if (fclose(handle) != 0) {
+        Debug(Debug::ERROR) << "Cannot close " << tmpFile << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    if (rename(tmpFile.c_str(), file.c_str()) != 0) {
+        Debug(Debug::ERROR) << "Cannot rename " << tmpFile << " to " << file << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+}
+
+// NFS caches that a name is missing; Lustre, GPFS and local file systems are coherent across machines, unknown storage counts as NFS
+bool FileUtil::needsDirectoryRefresh(const std::string &file) {
+    static std::mutex directoriesMutex;
+    static std::map<std::string, bool> directories;
+    const std::string directory = dirName(file);
+    std::lock_guard<std::mutex> lock(directoriesMutex);
+    std::map<std::string, bool>::const_iterator it = directories.find(directory);
+    if (it != directories.end()) {
+        return it->second;
+    }
+    bool needsRefresh = true;
+#ifdef __linux__
+    const int fd = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return true;
+    }
+    const StorageKind storage = getStorageKind(fd);
+    close(fd);
+    needsRefresh = storage == STORAGE_NFS || storage == STORAGE_UNKNOWN;
+#endif
+    directories[directory] = needsRefresh;
+    return needsRefresh;
+}
+
+// opening a directory asks an NFS server for its state, so a name that this machine found missing before another machine wrote it is looked up again
+void FileUtil::refreshDirectory(const std::string &file) {
+    if (needsDirectoryRefresh(file) == false) {
+        return;
+    }
+    DIR *directory = opendir(dirName(file).c_str());
+    if (directory != NULL) {
+        closedir(directory);
     }
 }
 
@@ -512,12 +611,29 @@ std::string FileUtil::sanitizeFilename(std::string name){
     return name;
 }
 
+bool FileUtil::isSameDbData(const std::string &firstDb, const std::string &secondDb) {
+    const std::vector<std::string> firstFiles = findDatafiles(firstDb.c_str());
+    const std::vector<std::string> secondFiles = findDatafiles(secondDb.c_str());
+    if (firstFiles.empty() || firstFiles.size() != secondFiles.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < firstFiles.size(); i++) {
+        struct stat firstStat, secondStat;
+        if (stat(firstFiles[i].c_str(), &firstStat) != 0 || stat(secondFiles[i].c_str(), &secondStat) != 0
+            || firstStat.st_dev != secondStat.st_dev || firstStat.st_ino != secondStat.st_ino) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // the bytes copied at once by a thread
-static const size_t LOCAL_COPY_CHUNK = 64 * 1024 * 1024;
+static const size_t LOCAL_COPY_IO_BYTES = 64 * 1024 * 1024;
 // shared storage serves this many large reads of a copy at once
 static const int LOCAL_COPY_THREADS = 64;
 
-std::string FileUtil::copyToLocalDir(const std::string &db, const std::string &localDir, int threads, std::vector<std::string> &copies, size_t &memoryBytes) {
+std::string FileUtil::copyToLocalDir(const std::string &db, const std::string &localDir, int threads, std::vector<std::string> &copies, size_t &memoryBytes,
+                                     const std::vector<std::vector<std::pair<size_t, size_t> > > &fileRanges) {
     const std::vector<std::string> dataFiles = findDatafiles(db.c_str());
     if (dataFiles.empty()) {
         Debug(Debug::ERROR) << "No datafile could be found for " << db << "\n";
@@ -527,16 +643,43 @@ std::string FileUtil::copyToLocalDir(const std::string &db, const std::string &l
         Debug(Debug::ERROR) << "Cannot create " << localDir << "\n";
         EXIT(EXIT_FAILURE);
     }
+    const int localFd = open(localDir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (localFd < 0) {
+        Debug(Debug::ERROR) << "Cannot open local database dir " << localDir << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    const StorageKind localStorage = getStorageKind(localFd);
+    struct stat localStat, dbStat;
+    const bool isDbDevice = fstat(localFd, &localStat) == 0 && stat((db + ".index").c_str(), &dbStat) == 0 && localStat.st_dev == dbStat.st_dev;
+    close(localFd);
+    if (localStorage != STORAGE_LOCAL_FLASH && localStorage != STORAGE_MEMORY) {
+        Debug(Debug::WARNING) << localDir << " is on " << getStorageName(localStorage) << ", not local flash\n";
+    }
+    if (isDbDevice) {
+        Debug(Debug::WARNING) << localDir << " is on the device of the database\n";
+    }
     const std::string localDb = localDir + "/" + baseName(db);
+    if (isSameDbData(db, localDb)) {
+        Debug(Debug::ERROR) << "Cannot copy a database onto its own data: " << localDb << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    if (fileExists((localDb + ".dbtype").c_str())) {
+        remove((localDb + ".dbtype").c_str());
+    }
     std::vector<size_t> fileBytes(dataFiles.size());
     std::vector<std::pair<size_t, size_t> > chunks;
+    std::vector<size_t> chunkBytes;
     size_t totalBytes = 0;
     for (size_t i = 0; i < dataFiles.size(); i++) {
         fileBytes[i] = getFileSize(dataFiles[i]);
-        for (size_t offset = 0; offset < fileBytes[i]; offset += LOCAL_COPY_CHUNK) {
-            chunks.emplace_back(i, offset);
+        const std::vector<std::pair<size_t, size_t> > &ranges = fileRanges[i];
+        for (size_t range = 0; range < ranges.size(); range++) {
+            for (size_t offset = ranges[range].first; offset < ranges[range].second; offset += LOCAL_COPY_IO_BYTES) {
+                chunks.emplace_back(i, offset);
+                chunkBytes.push_back(std::min(LOCAL_COPY_IO_BYTES, ranges[range].second - offset));
+                totalBytes += chunkBytes.back();
+            }
         }
-        totalBytes += fileBytes[i];
     }
     std::vector<int> sourceFds(dataFiles.size());
     std::vector<int> copyFds(dataFiles.size());
@@ -556,16 +699,15 @@ std::string FileUtil::copyToLocalDir(const std::string &db, const std::string &l
         Debug(Debug::ERROR) << localDir << " needs " << totalBytes << " free bytes for the sequences of " << db << "\n";
         EXIT(EXIT_FAILURE);
     }
-    memoryBytes = (getStorageKind(copyFds[0]) == STORAGE_MEMORY) ? totalBytes : 0;
-#pragma omp parallel num_threads(std::max(1, std::min(threads, LOCAL_COPY_THREADS)))
+    const int copyThreads = std::max(1, std::min(std::min(threads, LOCAL_COPY_THREADS), (int) chunks.size()));
+#pragma omp parallel num_threads(copyThreads)
     {
-        std::vector<char> buffer(LOCAL_COPY_CHUNK);
+        std::vector<char> buffer(LOCAL_COPY_IO_BYTES);
 #pragma omp for schedule(dynamic, 1)
         for (size_t i = 0; i < chunks.size(); i++) {
             const size_t file = chunks[i].first;
-            const size_t bytes = std::min(LOCAL_COPY_CHUNK, fileBytes[file] - chunks[i].second);
-            preadAll(sourceFds[file], dataFiles[file].c_str(), buffer.data(), bytes, chunks[i].second);
-            pwriteAll(copyFds[file], copies[file].c_str(), buffer.data(), bytes, chunks[i].second);
+            preadAll(sourceFds[file], dataFiles[file].c_str(), buffer.data(), chunkBytes[i], chunks[i].second);
+            pwriteAll(copyFds[file], copies[file].c_str(), buffer.data(), chunkBytes[i], chunks[i].second);
         }
     }
     for (size_t i = 0; i < dataFiles.size(); i++) {
@@ -574,7 +716,13 @@ std::string FileUtil::copyToLocalDir(const std::string &db, const std::string &l
             EXIT(EXIT_FAILURE);
         }
     }
-    copyFile(db + ".dbtype", localDb + ".dbtype");
+    memoryBytes = (localStorage == STORAGE_MEMORY) ? totalBytes : 0;
+    const std::string dbtype = readFile(db + ".dbtype");
+    if (dbtype.size() != sizeof(int)) {
+        Debug(Debug::ERROR) << "Invalid database type file: " << db << ".dbtype\n";
+        EXIT(EXIT_FAILURE);
+    }
+    publishFile(localDb + ".dbtype", dbtype);
     copies.push_back(localDb + ".dbtype");
     Debug(Debug::INFO) << "Copied " << totalBytes << " bytes of " << db << " to " << localDb << "\n";
     return localDb;

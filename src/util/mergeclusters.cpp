@@ -5,7 +5,6 @@
 #include "itoa.h"
 #include "FileUtil.h"
 #include "MMseqsNode.h"
-#include "FastSort.h"
 
 #include <list>
 
@@ -14,42 +13,73 @@
 #endif
 
 int mergeclusters(int argc, const char **argv, const Command &command) {
+    MMseqsNode::init();
     Parameters &par = Parameters::getInstance();
     par.parseParameters(argc, argv, command, true, true, 0);
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db1.c_str())) & Parameters::DBTYPE_EXTENDED_LINFINITY;
     if (isLinfinity) {
-        MMseqsNode::init();
-        if (par.filenames.size() > 4) {
-            Debug(Debug::ERROR) << "mergeclusters merges at most two --createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << " clusterings\n";
-            EXIT(EXIT_FAILURE);
-        }
-        // the header index has a line for every data file, also for one without sequences
-        DBReader<DBKeyType> dbr(par.hdr1.c_str(), (par.db1 + ".nodeinfo").c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_LINFINITY);
+        DBReader<DBKeyType> dbr(par.hdr1.c_str(), (par.db1 + ".file_keys").c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_LINFINITY);
         dbr.open(DBReader<DBKeyType>::NOSORT);
-        const std::vector<size_t> nodeKeyOffsets = dbr.getNodeKeyOffsets(MMseqsNode::count);
-        const bool hasSecondClustering = par.filenames.size() > 3;
-        // the members of the second clustering go to the nodes of their entries in the first
-        const std::vector<size_t> firstClusteringKeyOffsets = hasSecondClustering ? MMseqsNode::getClusterKeyOffsets(par.db2 + ".keys", par.filenames[2], dbr.getSize()) : nodeKeyOffsets;
+        std::vector<size_t> nodeKeyOffsets = dbr.getEvenNodeKeyOffsets(MMseqsNode::count);
+        bool hasSecondClu = par.filenames.size() > 3;
+        // clusthashfast keeps its singletons in representative bits
+        std::string representativeDb = par.filenames[2] + "_redundancy";
+        bool hasRepBits = FileUtil::fileExists((representativeDb + ".dbtype").c_str());
+        std::vector<size_t> firstCluKeyOffsets;
+        if (hasSecondClu || hasRepBits) {
+            std::string firstKeyFile = hasRepBits ? representativeDb + ".bits." + SSTR(MMseqsNode::rank) : "";
+            firstCluKeyOffsets = MMseqsNode::getClusterKeyOffsets(par.db2 + ".cluster_key_offsets", par.filenames[2], dbr.getSize(), firstKeyFile);
+        }
         dbr.close();
+
+        // an earlier mergeclusters output keeps its node files
+        bool keepCluFiles = hasSecondClu && hasRepBits == false;
+        const std::vector<size_t> &workKeyOffsets = keepCluFiles ? firstCluKeyOffsets : nodeKeyOffsets;
+        size_t firstKey = workKeyOffsets[MMseqsNode::rank];
+        size_t keyCount = workKeyOffsets[MMseqsNode::rank + 1] - firstKey;
+        uint64_t *repBits = NULL;
+        if (hasRepBits) {
+            repBits = MMseqsNode::readRepresentativeBits(representativeDb, firstCluKeyOffsets, firstKey, keyCount);
+        }
         std::string phaseValues;
         Timer timer;
-        const std::string sortedByMember = par.db2 + "_swap_0";
-        const std::string sortedByMemberIndex = hasSecondClustering ? MMseqsNode::sendClusterPairs(par.filenames[3], false, ClusterPair::compareByMember, firstClusteringKeyOffsets, sortedByMember) : "";
-        const std::string sortedByRep = par.db2 + "_swap_1";
-        const std::string sortedByRepIndex = MMseqsNode::sendClusterPairs(par.filenames[2], true, ClusterPair::compareByRep, nodeKeyOffsets, sortedByRep,
-                                                                          sortedByMemberIndex, hasSecondClustering ? sortedByMember : "");
-        MMseqsNode::addPhaseTime(phaseValues, "sending the cluster pairs", timer);
-        if (hasSecondClustering) {
+
+        std::string sortedByMember = par.db2 + "_by_member";
+        std::string sortedByMemberIndex;
+        if (hasSecondClu) {
+            sortedByMemberIndex = MMseqsNode::sendClusterPairs(par.filenames[3], false, ClusterPair::compareByMember, workKeyOffsets, sortedByMember);
+        }
+        std::string sortedByRep = par.db2 + "_by_rep";
+        // singletons left go to <sortedByRep>.bits.<node>
+        std::vector<size_t> repKeyOffsets = workKeyOffsets;
+        std::string sortedByRepIndex = MMseqsNode::sendClusterPairs(par.filenames[2], true, ClusterPair::compareByRep, workKeyOffsets, sortedByRep,
+                                                                    sortedByMemberIndex, hasSecondClu ? sortedByMember : "", repBits,
+                                                                    firstCluKeyOffsets, firstKey, keyCount, keepCluFiles ? NULL : &repKeyOffsets);
+        delete[] repBits;
+        MMseqsNode::addPhaseTime(phaseValues, "sending cluster pairs", timer);
+        if (hasSecondClu) {
             FileUtil::remove((sortedByMember + "." + SSTR(MMseqsNode::rank)).c_str());
         }
-        MMseqsNode::writeClusterPairs(sortedByRepIndex, sortedByRep, par.db2, NULL, nodeKeyOffsets[MMseqsNode::rank], nodeKeyOffsets[MMseqsNode::rank + 1] - nodeKeyOffsets[MMseqsNode::rank]);
-        MMseqsNode::addPhaseTime(phaseValues, "writing the clusters", timer);
+
+        size_t repFirstKey = repKeyOffsets[MMseqsNode::rank];
+        size_t repKeyCount = repKeyOffsets[MMseqsNode::rank + 1] - repFirstKey;
+        uint64_t *singletonBits = NULL;
+        if (hasRepBits) {
+            singletonBits = MMseqsNode::readRepresentativeBits(sortedByRep, nodeKeyOffsets, repFirstKey, repKeyCount);
+        }
+        MMseqsNode::writeClusterPairs(sortedByRepIndex, sortedByRep, par.db2, singletonBits, repFirstKey, repKeyCount);
+        delete[] singletonBits;
+        MMseqsNode::addPhaseTime(phaseValues, "writing clusters", timer);
+
         std::vector<std::string> exchanges;
         exchanges.push_back(sortedByRep);
-        if (hasSecondClustering) {
+        if (hasSecondClu) {
             exchanges.push_back(sortedByMember);
         }
         MMseqsNode::removeExchanges(par.db2, sortedByRep, exchanges, phaseValues);
+        if (hasRepBits) {
+            FileUtil::remove((sortedByRep + ".bits." + SSTR(MMseqsNode::rank)).c_str());
+        }
         if (MMseqsNode::isMaster()) {
             DBWriter::writeDbtypeFile(par.db2.c_str(), DBReader<DBKeyType>::setExtendedDbtype(Parameters::DBTYPE_CLUSTER_RES, Parameters::DBTYPE_EXTENDED_LINFINITY), false);
         }
