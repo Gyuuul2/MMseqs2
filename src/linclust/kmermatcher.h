@@ -101,7 +101,7 @@ static inline unsigned int getStrandMask(unsigned int repStrands, unsigned int m
 __extension__ typedef unsigned __int128 uint128;
 
 // [ isWholeSequence | k-mer | adjKey | maxSeqLen - seqLen | id | strands | pos ]
-struct PackedKmerPosition {
+struct __attribute__((__packed__)) PackedKmerPosition {
     static const unsigned int WHOLE_SEQUENCE_SHIFT = 127;
     static const unsigned int RESIDUE_BITS = 5;
     static unsigned int kmerShift;
@@ -154,7 +154,27 @@ struct PackedKmerPosition {
 
 private:
     size_t getBits(unsigned int shift, unsigned int nextShift) const {
-        return (value >> shift) & ((static_cast<uint128>(1) << (nextShift - shift)) - 1);
+        return static_cast<size_t>(value >> shift) & ((static_cast<size_t>(1) << (nextShift - shift)) - 1);
+    }
+};
+
+// [ PackedKmerPosition without pos ] [ pos + 1, 0 if unknown ]
+struct __attribute__((__packed__)) WidePackedKmerPosition : public PackedKmerPosition {
+    uint32_t pos;
+
+    void set(size_t kmer, unsigned int adjKey, size_t seqLen, DBKeyType id, size_t pos, unsigned int strands, bool isWholeSequence) {
+        PackedKmerPosition::set(kmer, adjKey, seqLen, id, 0, strands, isWholeSequence);
+        this->pos = static_cast<uint32_t>(pos + 1);
+    }
+
+    // whole sequence groups get as many reps as with KmerPosition
+    bool isWholeSequence() const { return false; }
+    unsigned int getAdjKey() const { return PackedKmerPosition::isWholeSequence() ? 0 : PackedKmerPosition::getAdjKey(); }
+    size_t getPos() const { return static_cast<size_t>(pos) - 1; }
+    bool hasPos() const { return pos != 0; }
+
+    bool operator<(const WidePackedKmerPosition &other) const {
+        return (value != other.value) ? PackedKmerPosition::operator<(other) : pos < other.pos;
     }
 };
 
