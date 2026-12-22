@@ -178,8 +178,8 @@ struct __attribute__((__packed__)) WidePackedKmerPosition : public PackedKmerPos
     }
 };
 
-// [ 0 | k-mer | maxSeqLen - seqLen | id | pos | adjKey | used as rep ]
-// whole sequence: [ 1 | key | maxSeqLen - seqLen | id | used as rep ]
+// [ 0 | k-mer | maxSeqLen - seqLen | id | pos | adjKey | 0 ]
+// whole sequence: [ 1 | key | maxSeqLen - seqLen | id | 0 ]
 struct PackedDiagonalKmerPosition {
     static const unsigned int WHOLE_SEQUENCE_SHIFT = 127;
     static const unsigned int ADJ_KEY_SHIFT = 1;
@@ -188,7 +188,6 @@ struct PackedDiagonalKmerPosition {
     static unsigned int seqLenShift;
     static unsigned int kmerShift;
     static size_t maxSeqLen;
-    static unsigned char xIndex;
     uint128 value;
 
     void set(size_t kmer, unsigned int adjKey, size_t seqLen, DBKeyType id, size_t pos, unsigned int, bool) {
@@ -208,14 +207,7 @@ struct PackedDiagonalKmerPosition {
     size_t getSeqLen() const { return maxSeqLen - getBits(seqLenShift - getWholeSequenceShift(), kmerShift - getWholeSequenceShift()); }
     DBKeyType getId() const { return getBits(idShift - getWholeSequenceShift(), seqLenShift - getWholeSequenceShift()); }
     size_t getPos() const { return isWholeSequence() ? 0 : getBits(posShift, idShift); }
-    unsigned char getAdjacentSeq(int index) const {
-        if (index == 0 && (value & 1)) {
-            return UCHAR_MAX;
-        }
-        return isWholeSequence() ? xIndex : getBits(ADJ_KEY_SHIFT + PackedKmerPosition::RESIDUE_BITS * index, ADJ_KEY_SHIFT + PackedKmerPosition::RESIDUE_BITS * (index + 1));
-    }
-    // only marks a used rep
-    void setAdjacentSeq(int, unsigned char) { value |= 1; }
+    unsigned int getAdjKey() const { return isWholeSequence() ? 0 : getBits(ADJ_KEY_SHIFT, posShift); }
 
     bool operator<(const PackedDiagonalKmerPosition &other) const {
         uint64_t upper = static_cast<uint64_t>(value >> 64);

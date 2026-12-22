@@ -54,7 +54,6 @@ unsigned int PackedDiagonalKmerPosition::idShift = 0;
 unsigned int PackedDiagonalKmerPosition::seqLenShift = 0;
 unsigned int PackedDiagonalKmerPosition::kmerShift = 0;
 size_t PackedDiagonalKmerPosition::maxSeqLen = 0;
-unsigned char PackedDiagonalKmerPosition::xIndex = 0;
 
 size_t sendSplitFirstKey = 0;
 uint64_t *representativeBits = NULL;
@@ -815,8 +814,11 @@ void swapCenterSequence(KmerPositionType *hashSeqPair, size_t splitKmerCount, Se
         }
         if (prevHash != currKmer) {
 
-            if (repSeqPos != prevHashStart)
-                std::swap(hashSeqPair[repSeqPos],hashSeqPair[prevHashStart]);
+            size_t repSeqEnd = repSeqPos + 1;
+            while (repSeqEnd < elementIdx && hashSeqPair[repSeqEnd].getId() == hashSeqPair[repSeqPos].getId()) {
+                repSeqEnd++;
+            }
+            std::rotate(hashSeqPair + prevHashStart, hashSeqPair + repSeqPos, hashSeqPair + repSeqEnd);
 
             prevHashStart = elementIdx;
             prevHash = hashSeqPair[elementIdx].getKmer();
@@ -855,7 +857,7 @@ size_t assignGroup(KmerPositionType *hashSeqPair, SeqPairType *writeSeqPair,
                     bool includeOnlyExtendable, int covMode, float covThr,
                     SequenceWeights *sequenceWeights, float weightThr, int threads,
                     std::vector<size_t> &threadOffsets,
-                    AssignGroupMask assignGroupMask, ComputationPhase phase, unsigned char *countTable) {
+                    AssignGroupMask assignGroupMask, ComputationPhase phase, unsigned char *countTable, size_t repSeqCount, size_t countRepSeqCount) {
 
     // Current assign group mode based on assignGroupMask
     const bool useAdjacentSeq = (includeAdjacency && hasFeature(assignGroupMask, AssignGroupFeature::AdjacentSeq));
@@ -887,30 +889,16 @@ size_t assignGroup(KmerPositionType *hashSeqPair, SeqPairType *writeSeqPair,
         }
 
         size_t prevHash = hashSeqPair[startIdx].getKmer();
-        size_t repSeqKey = hashSeqPair[startIdx].getId();
-        size_t repSeqId = repSeqKey;
-        bool repIsReverse = false;
-
         if (TYPE == Parameters::DBTYPE_NUCLEOTIDES) {
-            repIsReverse = (BIT_CHECK(hashSeqPair[startIdx].getKmer(), 63) == false);
-            repSeqId = (repIsReverse) ? BIT_CLEAR(repSeqId, 63) : BIT_SET(repSeqId, 63);
             prevHash = BIT_SET(prevHash, 63);
         }
 
         size_t prevHashStart = startIdx;
         size_t prevSetSize = 0;
         size_t skipByWeightCount = 0;
-        T queryLen = hashSeqPair[startIdx].getSeqLen();
-        T repSeq_i_pos = hashSeqPair[startIdx].getPos();
 
-        short *subMatPos[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
-
-        // prepare subMatPos for adj mode
-        if (useAdjacentSeq && hashSeqPair[prevHashStart].getAdjacentSeq(0) != UCHAR_MAX) {
-            for (int i = 0; i < 6; i++) {
-                subMatPos[i] = adjSubMat->subMatrix[hashSeqPair[prevHashStart].getAdjacentSeq(i)];
-            }
-        }
+        std::vector<std::pair<unsigned int, size_t> > candidates;
+        std::vector<size_t> repPositions;
 
         for (size_t elementIdx = startIdx; elementIdx <= endIdx; elementIdx++) {
             size_t currKmer = (elementIdx == endIdx) ? SIZE_T_MAX : hashSeqPair[elementIdx].getKmer();
@@ -920,101 +908,76 @@ size_t assignGroup(KmerPositionType *hashSeqPair, SeqPairType *writeSeqPair,
 
             if (prevHash != currKmer) {
 
-                // Phase 1: find and swap in the best representative for this mode
-                if (useAdjacentSeq && subMatPos[0] != NULL) {
-                    // find member with lowest adj score → swap to prevHashStart
-                    size_t bestPos = prevHashStart;
-                    int minAdjScore = INT_MAX;
-                    L bestLen = 0;
+                // Phase 1: pick the adjacency reps, then the count table reps
+                repPositions.assign(1, prevHashStart);
+                if (includeAdjacency && repSeqCount > 1) {
+                    candidates.clear();
                     for (size_t i = prevHashStart; i < elementIdx; i++) {
                         if (i > prevHashStart && sequenceWeights != nullptr &&
                             sequenceWeights->getWeightById(hashSeqPair[i].getId()) > weightThr) {
                             continue;
                         }
-                        size_t kmer = hashSeqPair[i].getKmer();
-                        if (TYPE == Parameters::DBTYPE_NUCLEOTIDES) {
-                            kmer = BIT_SET(kmer, 63);
-                        }
-                        if (kmer == SIZE_T_MAX) continue;
-
-                        if (hashSeqPair[i].getId() == repSeqKey) {
-                            hashSeqPair[i].setAdjacentSeq(0, UCHAR_MAX);
-                        }
-                        if (hashSeqPair[i].getAdjacentSeq(0) != UCHAR_MAX) {
-                            int currAdjScore = 0;
-                            for (int j = 0; j < 6; j++) {
-                                currAdjScore += subMatPos[j][hashSeqPair[i].getAdjacentSeq(j)];
+                        candidates.emplace_back(hashSeqPair[i].getAdjKey(), i);
+                    }
+                    SORT_SERIAL(candidates.begin(), candidates.end());
+                    repPositions.clear();
+                    // sorted by adjKey, longer, smaller id
+                    selectGroupRepSeqs(repPositions, repSeqCount,
+                                       [&](const auto &visit) {
+                                           for (size_t i = 0; i < candidates.size(); i++) {
+                                               visit(candidates[i].first, candidates[i].second);
+                                           }
+                                       },
+                                       [&](size_t first, size_t second) {
+                                           return first < second && hashSeqPair[first].getId() != hashSeqPair[second].getId();
+                                       });
+                }
+                size_t groupRepSeqCount = repSeqCount;
+                if (useCountTable) {
+                    groupRepSeqCount = repPositions.size() + countRepSeqCount;
+                    while (repPositions.size() < groupRepSeqCount) {
+                        size_t bestPos = SIZE_T_MAX;
+                        int maxCount = -1;
+                        L bestLen = 0;
+                        for (size_t i = prevHashStart + 1; i < elementIdx; i++) {
+                            if (sequenceWeights != nullptr &&
+                                sequenceWeights->getWeightById(hashSeqPair[i].getId()) > weightThr) {
+                                continue;
                             }
-                            const L currLen = hashSeqPair[i].getSeqLen();
-                            if (currAdjScore < minAdjScore
-                                || (currAdjScore == minAdjScore && currLen > bestLen)) {
-                                minAdjScore = currAdjScore;
-                                bestLen = currLen;
+                            bool isRep = false;
+                            for (size_t rep = 0; rep < repPositions.size() && isRep == false; rep++) {
+                                isRep = (hashSeqPair[repPositions[rep]].getId() == hashSeqPair[i].getId());
+                            }
+                            const int count = countTable[hashSeqPair[i].getId()];
+                            const L seqLen = hashSeqPair[i].getSeqLen();
+                            if (isRep == false && (count > maxCount || (count == maxCount && seqLen > bestLen))) {
+                                maxCount = count;
+                                bestLen = seqLen;
                                 bestPos = i;
                             }
                         }
-                    }
-                    if (bestPos != prevHashStart &&
-                        hashSeqPair[bestPos].getKmer() != SIZE_T_MAX &&
-                        hashSeqPair[bestPos].getAdjacentSeq(0) != UCHAR_MAX) {
-                        std::swap(hashSeqPair[bestPos], hashSeqPair[prevHashStart]);
-                    }
-                } else if (useCountTable && countTable != NULL) {
-                    // find member with highest count → swap to prevHashStart
-                    size_t bestPos = prevHashStart;
-                    int maxCount = -1;
-                    L bestLen = 0;
-                    for (size_t i = prevHashStart + 1; i < elementIdx; i++) {
-                        if (sequenceWeights != nullptr &&
-                            sequenceWeights->getWeightById(hashSeqPair[i].getId()) > weightThr) {
-                            continue;
+                        if (bestPos == SIZE_T_MAX) {
+                            break;
                         }
-                        size_t kmer = hashSeqPair[i].getKmer();
-                        if (TYPE == Parameters::DBTYPE_NUCLEOTIDES) {
-                            kmer = BIT_SET(kmer, 63);
-                        }
-                        if (kmer == SIZE_T_MAX) continue;
-
-                        const size_t memid = hashSeqPair[i].getId();
-                        if (memid != repSeqKey) {
-                            int cnt = countTable[memid];
-                            const L currLen = hashSeqPair[i].getSeqLen();
-                            if (cnt > maxCount || (cnt == maxCount && currLen > bestLen)) {
-                                if (includeAdjacency == false || hashSeqPair[i].getAdjacentSeq(0) != UCHAR_MAX) {
-                                    maxCount = cnt;
-                                    bestLen = currLen;
-                                    bestPos = i;
-                                }
-                            }
-                        }
-                    }
-                    if (bestPos != prevHashStart &&
-                        hashSeqPair[bestPos].getKmer() != SIZE_T_MAX &&
-                        (includeAdjacency == false || hashSeqPair[bestPos].getAdjacentSeq(0) != UCHAR_MAX)) {
-                        std::swap(hashSeqPair[bestPos], hashSeqPair[prevHashStart]);
+                        repPositions.push_back(bestPos);
                     }
                 }
+                const bool skipProcessing = repPositions.size() < groupRepSeqCount;
+                const size_t repPos = repPositions.back();
 
-                // After swap, update rep info
-                repSeqKey = hashSeqPair[prevHashStart].getId();
-                repSeqId = repSeqKey;
-                repIsReverse = false;
+                size_t repSeqId = hashSeqPair[repPos].getId();
+                bool repIsReverse = false;
                 if (TYPE == Parameters::DBTYPE_NUCLEOTIDES) {
-                    repIsReverse = (BIT_CHECK(hashSeqPair[prevHashStart].getKmer(), 63) == false);
+                    repIsReverse = (BIT_CHECK(hashSeqPair[repPos].getKmer(), 63) == false);
                     repSeqId = (repIsReverse) ? BIT_CLEAR(repSeqId, 63) : BIT_SET(repSeqId, 63);
                 }
-                queryLen = hashSeqPair[prevHashStart].getSeqLen();
-                repSeq_i_pos = hashSeqPair[prevHashStart].getPos();
+                const T queryLen = hashSeqPair[repPos].getSeqLen();
+                const T repSeq_i_pos = hashSeqPair[repPos].getPos();
 
                 // Phase 2: assign group members to representative
-                bool skipProcessing = false;
-                if (useAdjacentSeq) {
-                    skipProcessing = (hashSeqPair[prevHashStart].getAdjacentSeq(0) == UCHAR_MAX);
-                }
-
                 if (skipProcessing == false) {
                     for (size_t i = prevHashStart; i < elementIdx; i++) {
-                        if (i > prevHashStart && sequenceWeights != nullptr &&
+                        if (i != repPos && sequenceWeights != nullptr &&
                             sequenceWeights->getWeightById(hashSeqPair[i].getId()) > weightThr) {
                             continue;
                         }
@@ -1097,29 +1060,6 @@ size_t assignGroup(KmerPositionType *hashSeqPair, SeqPairType *writeSeqPair,
                 skipByWeightCount = 0;
                 prevHash = currKmer;
                 prevHashStart = elementIdx;
-
-                // Reset rep info for next hash group (will be updated after Phase 1 swap)
-                repSeqKey = hashSeqPair[elementIdx].getId();
-                repSeqId = repSeqKey;
-                repIsReverse = false;
-                if (TYPE == Parameters::DBTYPE_NUCLEOTIDES) {
-                    prevHash = BIT_SET(prevHash, 63);
-                    repIsReverse = (BIT_CHECK(hashSeqPair[elementIdx].getKmer(), 63) == 0);
-                    repSeqId = (repIsReverse) ? BIT_CLEAR(repSeqId, 63) : BIT_SET(repSeqId, 63);
-                }
-
-                queryLen = hashSeqPair[elementIdx].getSeqLen();
-                repSeq_i_pos = hashSeqPair[elementIdx].getPos();
-
-                if (useAdjacentSeq && hashSeqPair[prevHashStart].getAdjacentSeq(0) != UCHAR_MAX) {
-                    for (int i = 0; i < 6; i++) {
-                        subMatPos[i] = adjSubMat->subMatrix[hashSeqPair[prevHashStart].getAdjacentSeq(i)];
-                    }
-                } else {
-                    for (size_t i = 0; i < 6; i++) {
-                        subMatPos[i] = NULL;
-                    }
-                }
             }
 
             if (hashSeqPair[elementIdx].getKmer() == SIZE_T_MAX) {
@@ -1151,14 +1091,14 @@ size_t assignGroup(KmerPositionType *hashSeqPair, SeqPairType *writeSeqPair,
     return writePos;
 }
 
-template size_t assignGroup<0, short, false, short>(KmerPosition<short, false, short> *kmers, KmerPosition<short, false, short> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, ComputationPhase phase, unsigned char *countTable);
-template size_t assignGroup<0, int, false, int>(KmerPosition<int, false, int> *kmers, KmerPosition<int, false, int> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, ComputationPhase phase, unsigned char *countTable);
-template size_t assignGroup<1, short, false, short>(KmerPosition<short, false, short> *kmers, KmerPosition<short, false, short> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, ComputationPhase phase, unsigned char *countTable);
-template size_t assignGroup<1, int, false, int>(KmerPosition<int, false, int> *kmers, KmerPosition<int, false, int> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, ComputationPhase phase, unsigned char *countTable);
-template size_t assignGroup<0, short, true, short>(KmerPosition<short, true, short> *kmers, KmerPosition<short, false, short> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, ComputationPhase phase, unsigned char *countTable);
-template size_t assignGroup<0, int, true, int>(KmerPosition<int, true, int> *kmers, KmerPosition<int, false, int> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, ComputationPhase phase, unsigned char *countTable);
-template size_t assignGroup<1, short, true, short>(KmerPosition<short, true, short> *kmers, KmerPosition<short, false, short> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, ComputationPhase phase, unsigned char *countTable);
-template size_t assignGroup<1, int, true, int>(KmerPosition<int, true, int> *kmers, KmerPosition<int, false, int> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, ComputationPhase phase, unsigned char *countTable);
+template size_t assignGroup<0, short, false, short>(KmerPosition<short, false, short> *kmers, KmerPosition<short, false, short> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, ComputationPhase phase, unsigned char *countTable, size_t repSeqCount, size_t countRepSeqCount);
+template size_t assignGroup<0, int, false, int>(KmerPosition<int, false, int> *kmers, KmerPosition<int, false, int> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, ComputationPhase phase, unsigned char *countTable, size_t repSeqCount, size_t countRepSeqCount);
+template size_t assignGroup<1, short, false, short>(KmerPosition<short, false, short> *kmers, KmerPosition<short, false, short> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, ComputationPhase phase, unsigned char *countTable, size_t repSeqCount, size_t countRepSeqCount);
+template size_t assignGroup<1, int, false, int>(KmerPosition<int, false, int> *kmers, KmerPosition<int, false, int> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, ComputationPhase phase, unsigned char *countTable, size_t repSeqCount, size_t countRepSeqCount);
+template size_t assignGroup<0, short, true, short>(KmerPosition<short, true, short> *kmers, KmerPosition<short, false, short> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, ComputationPhase phase, unsigned char *countTable, size_t repSeqCount, size_t countRepSeqCount);
+template size_t assignGroup<0, int, true, int>(KmerPosition<int, true, int> *kmers, KmerPosition<int, false, int> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, ComputationPhase phase, unsigned char *countTable, size_t repSeqCount, size_t countRepSeqCount);
+template size_t assignGroup<1, short, true, short>(KmerPosition<short, true, short> *kmers, KmerPosition<short, false, short> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, ComputationPhase phase, unsigned char *countTable, size_t repSeqCount, size_t countRepSeqCount);
+template size_t assignGroup<1, int, true, int>(KmerPosition<int, true, int> *kmers, KmerPosition<int, false, int> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, ComputationPhase phase, unsigned char *countTable, size_t repSeqCount, size_t countRepSeqCount);
 
 template <typename T, typename L>
 static void sortSeqPairsByRepSequence(KmerPosition<T, false, L> *writeSeqPair, size_t pairCount, bool isNucleotide) {
@@ -1206,20 +1146,25 @@ static void runIteration(
     std::vector<size_t> &threadOffsets, const std::vector<size_t> &threadKeyOffsets, Timer &timer) {
 
     timer.reset();
+    // count table reps come after the adjacency reps
+    const size_t maxRepSeqCount = 1 + (includeAdjacency ? par.adjIteration : 0);
+    const bool isCountTableRound = hasFeature(mask, AssignGroupFeature::CountTable);
+    const size_t repSeqCount = isCountTableRound ? maxRepSeqCount : iteration + 1;
+    const size_t countRepSeqCount = isCountTableRound ? iteration + 1 - maxRepSeqCount : 0;
     if (Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)) {
         writePos = assignGroup<Parameters::DBTYPE_NUCLEOTIDES, T, includeAdjacency, L>(
             hashSeqPair, writeSeqPair,
             par.includeOnlyExtendable, par.covMode, par.covThr,
             sequenceWeights, par.weightThr,
             par.threads, threadOffsets,
-            mask, ComputationPhase::Main, countTable);
+            mask, ComputationPhase::Main, countTable, repSeqCount, countRepSeqCount);
     } else {
         writePos = assignGroup<Parameters::DBTYPE_AMINO_ACIDS, T, includeAdjacency, L>(
             hashSeqPair, writeSeqPair,
             par.includeOnlyExtendable, par.covMode, par.covThr,
             sequenceWeights, par.weightThr,
             par.threads, threadOffsets,
-            mask, ComputationPhase::Main, countTable);
+            mask, ComputationPhase::Main, countTable, repSeqCount, countRepSeqCount);
     }
     Debug(Debug::INFO) << "Time for assign: " << timer.lap() << "\n";
 
@@ -1403,7 +1348,7 @@ SeqPairType *doComputation(
                 sequenceWeights, par.weightThr,
                 par.threads, threadOffsets,
                 AssignGroupFeature::Default,
-                ComputationPhase::SetupCountTable, countTable);
+                ComputationPhase::SetupCountTable, countTable, 1, 0);
         } else {
             assignGroup<Parameters::DBTYPE_AMINO_ACIDS, T, includeAdjacency, L>(
                 hashSeqPair, writeSeqPair,
@@ -1411,7 +1356,7 @@ SeqPairType *doComputation(
                 sequenceWeights, par.weightThr,
                 par.threads, threadOffsets,
                 AssignGroupFeature::Default,
-                ComputationPhase::SetupCountTable, countTable);
+                ComputationPhase::SetupCountTable, countTable, 1, 0);
         }
 
         delete sequenceWeights;
@@ -2360,7 +2305,6 @@ static void runKmermatcherWithDiagonal(Parameters &par, DBReader<DBKeyType> &seq
     PackedDiagonalKmerPosition::seqLenShift = PackedDiagonalKmerPosition::idShift + idBits;
     PackedDiagonalKmerPosition::kmerShift = PackedDiagonalKmerPosition::seqLenShift + seqLenBits;
     PackedDiagonalKmerPosition::maxSeqLen = maxSeqLen;
-    PackedDiagonalKmerPosition::xIndex = includeAdjacency ? adjSubMat->aa2num[static_cast<int>('X')] : 0;
     // nucleotide k-mers keep their strand outside the packed order
     if (par.needWriteBuffer && Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES) == false
         && std::max(kmerPositionBits, wholeSequencePositionBits) <= 128) {
