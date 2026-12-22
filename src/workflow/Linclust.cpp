@@ -31,7 +31,7 @@ int linclust(int argc, const char **argv, const Command& command) {
     par.overrideParameterDescription(par.PARAM_S, "Sensitivity will be automatically determined but can be adjusted", NULL, par.PARAM_S.category | MMseqsParameter::COMMAND_EXPERT);
     par.PARAM_INCLUDE_ONLY_EXTENDABLE.addCategory(MMseqsParameter::COMMAND_EXPERT);
 
-    par.parseParameters(argc, argv, command, true, 0, 0);
+    par.parseParameters(argc, argv, command, false, 0, 0);
     std::string tmpDir = par.db3;
     std::string hash = SSTR(par.hashParameter(command.databases, par.filenames, par.linclustworkflow));
     if (par.reuseLatest) {
@@ -50,15 +50,6 @@ int linclust(int argc, const char **argv, const Command& command) {
     }
     if (par.PARAM_CLUST_HASH.wasSet == false) {
         par.clustHash = (par.linclustVersion == Parameters::LINCLUST_VERSION2);
-    }
-
-    CommandCaller cmd;
-    cmd.addVariable("REMOVE_TMP", par.removeTmpFiles ? "TRUE" : NULL);
-    cmd.addVariable("RUNNER", par.runner.c_str());
-    if (par.linclustVersion == 1) {
-        cmd.addVariable("LINCLUST_MODULE", "linclust1");
-    } else if (par.linclustVersion == 2) {
-        cmd.addVariable("LINCLUST_MODULE", "linclust2");
     }
 
     // Optionally switch to profile-consensus representatives after clustering.
@@ -119,18 +110,28 @@ int linclust(int argc, const char **argv, const Command& command) {
         Debug(Debug::INFO) << "Set cluster mode " << cluMode << ".\n";
     }
 
+    const bool isLinclust2 = par.linclustVersion == Parameters::LINCLUST_VERSION2;
+    const bool isLowSeqIdLinclust2 = isLinclust2 && par.seqIdThr <= 0.5f;
     if (includeCountTableSet == false) {
-        if (nonSymetric || par.diagonalMode == Parameters::DIAGONAL_MODE_UNGAPPED) {
+        if (nonSymetric) {
             par.includeCountTable = false;
             par.countTableIteration = 0;
         } else {
             par.includeCountTable = true;
+            par.countTableIteration = isLowSeqIdLinclust2 ? 3 : Parameters::CLUST_LINEAR_DEFAULT_NUM_COUNT_TABLE;
         }
     }
 
     if (includeAdjacencySet == false) {
-        par.adjIteration = nonSymetric ? Parameters::CLUST_LINEAR_DEFAULT_NUM_ADJACENCY
-                                       : Parameters::CLUST_LINEAR_SYMMETRIC_NUM_ADJACENCY;
+        if (nonSymetric) {
+            par.adjIteration = isLinclust2 ? ((par.seqIdThr < 0.5f) ? 7 : (par.seqIdThr < 0.9f) ? Parameters::CLUST_LINEAR2_NUM_ADJACENCY : 4) : Parameters::CLUST_LINEAR_DEFAULT_NUM_ADJACENCY;
+        } else {
+            par.adjIteration = isLowSeqIdLinclust2 ? 2 : Parameters::CLUST_LINEAR_SYMMETRIC_NUM_ADJACENCY;
+        }
+    }
+
+    if (isLinclust2 && par.seqIdThr >= 0.7f && par.PARAM_LINCLUST_ITERATIONS.wasSet == false) {
+        par.linclustIterations = 1;
     }
 
     if (kmerSizeWasSet == false) {
@@ -138,6 +139,16 @@ int linclust(int argc, const char **argv, const Command& command) {
     }
     if (alphabetSizeWasSet == false) {
         par.alphabetSize = MultiParam<NuclAA<int>>(NuclAA<int>(Parameters::CLUST_LINEAR_DEFAULT_ALPH_SIZE, 5));
+    }
+    par.printParameters(command.cmd, argc, argv, *command.params);
+
+    CommandCaller cmd;
+    cmd.addVariable("REMOVE_TMP", par.removeTmpFiles ? "TRUE" : NULL);
+    cmd.addVariable("RUNNER", par.runner.c_str());
+    if (par.linclustVersion == 1) {
+        cmd.addVariable("LINCLUST_MODULE", "linclust1");
+    } else if (par.linclustVersion == 2) {
+        cmd.addVariable("LINCLUST_MODULE", "linclust2");
     }
 
     const bool isUngappedMode = par.alignmentMode == Parameters::ALIGNMENT_MODE_UNGAPPED;
@@ -148,13 +159,12 @@ int linclust(int argc, const char **argv, const Command& command) {
     }
     
     if (DBReader<DBKeyType>::getExtendedDbtype(dbType) & Parameters::DBTYPE_EXTENDED_LINFINITY) {
-        Debug(Debug::ERROR) << "--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << " databases are clustered with lin8clust.\n";
+        Debug(Debug::ERROR) << "Linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ") are clustered with lin8clust.\n";
         EXIT(EXIT_FAILURE);
     }
 
-    if (par.linclustVersion == 2
-        && Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_AMINO_ACIDS) == false) {
-        Debug(Debug::ERROR) << "linclust version 2 clusters amino acid databases only. "
+    if (isLinclust2 && Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_AMINO_ACIDS) == false) {
+        Debug(Debug::ERROR) << "Linclust version 2 clusters amino acid databases only. "
                             << "Use --linclust-version 1 for nucleotide or profile input.\n";
         EXIT(EXIT_FAILURE);
     }
@@ -206,6 +216,8 @@ int linclust(int argc, const char **argv, const Command& command) {
         bool prevspacedKmer = par.spacedKmer;
         bool prevmaskMode = par.maskMode;
         MultiParam<NuclAA<float> > prevKmersPerSequenceScale = par.kmersPerSequenceScale;
+        int prevKmerScoreMode = par.kmerScoreMode;
+        int prevSeedMemberPerRep = par.seedMemberPerRep;
         if (par.PARAM_SPACED_KMER_MODE.wasSet == false) {
             par.spacedKmer = false;
         }
@@ -221,14 +233,26 @@ int linclust(int argc, const char **argv, const Command& command) {
         cmd.addVariable("LINCLUST_ITERATIONS", SSTR(par.linclustIterations).c_str());
 
         if (par.linclustIterations > 1) {
-            par.spacedKmer = true;
-            par.kmersPerSequenceScale = 0.1;
+            if (par.PARAM_SPACED_KMER_MODE.wasSet == false) {
+                par.spacedKmer = true;
+            }
+            par.kmersPerSequenceScale.values.first += 0.1f;
+            par.kmersPerSequenceScale.values.second += 0.1f;
+            // up to seq. id 0.5 self score k-mers and seed members
+            if (par.seqIdThr <= 0.5f && par.PARAM_KMER_SCORE_MODE.wasSet == false) {
+                par.kmerScoreMode = 1;
+            }
+            if (par.seqIdThr <= 0.5f && par.PARAM_SEED_MEMBER_PER_REP.wasSet == false) {
+                par.seedMemberPerRep = (par.seqIdThr < 0.5f) ? 4 : 3;
+            }
             cmd.addVariable("KMERMATCHER_PAR2", par.createParameterString(par.kmermatcher).c_str());
         }
 
         par.spacedKmer = prevspacedKmer;
         par.maskMode = prevmaskMode;
         par.kmersPerSequenceScale = prevKmersPerSequenceScale;
+        par.kmerScoreMode = prevKmerScoreMode;
+        par.seedMemberPerRep = prevSeedMemberPerRep;
         par.alphabetSize = alphabetSize;
     }
     float prevSeqId = par.seqIdThr;

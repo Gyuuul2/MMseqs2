@@ -141,6 +141,7 @@ int clusteringworkflow(int argc, const char **argv, const Command& command) {
         Debug(Debug::ERROR) << "Cannot use ungapped alignment mode with profile databases\n";
         EXIT(EXIT_FAILURE);
     }
+    const bool countTableWasSet = par.PARAM_INCLUDE_COUNTTABLE.wasSet;
     setClusterAutomagicParameters(par);
 
     // --switch-consensus-rep reuses the representative-to-member alignments produced by
@@ -153,7 +154,9 @@ int clusteringworkflow(int argc, const char **argv, const Command& command) {
     }
     if (par.switchConsensusRep) {
         par.includeAlignFiles = true;
+        par.PARAM_INCLUDE_ALIGN_FILES.wasSet = true;
         par.addBacktrace = true;
+        par.PARAM_ADD_BACKTRACE.wasSet = true;
     }
 
     std::string tmpDir = par.db3;
@@ -286,10 +289,10 @@ int clusteringworkflow(int argc, const char **argv, const Command& command) {
             // so the switch happens only once on the final cascaded clustering
             bool prevSwitch = par.switchConsensusRep;
             par.switchConsensusRep = false;
-            if (par.PARAM_CLUST_HASH.wasSet == false) {
-                par.clustHash = (par.linclustVersion == Parameters::LINCLUST_VERSION2);
-            }
-            cmd.addVariable("LINCLUST_PAR", par.createParameterString(par.linclustworkflow).c_str());
+            // pass only set parameters and the seq. id so that linclust picks its own defaults
+            par.PARAM_MIN_SEQ_ID.wasSet = true;
+            par.PARAM_INCLUDE_COUNTTABLE.wasSet = countTableWasSet;
+            cmd.addVariable("LINCLUST_PAR", par.createParameterString(par.linclustworkflow, true).c_str());
             par.switchConsensusRep = prevSwitch;
             cmd.addVariable("PREFILTER_PAR", par.createParameterString(par.prefilter).c_str());
             // the prefilter gives every hit its best diagonal
