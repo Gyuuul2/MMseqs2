@@ -4,6 +4,7 @@
 #include "block_aligner.h"
 #include "StripedSmithWaterman.h"
 #include "SwipeAligner.h"
+#include "DistanceCalculator.h"
 
 class EvalueComputation;
 
@@ -44,6 +45,9 @@ public:
         Sequence* target,
         const unsigned short diagonal
     );
+    // ungappedAlign of up to UNGAPPED_LANES targets on their diagonals, the targets in the SIMD lanes
+    void ungappedAlignTargets(Sequence** targets, const unsigned short* diagonals, size_t count, UngappedAln_res* results);
+    static const int UNGAPPED_LANES = VECSIZE_INT * 4;
     // heuristic best ungapped diagonal (queryPos - dbPos)
     unsigned short computeBestDiagonal(Sequence* target, int minDiag, int maxDiag);
     BlockAligner::UngappedAln_res hammingDistance(
@@ -161,6 +165,9 @@ private:
     DBKeyType compBiasQueryKey;
     int compBiasQueryLength;
     void computeQueryCompBias();
+
+    UngappedAln_res getUngappedAlnRes(Sequence* target, const DistanceCalculator::LocalAlignment& alignment);
+    std::vector<int16_t> laneScores;
 
     // computeBestDiagonal
     int8_t* diagSubMatrix;
