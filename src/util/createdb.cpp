@@ -490,6 +490,159 @@ static bool isNucleotideSequence(const char *seq, size_t len) {
     return nuclDNAFraction > 0.9;
 }
 
+// count bytes per split, then write at the final offsets
+static DBKeyType writeFilesInParallel(Parameters &par, const std::vector<std::string> &filenames, const std::string &dataFile,
+                                      std::vector<unsigned int> *sourceLookup, size_t shuffleSplits, size_t &isNuclCnt, size_t &sampleCount) {
+    const size_t fileCount = filenames.size();
+    const int threads = std::min(par.threads, static_cast<int>(fileCount));
+    const std::string dataFiles[2] = {dataFile, dataFile + "_h"};
+    std::vector<size_t> entryCount(fileCount, 0);
+    std::vector<std::vector<size_t>> noIdentifier(fileCount);
+    std::vector<char> isNucleotide(fileCount * 10, 0);
+    // bytes per (file, data type, split), then their write offsets
+    std::vector<size_t> splitOffsets(fileCount * 2 * shuffleSplits, 0);
+    std::vector<size_t> fileStart(fileCount + 1, 0);
+    size_t *entryLength[2] = {NULL, NULL};
+    FILE *dataOut[2] = {NULL, NULL};
+    size_t bufferSize = std::min(static_cast<size_t>(1024 * 1024), Util::computeMemory(par.splitMemoryLimit) / (threads * 2 * shuffleSplits));
+    Debug::Progress progress(2 * fileCount);
+    for (size_t pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            for (size_t fileIdx = 0; fileIdx < fileCount; fileIdx++) {
+                for (size_t i = 0; i < noIdentifier[fileIdx].size(); i++) {
+                    Debug(Debug::WARNING) << "Cannot extract identifier from entry " << noIdentifier[fileIdx][i] << "\n";
+                }
+                if (entryCount[fileIdx] == 0) {
+                    Debug(Debug::WARNING) << "File " << FileUtil::baseName(filenames[fileIdx]) << " is empty or invalid and was ignored\n";
+                }
+                for (size_t i = 0; sampleCount < 10 && i < std::min(entryCount[fileIdx], static_cast<size_t>(10)); i++) {
+                    isNuclCnt += isNucleotide[fileIdx * 10 + i];
+                    sampleCount++;
+                }
+                fileStart[fileIdx + 1] = fileStart[fileIdx] + entryCount[fileIdx];
+            }
+            for (size_t type = 0; type < 2; type++) {
+                size_t offset = 0;
+                for (size_t split = 0; split < shuffleSplits; split++) {
+                    for (size_t fileIdx = 0; fileIdx < fileCount; fileIdx++) {
+                        size_t fileSplit = (split + shuffleSplits - (par.identifierOffset + fileStart[fileIdx]) % shuffleSplits) % shuffleSplits;
+                        size_t bytes = splitOffsets[(fileIdx * 2 + type) * shuffleSplits + fileSplit];
+                        splitOffsets[(fileIdx * 2 + type) * shuffleSplits + fileSplit] = offset;
+                        offset += bytes;
+                        if (type == 0) {
+                            sourceLookup[split].insert(sourceLookup[split].end(), (entryCount[fileIdx] + shuffleSplits - 1 - fileSplit) / shuffleSplits, fileIdx);
+                        }
+                    }
+                }
+                entryLength[type] = new(std::nothrow) size_t[fileStart[fileCount]];
+                Util::checkAllocation(entryLength[type], "Can not allocate entryLength memory in writeFilesInParallel");
+                for (size_t i = 0; i < shuffleSplits; i++) {
+                    std::string splitFile = dataFiles[type] + "." + SSTR(i);
+                    if (FileUtil::fileExists(splitFile.c_str())) {
+                        FileUtil::remove(splitFile.c_str());
+                    }
+                }
+                dataOut[type] = FileUtil::openAndDelete(dataFiles[type].c_str(), "w");
+            }
+        }
+#pragma omp parallel num_threads(threads)
+        {
+            std::string header;
+            header.reserve(1024);
+            std::vector<std::string> buffers(2 * shuffleSplits);
+            if (pass == 1) {
+                for (size_t i = 0; i < buffers.size(); i++) {
+                    buffers[i].reserve(bufferSize);
+                }
+            }
+#pragma omp for schedule(dynamic, 1)
+            for (size_t fileIdx = 0; fileIdx < fileCount; fileIdx++) {
+                progress.updateProgress();
+                size_t *offsets = &splitOffsets[fileIdx * 2 * shuffleSplits];
+                KSeqWrapper *kseq = KSeqFactory(filenames[fileIdx].c_str());
+                size_t entry = 0;
+                while (kseq->ReadEntry()) {
+                    const KSeqWrapper::KSeqEntry &e = kseq->entry;
+                    if (e.name.l == 0) {
+                        Debug(Debug::ERROR) << "Fasta entry " << entry << " is invalid\n";
+                        EXIT(EXIT_FAILURE);
+                    }
+                    header.append(e.name.s, e.name.l);
+                    if (e.comment.l > 0) {
+                        header.append(" ", 1);
+                        header.append(e.comment.s, e.comment.l);
+                    }
+                    if (pass == 0 && entry < 10) {
+                        isNucleotide[fileIdx * 10 + entry] = isNucleotideSequence(e.sequence.s, e.sequence.l);
+                    }
+                    if (pass == 0 && Util::parseFastaHeader(header.c_str()).empty()) {
+                        noIdentifier[fileIdx].push_back(entry);
+                    }
+                    const char *data[2] = {e.sequence.s, header.c_str()};
+                    const size_t length[2] = {e.sequence.l, header.length()};
+                    for (size_t type = 0; type < 2; type++) {
+                        size_t size = length[type] + 2;
+                        size_t &offset = offsets[type * shuffleSplits + entry % shuffleSplits];
+                        if (pass == 0) {
+                            offset += size;
+                            continue;
+                        }
+                        entryLength[type][fileStart[fileIdx] + entry] = size;
+                        std::string &buffer = buffers[type * shuffleSplits + entry % shuffleSplits];
+                        if (buffer.size() + size > bufferSize) {
+                            FileUtil::pwriteAll(fileno(dataOut[type]), dataFiles[type].c_str(), buffer.data(), buffer.size(), offset);
+                            offset += buffer.size();
+                            buffer.clear();
+                        }
+                        if (size > bufferSize) {
+                            FileUtil::pwriteAll(fileno(dataOut[type]), dataFiles[type].c_str(), data[type], length[type], offset);
+                            offset += length[type];
+                        } else {
+                            buffer.append(data[type], length[type]);
+                        }
+                        buffer.append("\n\0", 2);
+                    }
+                    header.clear();
+                    entry++;
+                }
+                entryCount[fileIdx] = entry;
+                if (pass == 1) {
+                    for (size_t i = 0; i < buffers.size(); i++) {
+                        size_t type = i / shuffleSplits;
+                        FileUtil::pwriteAll(fileno(dataOut[type]), dataFiles[type].c_str(), buffers[i].data(), buffers[i].size(), offsets[i]);
+                        buffers[i].clear();
+                    }
+                }
+                delete kseq;
+            }
+        }
+    }
+
+    const size_t entries = fileStart[fileCount];
+    char buffer[1024];
+    for (size_t type = 0; type < 2; type++) {
+        std::string indexFile = dataFiles[type] + ".index";
+        FILE *indexOut = FileUtil::openAndDelete(indexFile.c_str(), "w");
+        size_t offset = 0;
+        for (size_t split = 0; split < shuffleSplits; split++) {
+            for (size_t id = (split + shuffleSplits - par.identifierOffset % shuffleSplits) % shuffleSplits; id < entries; id += shuffleSplits) {
+                size_t len = DBWriter::indexToBuffer(buffer, par.identifierOffset + id, offset, entryLength[type][id]);
+                if (fwrite(buffer, sizeof(char), len, indexOut) != len) {
+                    Debug(Debug::ERROR) << "Cannot write to index file " << indexFile << "\n";
+                    EXIT(EXIT_FAILURE);
+                }
+                offset += entryLength[type][id];
+            }
+        }
+        if (fclose(indexOut) != 0 || fclose(dataOut[type]) != 0) {
+            Debug(Debug::ERROR) << "Cannot close database " << dataFiles[type] << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+        delete[] entryLength[type];
+    }
+    return entries;
+}
+
 enum DataFileType { SEQUENCE_DATA, HEADER_DATA, HEADER_OFFSETS, DATA_FILE_TYPE_COUNT };
 static const char *const dataFileSuffixes[DATA_FILE_TYPE_COUNT] = {".", "_h.", "_h.index."};
 static const char *const dataFileWritePhases[DATA_FILE_TYPE_COUNT] = {"writing the sequence file", "writing the header file", "writing the header offset file"};
@@ -1799,6 +1952,12 @@ int createdb(int argc, const char **argv, const Command& command) {
         par.compressed = 0;
     }
 
+    if ((par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_SOFT || par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_GPU) && par.parallelRead) {
+        Debug(Debug::WARNING) << "Parallel read cannot be combined with --createdb-mode " << par.createdbMode << "\n";
+        Debug(Debug::WARNING) << "We recompute with --parallel-read 0\n";
+        par.parallelRead = 0;
+    }
+
     if (par.createdbMode != Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH) {
         if (par.PARAM_COMPRESS_HEADERS.wasSet && par.compressHeaders) {
             Debug(Debug::WARNING) << "Header compression can only be used with --createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << "\n";
@@ -1813,6 +1972,14 @@ int createdb(int argc, const char **argv, const Command& command) {
             Debug(Debug::WARNING) << "We recompute with --id-offset 0\n";
         }
         par.identifierOffset = 0;
+    }
+
+    if (par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH && par.parallelRead) {
+        if (MMseqsNode::isMaster()) {
+            Debug(Debug::WARNING) << "Parallel read cannot be combined with --createdb-mode " << par.createdbMode << "\n";
+            Debug(Debug::WARNING) << "We recompute with --parallel-read 0\n";
+        }
+        par.parallelRead = 0;
     }
 
     if(par.createdbMode == Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH) {
@@ -1838,6 +2005,17 @@ int createdb(int argc, const char **argv, const Command& command) {
 
     std::string sourceFile = dataFile + ".source";
 
+    bool parallelRead = par.parallelRead == true && dbInput == false && par.compressed == 0 && par.threads > 1 && filenames.size() > 1;
+    if (parallelRead) {
+        for (size_t i = 0; i < filenames.size(); i++) {
+            struct stat st;
+            if (filenames[i] == "stdin" || stat(filenames[i].c_str(), &st) != 0 || S_ISREG(st.st_mode) == false) {
+                parallelRead = false;
+                break;
+            }
+        }
+    }
+
     redoComputation:
     FILE *source = fopen(sourceFile.c_str(), "w");
     if (source == NULL) {
@@ -1845,9 +2023,11 @@ int createdb(int argc, const char **argv, const Command& command) {
         EXIT(EXIT_FAILURE);
     }
     DBWriter hdrWriter(hdrDataFile.c_str(), hdrIndexFile.c_str(), shuffleSplits, par.compressed, Parameters::DBTYPE_GENERIC_DB);
-    hdrWriter.open();
     DBWriter seqWriter(dataFile.c_str(), indexFile.c_str(), shuffleSplits, par.compressed, (dbType == -1) ? Parameters::DBTYPE_OMIT_FILE : dbType );
-    seqWriter.open();
+    if (parallelRead == false) {
+        hdrWriter.open();
+        seqWriter.open();
+    }
     size_t headerFileOffset = 0;
     size_t seqFileOffset = 0;
 
@@ -1885,6 +2065,9 @@ int createdb(int argc, const char **argv, const Command& command) {
         if (written != len) {
             Debug(Debug::ERROR) << "Cannot write to source file " << sourceFile << "\n";
             EXIT(EXIT_FAILURE);
+        }
+        if (parallelRead) {
+            continue;
         }
 
         KSeqWrapper* kseq = NULL;
@@ -2069,6 +2252,9 @@ int createdb(int argc, const char **argv, const Command& command) {
             seqFileOffset += fileSize;
         }
     }
+    if (parallelRead) {
+        entries_num = writeFilesInParallel(par, filenames, dataFile, sourceLookup, shuffleSplits, isNuclCnt, sampleCount);
+    }
     Debug(Debug::INFO) << "\n";
     if (fclose(source) != 0) {
         Debug(Debug::ERROR) << "Cannot close file " << sourceFile << "\n";
@@ -2100,8 +2286,10 @@ int createdb(int argc, const char **argv, const Command& command) {
         seqWriter.clearMemory();
         //TODO we cannot have compressed seq. dbs anymore if wanted ot have GPU compatible dbs
     } else {
-        hdrWriter.close(true, false);
-        seqWriter.close(true, false);
+        if (parallelRead == false) {
+            hdrWriter.close(true, false);
+            seqWriter.close(true, false);
+        }
         if (par.shuffleDatabase == true) {
             DBWriter::createRenumberedDB(dataFile, indexFile, "", "", DBReader<DBKeyType>::LINEAR_ACCCESS);
             DBWriter::createRenumberedDB(hdrDataFile, hdrIndexFile, "", "", DBReader<DBKeyType>::LINEAR_ACCCESS);

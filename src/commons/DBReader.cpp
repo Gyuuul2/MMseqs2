@@ -34,7 +34,8 @@ threads(threads), dataMode(dataMode), dataFileName(strdup(dataFileName_)),
         indexFileName(strdup(indexFileName_)), size(0), dataFiles(NULL), dataSizeOffset(NULL), dataFileCnt(0),
         totalDataSize(0), dataSize(0), lastKey(T()), closed(1), dbtype(Parameters::DBTYPE_GENERIC_DB),
         compressedBuffers(NULL), compressedBufferSizes(NULL), indexSize(0), index(NULL), indexFirst(0), id2local(NULL), local2id(NULL),
-        index2dbfile(NULL), idRangeShift(0), hasBinaryIndex(false), batchReader(NULL), loadedBuffer(), prefetchBuffer(), readStepKeyEnd(0), readStepSize(0),
+        index2dbfile(NULL), idRangeShift(0), hasBinaryIndex(false), batchReader(NULL), loadedBuffer(), prefetchBuffer(),
+        entryMarks(NULL), loadedEntries(NULL), markedIndexFd(-1), readStepKeyEnd(0), readStepSize(0),
         blockCacheSize(0), cachedBlockSize(0), localBlockCacheSize(0), cachedLocalBlockSize(0), localCopyNames(NULL),
         dataMapped(false), accessType(0), externalData(false), didMlock(false)
 {}
@@ -46,7 +47,7 @@ DBReader<T>::DBReader(DBReader<T>::Index *index, size_t size, size_t dataSize, T
         size(size), dataFiles(NULL), dataSizeOffset(NULL), dataFileCnt(0), totalDataSize(0), dataSize(dataSize), lastKey(lastKey),
         maxSeqLen(maxSeqLen), closed(1), dbtype(dbType), compressedBuffers(NULL), compressedBufferSizes(NULL), indexSize(size), index(index), indexFirst(0), sortedByOffset(true),
         id2local(NULL), local2id(NULL), index2dbfile(NULL), idRangeShift(0), hasBinaryIndex(false), batchReader(NULL), loadedBuffer(), prefetchBuffer(),
-        readStepKeyEnd(0), readStepSize(0), blockCacheSize(0), cachedBlockSize(0), localBlockCacheSize(0), cachedLocalBlockSize(0), localCopyNames(NULL),
+        entryMarks(NULL), loadedEntries(NULL), markedIndexFd(-1), readStepKeyEnd(0), readStepSize(0), blockCacheSize(0), cachedBlockSize(0), localBlockCacheSize(0), cachedLocalBlockSize(0), localCopyNames(NULL),
         dataMapped(false), accessType(NOSORT), externalData(true), didMlock(false)
 {}
 
@@ -547,6 +548,9 @@ template <typename T> void DBReader<T>::close(){
         delete [] dstream;
     }
 
+    if (batchReader != NULL) {
+        releaseDataPages();
+    }
     if(externalData == false) {
         delete[] index;
         decrementMemory(indexSize * sizeof(Index));
@@ -557,11 +561,11 @@ template <typename T> void DBReader<T>::close(){
         index2dbfile = NULL;
         decrementMemory(indexSize * sizeof(unsigned int));
     }
-    if (batchReader != NULL) {
-        releaseDataPages();
-    }
     delete batchReader;
     batchReader = NULL;
+    delete[] entryMarks;
+    entryMarks = NULL;
+    markedIndexFd = -1;
     closeDataFiles(dataFds, bufferedFds);
     closeDataFiles(localDataFds, localBufferedFds);
     localBlocks.clear();
@@ -1082,6 +1086,20 @@ template <typename T> size_t DBReader<T>::findLoadedEntryOffsetsPos(size_t id) {
     return id - loadedBuffer.keyBegin + findIdRange(id) - findIdRange(loadedBuffer.keyBegin);
 }
 
+// data file of a standard database entry
+template <typename T> size_t DBReader<T>::findEntryInDataFile(const Index &entry, size_t &fileOffset, size_t &readLength) {
+    size_t fileIdx = std::upper_bound(dataSizeOffset, dataSizeOffset + dataFileCnt, entry.offset) - dataSizeOffset - 1;
+    size_t fileEnd = dataSizeOffset[fileIdx + 1];
+    // a soft linked fasta may lack the last null byte
+    if (entry.offset >= fileEnd || entry.length > fileEnd - entry.offset + 1) {
+        Debug(Debug::ERROR) << "Entry " << entry.id << " ends after the end of data file " << dataFileNames[fileIdx] << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    fileOffset = entry.offset - dataSizeOffset[fileIdx];
+    readLength = std::min(entry.length, fileEnd - entry.offset);
+    return fileIdx;
+}
+
 template <typename T> size_t DBReader<T>::planReadRequests(size_t keyBegin, size_t keyEnd, bool isReadingOffsets, std::vector<BatchReader::ReadRequest> &readRequests,
                                                            std::vector<size_t> &entryOffsets, std::vector<size_t> &keys,
                                                            std::vector<BatchReader::ReadRequest> &compressedReadRequests, std::vector<size_t> &requestFirstKeys) {
@@ -1098,6 +1116,27 @@ template <typename T> size_t DBReader<T>::planReadRequests(size_t keyBegin, size
     }
 
     size_t pageSize = Util::getPageSize();
+    size_t bytes = 0;
+    if (index2dbfile == NULL) {
+        // one request per data file
+        for (size_t id = keyBegin; id < keyEnd;) {
+            size_t begin;
+            size_t end;
+            size_t readLength;
+            size_t fileIdx = findEntryInDataFile(index[id], begin, readLength);
+            Index fileEnd = { T(), dataSizeOffset[fileIdx + 1], 0 };
+            size_t endId = std::lower_bound(index + id + 1, index + keyEnd, fileEnd, Index::compareByOffset) - index;
+            findEntryInDataFile(index[endId - 1], end, readLength);
+            begin = begin / pageSize * pageSize;
+            BatchReader::ReadRequest request = { dataFds[fileIdx], dataFileNames[fileIdx].c_str(), NULL, begin, roundUp(end + index[endId - 1].length, pageSize) - begin, end + readLength - begin };
+            readRequests.push_back(request);
+            requestFirstKeys.push_back(id);
+            bytes += request.size;
+            id = endId;
+        }
+        return bytes;
+    }
+
     size_t firstRange = findIdRange(keyBegin);
     if (entryOffsetsFileNames.empty() == false && isReadingOffsets == false) {
         // one more offset per range
@@ -1204,7 +1243,6 @@ template <typename T> size_t DBReader<T>::planReadRequests(size_t keyBegin, size
         }
     }
 
-    size_t bytes = 0;
     for (size_t i = 0; i < readRequests.size(); i++) {
         bytes += readRequests[i].size;
     }
@@ -1223,16 +1261,6 @@ template <typename T> size_t DBReader<T>::getLoadBufferSize(size_t keyBegin, siz
     return planReadRequests(keyBegin, keyEnd, false, readRequests, entryOffsets, keys, compressedReadRequests, requestFirstKeys);
 }
 
-template <typename T> size_t DBReader<T>::getLoadBufferSize(const std::vector<DBKeyType> &keys) {
-    std::vector<BatchReader::ReadRequest> readRequests;
-    std::vector<size_t> requestFirstKeys;
-    return planKeyReadRequests(keys, readRequests, requestFirstKeys);
-}
-
-template <typename T> size_t DBReader<T>::getBufferSizeAfterLoad(const std::vector<DBKeyType> &keys) {
-    return std::max(loadedBuffer.allocatedSize, getLoadBufferSize(keys));
-}
-
 template <typename T> size_t DBReader<T>::planKeyReadRequests(const std::vector<DBKeyType> &keys, std::vector<BatchReader::ReadRequest> &readRequests, std::vector<size_t> &requestFirstKeys) {
     readRequests.clear();
     requestFirstKeys.clear();
@@ -1248,16 +1276,17 @@ template <typename T> size_t DBReader<T>::planKeyReadRequests(const std::vector<
         size_t fileIdx;
         size_t begin;
         size_t end;
+        size_t readLength;
         if (index2dbfile == NULL) {
             const Index &entry = index[findLoadedIndexPos(keys[i])];
-            fileIdx = std::upper_bound(dataSizeOffset, dataSizeOffset + dataFileCnt, entry.offset) - dataSizeOffset - 1;
-            begin = entry.offset - dataSizeOffset[fileIdx];
+            fileIdx = findEntryInDataFile(entry, begin, readLength);
             end = begin + entry.length;
         } else {
             size_t range = findIdRange(keys[i]);
             fileIdx = index2dbfile[range];
             begin = getKeyOffset(range, keys[i]);
-            end = begin + index[range].length;
+            readLength = index[range].length;
+            end = begin + readLength;
         }
         int fd = bufferedFds[fileIdx];
         if (localBlocks.empty() == false) {
@@ -1278,8 +1307,8 @@ template <typename T> size_t DBReader<T>::planKeyReadRequests(const std::vector<
             requestFirstKeys.push_back(keys[i]);
         }
         BatchReader::ReadRequest &request = readRequests.back();
-        request.minSize = std::max(request.minSize, end - request.fileOffset);
-        request.size = roundUp(request.fileOffset + request.minSize, pageSize) - request.fileOffset;
+        request.minSize = std::max(request.minSize, begin + readLength - request.fileOffset);
+        request.size = std::max(request.size, roundUp(end, pageSize) - request.fileOffset);
     }
     if (readRequests.empty() == false) {
         bytes += readRequests.back().size;
@@ -1365,6 +1394,10 @@ template <typename T> bool DBReader<T>::prepareBufferToLoad(EntryReadBuffer &buf
         for (size_t i = 0; i < readRequests.size(); i++) {
             readRequests[i].destination = destination;
             destination += readRequests[i].size;
+            // missing null byte of a soft linked fasta
+            if (index2dbfile == NULL && readRequests[i].minSize < readRequests[i].size) {
+                readRequests[i].destination[readRequests[i].minSize] = '\0';
+            }
         }
         for (size_t i = 0; i < compressedReadRequests.size(); i++) {
             compressedReadRequests[i].destination = destination;
@@ -1426,6 +1459,131 @@ template <typename T> void DBReader<T>::openBatchReader() {
     }
     dataFds = bufferedFds;
     batchReader = new BatchReader(threads, bufferedFds[0]);
+}
+
+template <typename T> void DBReader<T>::openMarkedEntries(int indexFd, const std::string &indexFile) {
+    openBatchReader();
+    markedIndexFd = indexFd;
+    markedIndexFile = indexFile;
+    entryMarks = new(std::nothrow) uint64_t[size / 64 + 1];
+    Util::checkAllocation(entryMarks, "Can not allocate entryMarks memory in DBReader");
+    memset(entryMarks, 0, (size / 64 + 1) * sizeof(uint64_t));
+}
+
+template <typename T> void DBReader<T>::loadMarkedEntries(size_t bytes) {
+    const size_t blockCount = size / 64 + 1;
+#pragma omp single
+    {
+        if (bytes > loadedBuffer.allocatedSize) {
+            releaseDataPages();
+            loadedBuffer.buffer = allocateReadBuffer(bytes);
+            loadedBuffer.allocatedSize = bytes;
+        }
+        if (loadedEntries == NULL) {
+            loadedEntries = new(std::nothrow) LoadedEntries[blockCount];
+            Util::checkAllocation(loadedEntries, "Can not allocate loadedEntries memory in DBReader");
+        }
+    }
+#pragma omp for schedule(static)
+    for (size_t block = 0; block < blockCount; block++) {
+        loadedEntries[block].marks = entryMarks[block];
+        entryMarks[block] = 0;
+    }
+    if (markedIndexFd >= 0) {
+#pragma omp single
+        {
+            indexSize = 0;
+            for (size_t block = 0; block < blockCount; block++) {
+                loadedEntries[block].indexOffset = indexSize;
+                indexSize += __builtin_popcountll(loadedEntries[block].marks);
+            }
+            index = (Index *) loadedBuffer.buffer;
+        }
+        readMarkedEntries(true);
+    }
+    // the place of each entry is known before any is read
+#pragma omp for schedule(static)
+    for (size_t block = 0; block < blockCount; block++) {
+        loadedEntries[block].bufferOffset = 0;
+        for (uint64_t marks = loadedEntries[block].marks; marks != 0; marks &= marks - 1) {
+            loadedEntries[block].bufferOffset += index[findLoadedIndexPos(block * 64 + __builtin_ctzll(marks))].length;
+        }
+    }
+#pragma omp single
+    {
+        size_t bufferOffset = (markedIndexFd >= 0) ? indexSize * sizeof(Index) : 0;
+        for (size_t block = 0; block < blockCount; block++) {
+            size_t blockSize = loadedEntries[block].bufferOffset;
+            loadedEntries[block].bufferOffset = bufferOffset;
+            bufferOffset += blockSize;
+        }
+        if (bufferOffset > loadedBuffer.allocatedSize) {
+            Debug(Debug::ERROR) << "The marked entries of " << dataFileName << " need " << bufferOffset << " bytes, more than the buffer of " << loadedBuffer.allocatedSize << " bytes\n";
+            EXIT(EXIT_FAILURE);
+        }
+    }
+    readMarkedEntries(false);
+}
+
+// each thread joins entries close in the file into one read and copies them to their place
+template <typename T> void DBReader<T>::readMarkedEntries(bool isReadingIndex) {
+    struct EntryCopy {
+        size_t fileOffset;
+        size_t length;
+        char *destination;
+    };
+    std::vector<EntryCopy> entries;
+    int fd = -1;
+    const char *fileName = NULL;
+    size_t readEnd = 0;
+    char *readBuffer = new(std::nothrow) char[MARKED_READ_SIZE];
+    Util::checkAllocation(readBuffer, "Can not allocate readBuffer memory in DBReader");
+    const auto readJoinedEntries = [&]() {
+        if (entries.size() == 1) {
+            FileUtil::preadAll(fd, fileName, entries[0].destination, entries[0].length, entries[0].fileOffset);
+        } else if (entries.empty() == false) {
+            FileUtil::preadAll(fd, fileName, readBuffer, readEnd - entries[0].fileOffset, entries[0].fileOffset);
+            for (size_t i = 0; i < entries.size(); i++) {
+                memcpy(entries[i].destination, readBuffer + (entries[i].fileOffset - entries[0].fileOffset), entries[i].length);
+            }
+        }
+        entries.clear();
+    };
+#pragma omp for schedule(dynamic, 64) nowait
+    for (size_t block = 0; block < size / 64 + 1; block++) {
+        char *destination = loadedBuffer.buffer + (isReadingIndex ? loadedEntries[block].indexOffset * sizeof(Index) : loadedEntries[block].bufferOffset);
+        for (uint64_t marks = loadedEntries[block].marks; marks != 0; marks &= marks - 1) {
+            size_t id = block * 64 + __builtin_ctzll(marks);
+            int entryFd = markedIndexFd;
+            const char *entryFileName = markedIndexFile.c_str();
+            EntryCopy entry = { id * sizeof(Index), sizeof(Index), destination };
+            size_t entryLength = sizeof(Index);
+            if (isReadingIndex == false) {
+                const Index &indexEntry = index[findLoadedIndexPos(id)];
+                size_t fileIdx = findEntryInDataFile(indexEntry, entry.fileOffset, entry.length);
+                entryFd = bufferedFds[fileIdx];
+                entryFileName = dataFileNames[fileIdx].c_str();
+                entryLength = indexEntry.length;
+                // missing null byte of a soft linked fasta
+                if (entry.length < entryLength) {
+                    destination[entry.length] = '\0';
+                }
+            }
+            destination += entryLength;
+            if (entries.empty() || entryFd != fd || entry.fileOffset < entries[0].fileOffset || entry.fileOffset > readEnd + MARKED_READ_GAP
+                || std::max(readEnd, entry.fileOffset + entry.length) > entries[0].fileOffset + MARKED_READ_SIZE) {
+                readJoinedEntries();
+                fd = entryFd;
+                fileName = entryFileName;
+                readEnd = 0;
+            }
+            entries.push_back(entry);
+            readEnd = std::max(readEnd, entry.fileOffset + entry.length);
+        }
+    }
+    readJoinedEntries();
+    delete[] readBuffer;
+#pragma omp barrier
 }
 
 template <typename T> void DBReader<T>::startLoadData(size_t keyBegin, size_t keyEnd, size_t readSize) {
@@ -1654,6 +1812,13 @@ template <typename T> void DBReader<T>::decompressLoadedBuffer() {
 }
 
 template <typename T> char* DBReader<T>::getDataFromLoadedBuffer(size_t key) {
+    if (isEntryLoaded(key)) {
+        size_t bufferOffset = loadedEntries[key / 64].bufferOffset;
+        for (uint64_t marks = loadedEntries[key / 64].marks & ((1ull << (key % 64)) - 1); marks != 0; marks &= marks - 1) {
+            bufferOffset += index[findLoadedIndexPos(key / 64 * 64 + __builtin_ctzll(marks))].length;
+        }
+        return loadedBuffer.buffer + bufferOffset;
+    }
     LoadedBufferCursor cursor;
     return getDataFromLoadedBuffer(key, cursor);
 }
@@ -1664,10 +1829,7 @@ template <typename T> char* DBReader<T>::getDataFromLoadedBuffer(size_t key, Loa
         size_t fileOffset;
         size_t length;
         if (index2dbfile == NULL) {
-            const Index &entry = index[findLoadedIndexPos(key)];
-            fileIdx = std::upper_bound(dataSizeOffset, dataSizeOffset + dataFileCnt, entry.offset) - dataSizeOffset - 1;
-            fileOffset = entry.offset - dataSizeOffset[fileIdx];
-            length = entry.length;
+            fileIdx = findEntryInDataFile(index[findLoadedIndexPos(key)], fileOffset, length);
         } else {
             size_t &range = cursor.range;
             if (range >= indexSize || key < indexIdToNum(&index[range].id) || (range + 1 < indexSize && indexIdToNum(&index[range + 1].id) <= key)) {
@@ -1810,49 +1972,6 @@ template <typename T> void DBReader<T>::loadIndex(int fd, const std::string &fil
     FileUtil::preadAll(fd, fileName.c_str(), (char *) index, (end - first) * sizeof(Index), first * sizeof(Index));
     indexFirst = first;
     indexSize = end - first;
-    indexIds.clear();
-}
-
-template <typename T> void DBReader<T>::loadIndex(int fd, const std::string &fileName, const std::vector<DBKeyType> &ids) {
-    // a subset of the loaded ids keeps its entries
-    if (indexIds.empty() == false && std::includes(indexIds.begin(), indexIds.end(), ids.begin(), ids.end())) {
-        Index *subset = new(std::nothrow) Index[ids.size()];
-        Util::checkAllocation(subset, "Cannot allocate index memory in DBReader");
-        for (size_t i = 0, pos = 0; i < ids.size(); i++, pos++) {
-            while (indexIds[pos] != ids[i]) {
-                pos++;
-            }
-            subset[i] = index[pos];
-        }
-        delete[] index;
-        index = subset;
-        decrementMemory(sizeof(Index) * (indexSize - ids.size()));
-        indexSize = ids.size();
-        indexIds = ids;
-        return;
-    }
-    if (ids.size() != indexSize) {
-        delete[] index;
-        decrementMemory(sizeof(Index) * indexSize);
-        index = new(std::nothrow) Index[ids.size()];
-        Util::checkAllocation(index, "Cannot allocate index memory in DBReader");
-        incrementMemory(sizeof(Index) * ids.size());
-    }
-    indexFirst = 0;
-    indexSize = ids.size();
-    indexIds = ids;
-    // consecutive ids are read in one request
-    std::vector<BatchReader::ReadRequest> readRequests;
-    for (size_t i = 0; i < ids.size(); i++) {
-        if (i > 0 && ids[i] == ids[i - 1] + 1) {
-            readRequests.back().size += sizeof(Index);
-            readRequests.back().minSize = readRequests.back().size;
-            continue;
-        }
-        BatchReader::ReadRequest request = { fd, fileName.c_str(), (char *) (index + i), ids[i] * sizeof(Index), sizeof(Index), sizeof(Index) };
-        readRequests.push_back(request);
-    }
-    batchReader->readSync(readRequests);
 }
 
 template <typename T> char *DBReader<T>::mapIndexData(MemoryMapped &indexData) {
@@ -2068,6 +2187,12 @@ template <typename T> void DBReader<T>::releaseDataPages() {
         free(prefetchBuffer.buffer);
         decrementMemory(prefetchBuffer.allocatedSize);
         prefetchBuffer = EntryReadBuffer();
+        delete[] loadedEntries;
+        loadedEntries = NULL;
+        if (markedIndexFd >= 0) {
+            index = NULL;
+            indexSize = 0;
+        }
         return;
     }
 #ifdef MADV_DONTNEED
@@ -2315,6 +2440,15 @@ std::vector<size_t> DBReader<T>::getEvenNodeKeyOffsets(size_t nodeCount) {
 template<typename T>
 std::vector<size_t> DBReader<T>::getSplitKeyOffsets(size_t keyBegin, size_t keyEnd, size_t splitSize, size_t keySize) {
     std::vector<size_t> offsets(1, keyBegin);
+    if (index2dbfile == NULL) {
+        for (size_t id = keyBegin; id < keyEnd; id = offsets.back()) {
+            Index splitEnd = { T(), index[id].offset + splitSize, 0 };
+            size_t endId = std::lower_bound(index + id + 1, index + keyEnd, splitEnd, Index::compareByOffset) - index;
+            bool isLastEntryCut = endId > id + 1 && index[endId - 1].offset + index[endId - 1].length > splitEnd.offset;
+            offsets.push_back(isLastEntryCut ? endId - 1 : endId);
+        }
+        return offsets;
+    }
     size_t splitFill = 0;
     for (size_t key = keyBegin; key < keyEnd;) {
         size_t range = findIdRange(key);

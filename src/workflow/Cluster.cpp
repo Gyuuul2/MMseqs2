@@ -191,8 +191,13 @@ int clusteringworkflow(int argc, const char **argv, const Command& command) {
         cmd.addVariable("EXTRACT_FRAMES_PAR", par.createParameterString(par.extractframes).c_str());
         int oldKmer = par.kmerSize;
         par.kmerSize = 0;
+        int oldDiagonalMode = par.diagonalMode;
+        if (par.PARAM_DIAGONAL_MODE.wasSet == false) {
+            par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
+        }
         cmd.addVariable("LINCLUST_PAR", par.createParameterString(par.linclustworkflow).c_str());
         par.kmerSize = oldKmer;
+        par.diagonalMode = oldDiagonalMode;
         if (par.PARAM_MAX_SEQS.wasSet == false) {
             par.maxResListLen = 300;
         }
@@ -224,10 +229,15 @@ int clusteringworkflow(int argc, const char **argv, const Command& command) {
             par.kmerSize = Parameters::CLUST_LINEAR_DEFAULT_K;
             int maskMode = par.maskMode;
             par.maskMode = 0;
+            int diagonalMode = par.diagonalMode;
+            if (par.PARAM_DIAGONAL_MODE.wasSet == false) {
+                par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
+            }
             cmd.addVariable("LINCLUST_PAR", par.createParameterString(par.linclustworkflow).c_str());
             par.alphabetSize = alphabetSize;
             par.kmerSize = kmerSize;
             par.maskMode = maskMode;
+            par.diagonalMode = diagonalMode;
             // 1 is lowest sens
             par.sensitivity = ((par.clusterSteps - 1) == 0) ? par.sensitivity : 1;
             int minDiagScoreThr = par.minDiagScoreThr;

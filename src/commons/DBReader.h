@@ -300,15 +300,32 @@ public:
 
     void remapData();
 
-    // linfinity sequences
+    // linfinity, or standard after openBatchReader
     void loadData(size_t keyBegin, size_t keyEnd);
     void prefetchData(size_t keyBegin, size_t keyEnd);
-    void startLoadData(size_t keyBegin, size_t keyEnd, size_t readSize);
-    size_t waitForLoadedData();
-    size_t getPrefetchBufferSize(size_t keyBegin, size_t keyEnd);
     void loadData(const std::vector<DBKeyType> &keys, size_t freeKeyEnd = SIZE_MAX);
     void prefetchData(const std::vector<DBKeyType> &keys);
     void openBatchReader();
+    // load only the marked entries of a standard database
+    void openMarkedEntries(int indexFd = -1, const std::string &indexFile = "");
+    // false if it was marked before
+    bool markEntry(size_t id) {
+        uint64_t bit = 1ull << (id % 64);
+        return (__sync_fetch_and_or(&entryMarks[id / 64], bit) & bit) == 0;
+    }
+    bool isEntryMarked(size_t id) const {
+        return ((__atomic_load_n(&entryMarks[id / 64], __ATOMIC_RELAXED) >> (id % 64)) & 1) != 0;
+    }
+    // every thread of the team must call it; bytes: entry lengths, with an index file sizeof(Index) more per entry
+    void loadMarkedEntries(size_t bytes);
+    size_t getBufferSizeAfterLoad(size_t bytes) const { return std::max(loadedBuffer.allocatedSize, bytes); }
+    size_t getMarkedEntriesMemory() const { return (size / 64 + 1) * (sizeof(uint64_t) + sizeof(LoadedEntries)); }
+    // read buffer of each thread in loadMarkedEntries
+    static const size_t MARKED_READ_SIZE = 1024 * 1024;
+    // linfinity
+    void startLoadData(size_t keyBegin, size_t keyEnd, size_t readSize);
+    size_t waitForLoadedData();
+    size_t getPrefetchBufferSize(size_t keyBegin, size_t keyEnd);
     void setBlockCacheSize(size_t cacheSize);
     size_t getKeyBlock(size_t key) const;
     const std::vector<size_t> &getBlockKeyOffsets() const { return blockKeyOffsets; }
@@ -318,8 +335,6 @@ public:
     void setLocalBlock(size_t block);
     void setLocalBlockCacheSize(size_t cacheSize) { localBlockCacheSize = cacheSize; }
     size_t getLoadBufferSize(size_t keyBegin, size_t keyEnd);
-    size_t getLoadBufferSize(const std::vector<DBKeyType> &keys);
-    size_t getBufferSizeAfterLoad(const std::vector<DBKeyType> &keys);
     // the names outlive the reads
     void setLocalCopyFiles(const std::vector<int> &fds, const std::vector<std::string> *names) { localCopyFds = fds; localCopyNames = names; }
     int writeLoadedData(const std::vector<int> &fds);
@@ -445,7 +460,6 @@ public:
     // USE_LAZY_INDEX
     void loadIndex();
     void loadIndex(int fd, const std::string &fileName, size_t first, size_t end);
-    void loadIndex(int fd, const std::string &fileName, const std::vector<DBKeyType> &ids);
     char *mapIndexData(MemoryMapped &indexData);
     // the lines that end in [begin, end) of the index data
     void readIndexLines(char *data, size_t begin, size_t end, std::vector<Index> &records);
@@ -608,6 +622,7 @@ public:
     // linfinity
     std::vector<size_t> getFileKeyOffsets(size_t fileCount);
     std::vector<size_t> getEvenNodeKeyOffsets(size_t nodeCount);
+    // splits of at most splitSize bytes, a longer entry alone
     std::vector<size_t> getSplitKeyOffsets(size_t keyBegin, size_t keyEnd, size_t splitSize, size_t keySize);
     size_t findIdRange(size_t id);
     size_t getRangeEndId(size_t range);
@@ -625,9 +640,16 @@ public:
 private:
     void checkClosed() const;
     size_t findLoadedEntryOffsetsPos(size_t id);
-    size_t findLoadedIndexPos(size_t id) {
-        return indexIds.empty() ? id - indexFirst : std::lower_bound(indexIds.begin(), indexIds.end(), id) - indexIds.begin();
+    bool isEntryLoaded(size_t id) const {
+        return loadedEntries != NULL && ((loadedEntries[id / 64].marks >> (id % 64)) & 1) != 0;
     }
+    size_t findLoadedIndexPos(size_t id) const {
+        if (markedIndexFd >= 0) {
+            return loadedEntries[id / 64].indexOffset + __builtin_popcountll(loadedEntries[id / 64].marks & ((1ull << (id % 64)) - 1));
+        }
+        return id - indexFirst;
+    }
+    size_t findEntryInDataFile(const Index &entry, size_t &fileOffset, size_t &readLength);
     size_t findEntryByIndexColumn(size_t column, size_t value);
     size_t planReadRequests(size_t keyBegin, size_t keyEnd, bool isReadingOffsets, std::vector<BatchReader::ReadRequest> &readRequests,
                             std::vector<size_t> &entryOffsets, std::vector<size_t> &keys,
@@ -637,6 +659,7 @@ private:
     void decompressLoadedBuffer();
     size_t getKeyOffset(size_t range, size_t key);
     char *allocateReadBuffer(size_t bytes);
+    void readMarkedEntries(bool isReadingIndex);
 
     int threads;
 
@@ -676,9 +699,8 @@ private:
 
     size_t indexSize;
     Index * index;
-    // id of index[0] unless loaded by id
+    // id of index[0]
     size_t indexFirst;
-    std::vector<DBKeyType> indexIds;
     size_t lookupSize;
     LookupEntry * lookup;
     size_t sourceSize;
@@ -725,6 +747,19 @@ private:
         std::vector<size_t> blocks;
     };
     EntryReadBuffer loadedBuffer, prefetchBuffer;
+
+    // marked entries of 64 ids, stored in id order in loadedBuffer after their index entries
+    struct LoadedEntries {
+        uint64_t marks;
+        size_t indexOffset;
+        size_t bufferOffset;
+    };
+    // reading over a smaller gap is cheaper than another read
+    static const size_t MARKED_READ_GAP = 32 * 1024;
+    uint64_t *entryMarks;
+    LoadedEntries *loadedEntries;
+    int markedIndexFd;
+    std::string markedIndexFile;
 
     // startLoadData
     size_t readStepKeyEnd;

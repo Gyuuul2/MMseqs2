@@ -1988,6 +1988,8 @@ struct TargetAligners {
     SwipeTargets swipeTargets;
     NucleotideAligners *nucleotideAligners;
     UngappedLanes ungappedLanes;
+    DBKeyType mappedRepKey;
+    std::string querySeqBuffer;
 
     TargetAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen)
         : query(maxSeqLen, scoring.seqType, scoring.subMat, 0, false, par.compBiasCorrection),
@@ -1997,7 +1999,7 @@ struct TargetAligners {
                        -scoring.alignerGapOpen, -scoring.gapExtend, scoring.memoryLimit, scoring.threads),
           swipeTargets(scoring),
           nucleotideAligners(scoring.isNucleotide ? new NucleotideAligners(par, scoring, maxSeqLen, 2) : NULL),
-          ungappedLanes(par, scoring, blockAligner, query, maxSeqLen) {}
+          ungappedLanes(par, scoring, blockAligner, query, maxSeqLen), mappedRepKey(DB_KEY_INVALID) {}
 
     ~TargetAligners() {
         delete nucleotideAligners;
@@ -4749,6 +4751,10 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         for (size_t i = 0; i < fetchBuffers.size(); i++) {
             fetchMemory += fetchBuffers[i].memorySize();
         }
+        // the next fetch refills the last idle buffer in place
+        if (idleFetches.empty() == false) {
+            fetchMemory -= std::min(idleFetches.back()->memorySize(), limitedFetchSize);
+        }
         for (size_t i = 0; i + 1 < idleFetches.size() && fetchMemory + limitedFetchSize > fetchBudget; i++) {
             FetchedSequences &idle = *idleFetches[i];
             fetchMemory -= idle.memorySize();
@@ -4938,11 +4944,17 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                             threadTargetAligners[thread_idx] = aligners;
                         }
                         if (isRepMapped == false) {
+                            // a long rep spans several batches, map a copy once per thread
+                            bool isSameRep = aligners->mappedRepKey == repKey;
                             if (scoring.isNucleotide) {
-                                aligners->nucleotideAligners->startRep();
+                                aligners->nucleotideAligners->startRep(isSameRep);
                             }
-                            aligners->query.mapSequence(repKey, repKey, repData, repLength);
-                            aligners->blockAligner.setQuery(&aligners->query);
+                            if (isSameRep == false) {
+                                aligners->querySeqBuffer.assign(repData, repLength);
+                                aligners->query.mapSequence(repKey, repKey, aligners->querySeqBuffer.c_str(), repLength);
+                                aligners->blockAligner.setQuery(&aligners->query);
+                                aligners->mappedRepKey = repKey;
+                            }
                             aligners->swipeTargets.startRep(record.firstPair.repKey);
                             aligners->ungappedLanes.clear(0);
                             isRepMapped = true;

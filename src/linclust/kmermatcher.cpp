@@ -2696,6 +2696,7 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
             seedMembers[i].seqData = seqData;
             seqData += seedMembers[i].seqLen;
         }
+        FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + memberDbr.getDataFileCnt());
         memberDbr.openBatchReader();
         std::vector<DBKeyType> memberIds;
         for (size_t windowBegin = 0, windowEnd = 0; windowBegin < seedMemberCount; windowBegin = windowEnd) {
@@ -2910,6 +2911,7 @@ void mergeKmerFilesAndOutput(DBWriter &dbw,
                              std::vector<char> &repSequence,
                              int numThreads, int maxIter, bool isStrandMask) {
     Debug(Debug::INFO) << "Merge splits ... ";
+    Timer timer;
 
     std::vector<std::vector<std::string>> threadedFiles;
     threadedFiles.resize(numThreads);
@@ -3079,6 +3081,7 @@ void mergeKmerFilesAndOutput(DBWriter &dbw,
             FileUtil::remove(file.c_str());
         }
     }
+    Debug(Debug::INFO) << timer.lap() << "\n";
 }
 
 template <int TYPE, typename T, typename posType, typename KmerPositionType>

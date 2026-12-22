@@ -81,14 +81,12 @@ int lin8clust(int argc, const char **argv, const Command& command) {
 
     setLin8clustAutomagicParameters(par);
     const bool isNucleotide = Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES);
-    // ungapped scans of long nucleotide pairs are slow
-    if (isNucleotide && par.PARAM_DIAGONAL_MODE.wasSet == false) {
-        par.diagonalMode = Parameters::DIAGONAL_MODE_KMER;
-    }
     // amino acid linfinity k-mer matches have no diagonal
     if (isNucleotide == false && par.diagonalMode == Parameters::DIAGONAL_MODE_KMER) {
-        Debug(Debug::WARNING) << "--diagonal-mode " << Parameters::DIAGONAL_MODE_KMER << " cannot be combined with amino acid linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";
-        Debug(Debug::WARNING) << "We recompute with --diagonal-mode " << Parameters::DIAGONAL_MODE_UNGAPPED << "\n";
+        if (par.PARAM_DIAGONAL_MODE.wasSet) {
+            Debug(Debug::WARNING) << "--diagonal-mode " << Parameters::DIAGONAL_MODE_KMER << " cannot be combined with amino acid linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";
+            Debug(Debug::WARNING) << "We recompute with --diagonal-mode " << Parameters::DIAGONAL_MODE_UNGAPPED << "\n";
+        }
         par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
     }
     // nucleotide parameters are tuned for one iteration only
