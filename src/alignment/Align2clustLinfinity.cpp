@@ -1354,7 +1354,6 @@ private:
         if (prefReadPos == prefReads.size()) {
             takeWindow();
         }
-        // prefetch here, io_uring reads can fail once their thread ends
         if (prefReadPos < prefReads.size() && prefReads[prefReadPos].prefNode == prefRead.prefNode) {
             prefetchedRead = prefReadPos;
             for (size_t i = 0; i < prefDbs.size(); i++) {

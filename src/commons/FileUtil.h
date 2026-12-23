@@ -59,7 +59,6 @@ public:
     static size_t tryPwriteAll(int fd, const char *data, size_t size, size_t offset, int &writeError);
     static bool waitBeforeReadRetry(int fd, const char *fileName, int readError, const char *reason, time_t &failedSince, unsigned int &attempts);
     static void preadAll(int fd, const char *fileName, char *data, size_t size, size_t offset);
-    static void reopenFile(int fd, const char *fileName);
     static void pwriteAll(int fd, const char *fileName, const char *data, size_t size, size_t offset);
     static void pwriteSynced(int &fd, const std::string &file, int flags, const char *data, size_t size, size_t offset, const char *head = NULL, size_t headSize = 0);
     // fd open for writing

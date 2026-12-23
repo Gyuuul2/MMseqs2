@@ -272,7 +272,14 @@ bool FileUtil::waitBeforeReadRetry(int fd, const char *fileName, int readError, 
     }
     // first retry only rereads, another reader may have reopened it
     if (attempts > 1 && isTransientError(readError)) {
-        reopenFile(fd, fileName);
+        int fileFlags = fcntl(fd, F_GETFL);
+        int fdFlags = fcntl(fd, F_GETFD);
+        int reopenedFd = (fileFlags < 0 || fdFlags < 0) ? -1 : open(fileName, fileFlags);
+        if (reopenedFd >= 0) {
+            dup2(reopenedFd, fd);
+            fcntl(fd, F_SETFD, fdFlags);
+            close(reopenedFd);
+        }
     }
     return true;
 }
@@ -292,17 +299,6 @@ void FileUtil::preadAll(int fd, const char *fileName, char *data, size_t size, s
         size_t count = tryPreadAll(fd, data + done, size - done, offset + done, readError);
         attempts = (count > 0) ? 0 : attempts;
         done += count;
-    }
-}
-
-void FileUtil::reopenFile(int fd, const char *fileName) {
-    int fileFlags = fcntl(fd, F_GETFL);
-    int fdFlags = fcntl(fd, F_GETFD);
-    int reopenedFd = (fileFlags < 0 || fdFlags < 0) ? -1 : open(fileName, fileFlags);
-    if (reopenedFd >= 0) {
-        dup2(reopenedFd, fd);
-        fcntl(fd, F_SETFD, fdFlags);
-        close(reopenedFd);
     }
 }
 

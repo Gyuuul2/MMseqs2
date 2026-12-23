@@ -392,7 +392,7 @@ template <typename T> bool DBReader<T>::open(int accessType){
         if (entryOffsetsFileNames.empty()) {
             std::string reading;
             MMseqsNode::addPhaseValue(reading, "Reading", std::string(dataFileName) + " from " + getStorageName(batchReader->getStorage()) + ", up to " + SSTR(batchReader->getMaxInflightRequests())
-                                      + " reads at once (" + (batchReader->usesIoUring() ? "io_uring" : "pread") + ")"
+                                      + " reads at once"
                                       + ((directFiles > 0) ? ", " + SSTR(directFiles) + " of " + SSTR(dataFds.size()) + " files without the page cache (O_DIRECT)" : ""));
             MMseqsNode::addNodeLog(reading);
         }

@@ -4,18 +4,10 @@
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
-#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
-
-#include "Timer.h"
-
-#ifdef HAVE_IO_URING
-struct io_uring_sqe;
-struct io_uring_cqe;
-#endif
 
 enum StorageKind { STORAGE_LOCAL_FLASH, STORAGE_LOCAL_DISK, STORAGE_MEMORY, STORAGE_PARALLEL_FS, STORAGE_NFS, STORAGE_S3, STORAGE_UNKNOWN };
 StorageKind getStorageKind(int fd);
@@ -25,7 +17,7 @@ class BatchReader {
 public:
     // reads are split at multiples of MAX_READ_REQUEST_SIZE
     static const size_t MAX_READ_REQUEST_SIZE = 16 * 1024 * 1024;
-    // 64 requests if unaligned, the smallest ring
+    // 64 requests if unaligned
     static const size_t MAX_INFLIGHT_READ_SIZE = 63 * MAX_READ_REQUEST_SIZE;
 
     struct ReadRequest {
@@ -40,7 +32,6 @@ public:
     BatchReader(int maxIoThreads, int fdToDetectStorage);
     ~BatchReader();
 
-    // with io_uring, the thread calling readAsync must call waitAsyncRead
     void readAsync(const std::vector<ReadRequest> &requests);
     void waitAsyncRead();
     void readSync(const std::vector<ReadRequest> &requests);
@@ -51,13 +42,6 @@ public:
     }
     int getMaxInflightRequests() const {
         return maxInflightRequests;
-    }
-    bool usesIoUring() const {
-#ifdef HAVE_IO_URING
-        return ringFd >= 0;
-#else
-        return false;
-#endif
     }
 
 private:
@@ -73,29 +57,6 @@ private:
     int readError;
     const char *readErrorFileName;
     std::vector<std::thread> preadThreads;
-#ifdef HAVE_IO_URING
-    void readWithRing(bool waitForAll);
-
-    std::thread ringThread;
-    int ringFd;
-    bool isRingWorkerCountLimited;
-    unsigned int inflightReadRequestCount;
-    unsigned int inflightReadLimit;
-    std::vector<ReadRequest> failedReadRequests;
-    int failedReadError;
-    const char *failedReadFileName;
-    char *ring;
-    size_t ringSize;
-    io_uring_sqe *sqes;
-    size_t sqeSize;
-    unsigned int *sqHead;
-    unsigned int *sqTail;
-    unsigned int sqMask;
-    unsigned int *cqHead;
-    unsigned int *cqTail;
-    unsigned int cqMask;
-    io_uring_cqe *cqes;
-#endif
 };
 
 class BatchWriter {
@@ -108,7 +69,7 @@ public:
     void setDirectFile(int fd, const std::string &fileName);
     // no caller may be in write
     void waitWrites();
-    void setReport(const std::function<void(size_t)> &report, double reportSeconds);
+    size_t getWrittenBytes();
 
 private:
     static const size_t BUFFER_SIZE = 64 * 1024 * 1024;
@@ -133,8 +94,6 @@ private:
     };
     void queueCopiedBuffer(Buffer *buffer);
     void writeBuffers(char *joinedWrites);
-    void wait(std::unique_lock<std::mutex> &lock);
-    void reportIfDue(std::unique_lock<std::mutex> &lock, bool isDue);
 
     const size_t bufferSize;
     char *memory;
@@ -150,10 +109,6 @@ private:
     std::condition_variable fullCondition;
     std::vector<std::thread> writeThreads;
     size_t writtenBytes;
-    std::function<void(size_t)> report;
-    double reportSeconds;
-    Timer reportTimer;
-    bool isReporting;
     int bufferedFd;
     int directFd;
 };

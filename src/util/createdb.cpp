@@ -21,7 +21,6 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <algorithm>
-#include <atomic>
 #include <map>
 #include <unordered_map>
 
@@ -1574,18 +1573,11 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
 
         std::vector<std::pair<size_t, size_t> > compressionUnits;
         std::vector<std::pair<size_t, size_t> > writes;
-        size_t outputSize = 0;
+        size_t writeTotal = 0;
         for (size_t fileType = 0; fileType < DATA_FILE_TYPE_COUNT; fileType++) {
-            outputSize += (isSpooled && fileType == SEQUENCE_DATA) ? sentSequenceSize : dataFileSizes[fileType * MMseqsNode::count + MMseqsNode::rank];
+            writeTotal += (isSpooled && fileType == SEQUENCE_DATA) ? sentSequenceSize : dataFileSizes[fileType * MMseqsNode::count + MMseqsNode::rank];
         }
         MMseqsNode::Progress writeProgress;
-        size_t writtenPercent = 0;
-        std::atomic<size_t> writeTotal(outputSize);
-        batchWriter.setReport([&](size_t writtenBytes) {
-            size_t percent = std::min(writtenBytes, writeTotal.load()) * 100 / std::max(writeTotal.load(), (size_t) 1);
-            MMseqsNode::printProgress(writeProgress, writtenPercent, percent, 100);
-            writtenPercent = std::max(writtenPercent, percent);
-        }, 15);
         MMseqsNode::addPhaseTime(phaseValues, "preparing the writes", partTimer);
         for (size_t fileType = 0; fileType < DATA_FILE_TYPE_COUNT; fileType++) {
             bool isCompressedHeader = par.compressHeaders && fileType == HEADER_DATA;
@@ -1695,14 +1687,14 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                     }
                     writeBufferBegin = nextOffset;
                 }
+                MMseqsNode::printProgress(writeProgress, 0, batchWriter.getWrittenBytes(), writeTotal);
             }
             MMseqsNode::addPhaseTime(phaseValues, dataFileWritePhases[fileType], partTimer);
         }
 
         batchWriter.waitWrites();
         MMseqsNode::addPhaseTime(phaseValues, "waiting for the writes", partTimer);
-        batchWriter.setReport(NULL, 0);
-        MMseqsNode::printProgress(writeProgress, writtenPercent, 100, 100);
+        MMseqsNode::printProgress(writeProgress, 0, 1, 1);
         Util::releasePages(writeBuffer, writeBufferSize + MAX_UNIT_SIZE);
         delete[] writeBuffer;
         MMseqsNode::closeExchangeFiles(exchangeFiles, exchange);
