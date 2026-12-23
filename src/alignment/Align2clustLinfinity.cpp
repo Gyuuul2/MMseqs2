@@ -2618,10 +2618,10 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         return page != NULL && ((__atomic_load_n(&page[key % ASSIGNED_PAGE_KEYS / 64], __ATOMIC_RELAXED) >> (key % 64)) & 1) != 0;
     };
     // master drops pairs with assigned keys anyway
-    const auto logAcceptedPairs = [&](const ClusterPair *pairs, size_t pairCount) {
+    const auto logAcceptedPairs = [&](const ClusterPair *pairs, size_t pairCount, const unsigned char *isFree = NULL) {
         size_t wordCount = acceptedWords.size();
         for (size_t i = 0; i < pairCount; i++) {
-            if (isAssigned(pairs[i].repKey) || isAssigned(pairs[i].memberKey)) {
+            if ((isFree != NULL) ? isFree[i] == 0 : (isAssigned(pairs[i].repKey) || isAssigned(pairs[i].memberKey))) {
                 continue;
             }
             if (pairs[i].repKey != loggedRepOrderKey) {
@@ -2714,6 +2714,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     std::vector<size_t> lookupEntryOffsets;
     std::vector<size_t> lookupEntryBytes;
     std::vector<std::pair<DBKeyType, size_t> > lookupKeyPairs;
+    std::vector<size_t> lookupKeyOffsets;
     std::vector<size_t> lookupMemberOffsets;
     std::vector<DBKeyType> lookupMembers;
     size_t slicedConsumedBytes = 0;
@@ -3259,8 +3260,9 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     std::vector<std::vector<unsigned char> > threadMemberIsLane(par.threads);
     std::vector<unsigned char> membersPassed;
     std::vector<unsigned char> needsMemberCheck;
-    std::vector<size_t> repPairOffsets;
-    std::vector<size_t> batchRepOffsets;
+    std::vector<unsigned char> acceptedPairIsFree;
+    std::vector<size_t> batchPairOffsets;
+    std::vector<size_t> batchSliceOffsets;
     // made on first use and kept
     std::vector<TargetAligners *> threadTargetAligners(par.threads, NULL);
     std::vector<MemberAligners *> threadMemberAligners(par.threads, NULL);
@@ -3294,17 +3296,10 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         size_t loadRange = SIZE_MAX;
         size_t copyKeyBegin = SIZE_MAX;
         std::vector<std::vector<size_t> > chunkRawEntries(par.threads - ioThreadCount);
+        // with the block cache a small load reads one block
+        const bool isBlockLoad = blockCacheSize > 0 && maxLoadSize <= BatchReader::MAX_READ_REQUEST_SIZE;
         for (size_t first = 0; first < keyCount;) {
             const size_t loadFirst = first;
-            // with the block cache a small load reads one block
-            const size_t loadKeyEnd = (blockCacheSize > 0 && maxLoadSize <= BatchReader::MAX_READ_REQUEST_SIZE) ? blockKeyOffsets[seqDbr.getKeyBlock(keys[first]) + 1] : SIZE_MAX;
-            for (size_t loadSize = 0; first < keyCount; first++) {
-                size_t entrySize = seqDbr.getSeqLenFromRange(loadRange, keys[first]) + 2 + 2 * pageSize;
-                if (first > loadFirst && (loadSize + entrySize > maxLoadSize || keys[first] >= loadKeyEnd)) {
-                    break;
-                }
-                loadSize += entrySize;
-            }
             std::unique_lock<std::mutex> sourceLock(sourceMutex);
             if (copyKeyBegin == SIZE_MAX) {
                 copyKeyBegins.push_back(keys[loadFirst]);
@@ -3313,15 +3308,25 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             }
             copyKeyBegin = keys[loadFirst];
             size_t block = SIZE_MAX;
-            bool isCached = true;
-            for (size_t i = loadFirst; i < first && isCached; i++) {
-                if (isAssigned(keys[i]) == false && (block == SIZE_MAX || keys[i] < blockKeyOffsets[block] || keys[i] >= blockKeyOffsets[block + 1])) {
-                    block = seqDbr.getKeyBlock(keys[i]);
-                    isCached = seqDbr.isCachedBlock(block);
+            bool isBlockCached = true;
+            size_t loadBlock = SIZE_MAX;
+            for (size_t loadSize = 0; first < keyCount; first++) {
+                size_t entrySize = 0;
+                if (isAssigned(keys[first]) == false) {
+                    if (block == SIZE_MAX || keys[first] < blockKeyOffsets[block] || keys[first] >= blockKeyOffsets[block + 1]) {
+                        block = seqDbr.getKeyBlock(keys[first]);
+                        isBlockCached = seqDbr.isCachedBlock(block);
+                    }
+                    entrySize = seqDbr.getSeqLenFromRange(loadRange, keys[first]) + 2 + (isBlockCached ? 0 : 2 * pageSize);
                 }
+                if (first > loadFirst && (loadSize + entrySize > maxLoadSize || (isBlockLoad && isBlockCached == false && loadBlock != SIZE_MAX && block != loadBlock))) {
+                    break;
+                }
+                loadBlock = isBlockCached ? loadBlock : block;
+                loadSize += entrySize;
             }
             // cached keys need no load, cached blocks are freed only by a load
-            if (isCached == false) {
+            if (loadBlock != SIZE_MAX) {
                 loadKeys.clear();
                 for (size_t i = loadFirst; i < first; i++) {
                     if (isAssigned(keys[i]) == false) {
@@ -4077,9 +4082,11 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     };
 
     std::mutex ownKeyCopyMutex;
+    // waiting main thread takes the copy mutex
+    std::atomic<bool> isOwnKeyCopyWaited(false);
     const auto copyOwnKeysAhead = [&]() {
-        std::unique_lock<std::mutex> taskLock(ownKeyCopyMutex, std::try_to_lock);
-        if (taskLock.owns_lock() == false) {
+        std::unique_lock<std::mutex> taskLock(ownKeyCopyMutex, std::defer_lock);
+        if (isOwnKeyCopyWaited || taskLock.try_lock() == false) {
             return false;
         }
         FetchedSequences *sequences = NULL;
@@ -4186,11 +4193,24 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         size_t ownKey;
         size_t ownKeyEnd = fetched.fetchSourceKeyOffsets[rank + 1];
         {
-            // chunk copied ahead ends before the fetch aligns
-            std::lock_guard<std::mutex> copyLock(ownKeyCopyMutex);
+            // chunk copied ahead ends before the fetch aligns, help shared loops meanwhile
+            std::unique_lock<std::mutex> copyLock(ownKeyCopyMutex, std::defer_lock);
+            isOwnKeyCopyWaited = true;
+            while (copyLock.owns_lock() == false) {
+                std::unique_lock<std::mutex> lock(serviceMutex);
+                uint64_t seenWork = ioWork;
+                lock.unlock();
+                if (copyLock.try_lock() == false && joinSharedLoop() == false) {
+                    lock.lock();
+                    serviceCondition.wait_for(lock, std::chrono::milliseconds(1), [&]() { return ioWork != seenWork; });
+                }
+            }
+            isOwnKeyCopyWaited = false;
             ownKey = fetched.ownKeyCopyEnd;
             fetched.ownKeyCopyEnd = ownKeyEnd;
         }
+        // copy ahead goes on with the next fetch
+        notifyIoThreads(serviceMutex, serviceCondition, ioWork);
         copyEntries(fetched.keys.data() + ownKey, ownKeyEnd - ownKey, fetched.entryOffsets.data() + ownKey, fetched.entries, NULL, std::min(maxFetchSize, BatchReader::MAX_INFLIGHT_READ_SIZE));
         std::unique_lock<std::mutex> lock(serviceMutex);
         if (fetched.isReady) {
@@ -4641,28 +4661,22 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             memberExchange->request(lookupKeys, NULL, NULL, 0, 0);
             // check this fetch's pending pairs, a missing rep is assigned
             size_t pairCount = currentSequences.pendingPairCount;
-            membersPassed.assign(pairCount, 0);
+            membersPassed.assign(pairCount, 1);
             // pair that already failed does not align its remaining parts
             size_t failedPartEnd = isPendingPairFailing ? getPairPartEnd(pendingPairIsLastPart, pairCount, 0) : 0;
-            repPairOffsets.clear();
-            for (size_t i = 0; i < pairCount; i++) {
-                if (i == 0 || pendingPairs[i].repKey != pendingPairs[i - 1].repKey) {
-                    repPairOffsets.push_back(i);
-                }
-            }
-            repPairOffsets.push_back(pairCount);
-            size_t repCount = repPairOffsets.size() - 1;
-            // rep batches that fill the lanes, 4 per thread
+            // batches that fill the lanes, 4 per thread, cut after a pair, a large one goes in member slices
             size_t batchMemberLimit = std::min((size_t) 4096, std::max(pendingMemberOffsets[pairCount] / (par.threads * 4), (size_t) 256));
-            batchRepOffsets.assign(1, 0);
-            for (size_t rep = 0, batchMembers = 0; rep < repCount; rep++) {
-                batchMembers += pendingMemberOffsets[repPairOffsets[rep + 1]] - pendingMemberOffsets[repPairOffsets[rep]];
-                if (isSwipeEnabled == false || batchMembers >= batchMemberLimit || rep + 1 == repCount) {
-                    batchRepOffsets.push_back(rep + 1);
+            batchPairOffsets.assign(1, 0);
+            batchSliceOffsets.assign(1, 0);
+            for (size_t i = 0, batchMembers = 0; i < pairCount; i++) {
+                batchMembers += pendingMemberOffsets[i + 1] - pendingMemberOffsets[i];
+                // without SWIPE also after each rep
+                if (i + 1 == pairCount || (pendingPairIsLastPart[i] && (batchMembers >= batchMemberLimit || (isSwipeEnabled == false && pendingPairs[i + 1].repKey != pendingPairs[i].repKey)))) {
+                    batchPairOffsets.push_back(i + 1);
+                    batchSliceOffsets.push_back(batchSliceOffsets.back() + std::max((size_t) 1, batchMembers / batchMemberLimit));
                     batchMembers = 0;
                 }
             }
-            size_t memberBatchCount = batchRepOffsets.size() - 1;
 #pragma omp parallel
             {
                 unsigned int thread_idx = 0;
@@ -4672,34 +4686,46 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 std::vector<size_t> repMemberCheckOffsets;
                 std::vector<DBKeyType> repKeys;
 #pragma omp for schedule(dynamic, 1)
-                for (size_t batch = 0; batch < memberBatchCount; batch++) {
+                for (size_t slice = 0; slice < batchSliceOffsets.back(); slice++) {
+                    size_t batch = std::upper_bound(batchSliceOffsets.begin(), batchSliceOffsets.end(), slice) - batchSliceOffsets.begin() - 1;
+                    size_t sliceCount = batchSliceOffsets[batch + 1] - batchSliceOffsets[batch];
+                    size_t batchMemberBegin = pendingMemberOffsets[batchPairOffsets[batch]];
+                    size_t batchMembers = pendingMemberOffsets[batchPairOffsets[batch + 1]] - batchMemberBegin;
+                    size_t sliceBegin = batchMemberBegin + batchMembers * (slice - batchSliceOffsets[batch]) / sliceCount;
+                    size_t sliceEnd = batchMemberBegin + batchMembers * (slice - batchSliceOffsets[batch] + 1) / sliceCount;
                     if (threadMemberAligners[thread_idx] == NULL) {
                         threadMemberAligners[thread_idx] = new MemberAligners(par, scoring, maxMemberSeqLen, isSwipeEnabled);
                     }
                     MemberAligners &aligners = *threadMemberAligners[thread_idx];
                     aligners.memberChecks.checkCount = 0;
-                    repMemberCheckOffsets.assign(1, 0);
+                    repMemberCheckOffsets.clear();
                     repKeys.clear();
-                    for (size_t rep = batchRepOffsets[batch]; rep < batchRepOffsets[batch + 1]; rep++) {
-                        // one check for all parts of a pair
-                        for (size_t i = repPairOffsets[rep]; i < repPairOffsets[rep + 1]; i = getPairPartEnd(pendingPairIsLastPart, pairCount, i)) {
-                            const ClusterPair &pair = pendingPairs[i];
-                            if (i < failedPartEnd || isAssigned(pair.repKey) || isAssigned(pair.memberKey) || getFetchedSequence(currentSequences, seqDbr, isReadingDirectly, pair.repKey % paddedDbSize) == NULL) {
-                                continue;
-                            }
-                            MemberCheck &check = aligners.memberChecks.addCheck(i, 0);
-                            size_t memberEnd = pendingMemberOffsets[getPairPartEnd(pendingPairIsLastPart, pairCount, i)];
-                            for (size_t member = pendingMemberOffsets[i]; member < memberEnd; member++) {
-                                check.memberKeys.push_back(pendingMembers[member]);
-                                check.memberData.push_back(getFetchedEntry(currentSequences, seqDbr, isReadingDirectly, pendingMembers[member]));
-                                check.isLaneMember.push_back(pendingMemberIsLane[member]);
-                            }
+                    // one check for all parts of a pair
+                    for (size_t i = batchPairOffsets[batch], partEnd; i < batchPairOffsets[batch + 1]; i = partEnd) {
+                        const ClusterPair &pair = pendingPairs[i];
+                        partEnd = getPairPartEnd(pendingPairIsLastPart, pairCount, i);
+                        if (i < failedPartEnd || isAssigned(pair.repKey) || isAssigned(pair.memberKey) || getFetchedSequence(currentSequences, seqDbr, isReadingDirectly, pair.repKey % paddedDbSize) == NULL) {
+                            __atomic_store_n(&membersPassed[i], 0, __ATOMIC_RELAXED);
+                            continue;
                         }
-                        if (aligners.memberChecks.checkCount > repMemberCheckOffsets.back()) {
+                        // pair passes if it passes in every slice, one that failed is not aligned again
+                        size_t memberBegin = std::max(pendingMemberOffsets[i], sliceBegin);
+                        size_t memberEnd = std::min(pendingMemberOffsets[partEnd], sliceEnd);
+                        if (memberBegin >= memberEnd || __atomic_load_n(&membersPassed[i], __ATOMIC_RELAXED) == 0) {
+                            continue;
+                        }
+                        if (repKeys.empty() || repKeys.back() != pair.repKey % paddedDbSize) {
                             repMemberCheckOffsets.push_back(aligners.memberChecks.checkCount);
-                            repKeys.push_back(pendingPairs[repPairOffsets[rep]].repKey % paddedDbSize);
+                            repKeys.push_back(pair.repKey % paddedDbSize);
+                        }
+                        MemberCheck &check = aligners.memberChecks.addCheck(i, 0);
+                        for (size_t member = memberBegin; member < memberEnd; member++) {
+                            check.memberKeys.push_back(pendingMembers[member]);
+                            check.memberData.push_back(getFetchedEntry(currentSequences, seqDbr, isReadingDirectly, pendingMembers[member]));
+                            check.isLaneMember.push_back(pendingMemberIsLane[member]);
                         }
                     }
+                    repMemberCheckOffsets.push_back(aligners.memberChecks.checkCount);
                     // without SWIPE a batch holds one rep's checks
                     if (isSwipeEnabled) {
                         alignMemberChecksSwipe(par, aligners.blockAligner, aligners.matcher, aligners.query, aligners.element, memberDbr, swMode, thread_idx, aligners.memberChecks, repMemberCheckOffsets, repKeys, mapRep);
@@ -4711,9 +4737,8 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                     }
                     for (size_t g = 0; g < aligners.memberChecks.checkCount; g++) {
                         const MemberCheck &check = aligners.memberChecks.checks[g];
-                        size_t partEnd = getPairPartEnd(pendingPairIsLastPart, pairCount, check.targetId);
-                        for (size_t i = check.targetId; i < partEnd; i++) {
-                            membersPassed[i] = check.isPassing;
+                        if (check.isPassing == false) {
+                            __atomic_store_n(&membersPassed[check.targetId], 0, __ATOMIC_RELAXED);
                         }
                     }
                 }
@@ -4739,7 +4764,12 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 isPendingPairOpen = pendingPairIsLastPart[pairCount - 1] == 0;
                 openPendingPair = pendingPairs[pairCount - 1];
             }
-            logAcceptedPairs(pendingPairs.data(), acceptedCount);
+            acceptedPairIsFree.resize(acceptedCount);
+#pragma omp parallel for schedule(static)
+            for (size_t i = 0; i < acceptedCount; i++) {
+                acceptedPairIsFree[i] = isAssigned(pendingPairs[i].repKey) == false && isAssigned(pendingPairs[i].memberKey) == false;
+            }
+            logAcceptedPairs(pendingPairs.data(), acceptedCount, acceptedPairIsFree.data());
             size_t checkedMembers = pendingMemberOffsets[pairCount];
             pendingPairs.erase(pendingPairs.begin(), pendingPairs.begin() + pairCount);
             pendingPairSize.erase(pendingPairSize.begin(), pendingPairSize.begin() + pairCount);
@@ -4755,6 +4785,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             memberExchange->getEntries(lookupEntryOffsets, lookupEntryBytes);
             acceptedEntryOffsets.resize(acceptedPairs.size(), 0);
             acceptedEntryBytes.resize(acceptedPairs.size(), 0);
+#pragma omp parallel for schedule(static)
             for (size_t i = sizedCount; i < acceptedPairs.size(); i++) {
                 size_t lookupIdx = std::lower_bound(lookupKeys.begin(), lookupKeys.end(), acceptedPairs[i].memberKey) - lookupKeys.begin();
                 if (lookupIdx < lookupKeys.size() && lookupKeys[lookupIdx] == acceptedPairs[i].memberKey) {
@@ -4775,22 +4806,33 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             pairPartCounts.resize(plannedCount);
             needsMemberCheck.resize(plannedCount);
             lookupKeyPairs.clear();
+#pragma omp parallel for schedule(static)
             for (size_t i = 0; i < plannedCount; i++) {
                 // assigned key or an uncoverable member fails without a check
                 needsMemberCheck[i] = isAssigned(acceptedPairs[i].repKey) == false && isAssigned(acceptedPairs[i].memberKey) == false;
+            }
+            for (size_t i = 0; i < plannedCount; i++) {
                 if (needsMemberCheck[i]) {
                     lookupKeyPairs.emplace_back(acceptedPairs[i].memberKey, i);
                 }
             }
             SORT_PARALLEL(lookupKeyPairs.begin(), lookupKeyPairs.end());
-            lookupKeys.clear();
-            lookupEntryOffsets.clear();
-            lookupEntryBytes.clear();
+            lookupKeyOffsets.resize(lookupKeyPairs.size() + 1);
+            lookupKeyOffsets[0] = 0;
+#pragma omp parallel for schedule(static)
             for (size_t j = 0; j < lookupKeyPairs.size(); j++) {
-                if (lookupKeys.empty() || lookupKeys.back() != lookupKeyPairs[j].first) {
-                    lookupKeys.push_back(lookupKeyPairs[j].first);
-                    lookupEntryOffsets.push_back(acceptedEntryOffsets[lookupKeyPairs[j].second]);
-                    lookupEntryBytes.push_back(acceptedEntryBytes[lookupKeyPairs[j].second]);
+                lookupKeyOffsets[j + 1] = (j == 0 || lookupKeyPairs[j - 1].first != lookupKeyPairs[j].first) ? 1 : 0;
+            }
+            sumOffsets(lookupKeyOffsets.data(), lookupKeyPairs.size(), par.threads);
+            lookupKeys.resize(lookupKeyOffsets[lookupKeyPairs.size()]);
+            lookupEntryOffsets.resize(lookupKeys.size());
+            lookupEntryBytes.resize(lookupKeys.size());
+#pragma omp parallel for schedule(static)
+            for (size_t j = 0; j < lookupKeyPairs.size(); j++) {
+                if (lookupKeyOffsets[j + 1] > lookupKeyOffsets[j]) {
+                    lookupKeys[lookupKeyOffsets[j]] = lookupKeyPairs[j].first;
+                    lookupEntryOffsets[lookupKeyOffsets[j]] = acceptedEntryOffsets[lookupKeyPairs[j].second];
+                    lookupEntryBytes[lookupKeyOffsets[j]] = acceptedEntryBytes[lookupKeyPairs[j].second];
                 }
             }
             memberExchange->request(lookupKeys, lookupEntryOffsets.data(), lookupEntryBytes.data(), 0, SIZE_MAX);
