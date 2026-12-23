@@ -619,24 +619,6 @@ static inline void putBits(KmerCodeWriter &writer, uint64_t value, unsigned int 
     putStepBits(writer, value, width);
 }
 
-// the writer is at a byte boundary
-static void putBytes(KmerCodeWriter &writer, const char *data, size_t count) {
-    for (size_t done = 0; done < count;) {
-        if (writer.bufferPos == writer.bufferSize) {
-            writeKmerCodeBuffer(writer);
-        }
-        size_t copySize = std::min(count - done, writer.bufferSize - writer.bufferPos);
-        memcpy(writer.buffer + writer.bufferPos, data + done, copySize);
-        writer.bufferPos += copySize;
-        done += copySize;
-    }
-}
-
-static inline void putVarint(KmerCodeWriter &writer, uint64_t value) {
-    char buffer[10];
-    putBytes(writer, buffer, Util::putVarint(buffer, value));
-}
-
 static inline void putVarint(std::vector<char> &data, uint64_t value) {
     char buffer[10];
     data.insert(data.end(), buffer, buffer + Util::putVarint(buffer, value));

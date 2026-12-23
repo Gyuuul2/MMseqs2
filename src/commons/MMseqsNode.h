@@ -4,12 +4,10 @@
 #include "IndexTypes.h"
 #include "Debug.h"
 
-#include <algorithm>
 #include <cstdio>
 #include <ctime>
 #include <string>
 #include <vector>
-#include <sys/stat.h>
 
 class Timer;
 class Parameters;
@@ -101,7 +99,7 @@ public:
 
     static void publishLog(FILE *file, const std::string &log, PolledFile &progress, size_t key, size_t size);
     static void publishLog(int &fd, const std::string &log, PolledFile &progress, size_t key, const char *data, size_t size, size_t offset);
-    static void waitForLog(const std::string &log, size_t &key, size_t &size);
+    static size_t waitForLog(const std::string &log);
     static void readLog(const std::string &log, size_t from, size_t to, char *data);
     static void removeLog(const std::string &log);
 

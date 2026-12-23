@@ -45,7 +45,6 @@ static std::map<std::string, std::vector<std::pair<char *, size_t> > > ownExchan
 static std::string nodeLog;
 static std::mutex nodeLogMutex;
 static std::mutex progressMutex;
-static const unsigned int MAX_READ_POLLS = 400;
 
 void MMseqsNode::init() {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -246,7 +245,7 @@ void MMseqsNode::publishLog(int &fd, const std::string &log, PolledFile &progres
     progress.publish(SSTR(key) + "\t" + SSTR(offset + size) + "\n");
 }
 
-void MMseqsNode::waitForLog(const std::string &log, size_t &key, size_t &size) {
+size_t MMseqsNode::waitForLog(const std::string &log) {
     PolledFile progress(log + ".progress", true);
     WaitWarning warning;
     Timer waited;
@@ -260,8 +259,7 @@ void MMseqsNode::waitForLog(const std::string &log, size_t &key, size_t &size) {
         Debug(Debug::ERROR) << "Cannot read " << progress.file << "\n";
         EXIT(EXIT_FAILURE);
     }
-    key = Util::fast_atoi<size_t>(columns[0]);
-    size = Util::fast_atoi<size_t>(columns[1]);
+    return Util::fast_atoi<size_t>(columns[1]);
 }
 
 void MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *data) {
@@ -272,7 +270,7 @@ void MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *d
     // NFS can expose the progress before the log
     time_t failedSince = 0;
     unsigned int attempts = 0;
-    for (unsigned int polls = 0; polls < MAX_READ_POLLS;) {
+    for (unsigned int polls = 0; polls < 400;) {
         int fd = FileUtil::openListedFile(log);
         int error = (fd < 0) ? errno : 0;
         bool isRead = false;

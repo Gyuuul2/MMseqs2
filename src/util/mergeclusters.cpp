@@ -75,8 +75,7 @@ int mergeclusters(int argc, const char **argv, const Command &command) {
         delete[] singletonBits;
         MMseqsNode::addPhaseTime(phaseValues, "writing clusters", timer);
 
-        std::vector<std::string> exchanges;
-        exchanges.push_back(sortedByRep);
+        std::vector<std::string> exchanges = {sortedByRep};
         if (hasSecondClu) {
             exchanges.push_back(sortedByMember);
         }

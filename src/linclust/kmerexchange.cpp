@@ -42,12 +42,6 @@ static uint128 getHashSubRangeStart(size_t hashSubRange, size_t hashSubRangeCoun
     return (start + (static_cast<uint128>(1) << shift) - 1) >> shift;
 }
 
-static unsigned int getHashDiffLowBits(size_t hashSubRange, size_t hashSubRangeEnd, size_t hashSubRangeCount, unsigned int shift, size_t groupCount) {
-    uint128 width = getHashSubRangeStart(hashSubRangeEnd, hashSubRangeCount, shift) - getHashSubRangeStart(hashSubRange, hashSubRangeCount, shift);
-    uint128 diff = width / std::max((size_t) 1, groupCount);
-    return getBitWidth((diff > UINT64_MAX) ? UINT64_MAX : std::max((uint64_t) 1, (uint64_t) diff)) - 1;
-}
-
 struct RowValue {
     uint64_t value;
     unsigned int row;
@@ -809,7 +803,9 @@ static size_t getEliasGammaSize(size_t value) {
 }
 
 static unsigned int getRowLowBits(const KeySplitPref &pref, size_t hashRange, unsigned int shift, size_t groupCount) {
-    return getHashDiffLowBits(hashRange, hashRange + 1, pref.hashRangeCount, shift, groupCount);
+    uint128 width = getHashSubRangeStart(hashRange + 1, pref.hashRangeCount, shift) - getHashSubRangeStart(hashRange, pref.hashRangeCount, shift);
+    uint128 diff = width / std::max((size_t) 1, groupCount);
+    return getBitWidth((diff > UINT64_MAX) ? UINT64_MAX : std::max((uint64_t) 1, (uint64_t) diff)) - 1;
 }
 
 static uint64_t getRowFirstValue(const KeySplitPref &pref, size_t hashRange, unsigned int shift) {
@@ -1075,16 +1071,9 @@ static std::string publishPrefExchangeWriters(const KeySplitPref &pref, std::vec
     return lines;
 }
 
-static size_t getHashRangeGroup(const KeySplitPref &pref, size_t hashRange) {
-    size_t node = std::upper_bound(pref.hashRangeNodeOffsets.begin(), pref.hashRangeNodeOffsets.end(), hashRange) - pref.hashRangeNodeOffsets.begin() - 1;
-    size_t first = pref.hashRangeNodeOffsets[node];
-    return (hashRange - first) * pref.hashRangeGroups / (pref.hashRangeNodeOffsets[node + 1] - first);
-}
-
-static size_t getKeySplitGroup(const KeySplitPref &pref, size_t keySplit) {
-    size_t node = std::upper_bound(pref.nodeKeySplitOffsets.begin(), pref.nodeKeySplitOffsets.end(), keySplit) - pref.nodeKeySplitOffsets.begin() - 1;
-    size_t first = pref.nodeKeySplitOffsets[node];
-    return (keySplit - first) * pref.hashRangeGroups / (pref.nodeKeySplitOffsets[node + 1] - first);
+static size_t getNodeGroup(const std::vector<size_t> &nodeOffsets, size_t groupCount, size_t item) {
+    size_t node = std::upper_bound(nodeOffsets.begin(), nodeOffsets.end(), item) - nodeOffsets.begin() - 1;
+    return (item - nodeOffsets[node]) * groupCount / (nodeOffsets[node + 1] - nodeOffsets[node]);
 }
 
 static size_t getKeySplitColumn(const KeySplitPref &pref, size_t group, size_t keySplit) {
@@ -1198,7 +1187,7 @@ static ExchangeReads readTableColumns(const PrefExchangeParts &parts, const std:
 static size_t readKeySplitAnswerOffsets(const KeySplitPref &pref, AnswerGroupParts &groupParts, BackgroundRemoval &removal, size_t ownKeySplit,
                                         std::vector<std::vector<size_t> > &offsets, std::vector<std::vector<size_t> > &checksums) {
     size_t keySplit = getKeySplitIndex(pref, ownKeySplit);
-    size_t group = getKeySplitGroup(pref, keySplit);
+    size_t group = getNodeGroup(pref.nodeKeySplitOffsets, pref.hashRangeGroups, keySplit);
     const std::vector<PrefExchangeFile> &files = groupParts.groups[group];
     PrefExchangeParts &parts = groupParts.parts[group];
     if (parts.fds.empty()) {
@@ -1222,7 +1211,7 @@ static ExchangeReads readKeySplitAnswers(const KeySplitPref &pref, AnswerGroupPa
     std::vector<std::vector<size_t> > offsets;
     std::vector<std::vector<size_t> > checksums;
     size_t size = readKeySplitAnswerOffsets(pref, groupParts, removal, ownKeySplit, offsets, checksums);
-    size_t group = getKeySplitGroup(pref, getKeySplitIndex(pref, ownKeySplit));
+    size_t group = getNodeGroup(pref.nodeKeySplitOffsets, pref.hashRangeGroups, getKeySplitIndex(pref, ownKeySplit));
     Util::releasePages(answers, answerSize);
     delete[] answers;
     answerSize = size;
@@ -1243,10 +1232,10 @@ static void countKeySplitAnswers(const Parameters &par, KeySplitPref &pref, Answ
 
 static void closeKeySplitAnswers(const Parameters &par, KeySplitPref &pref, AnswerGroupParts &groupParts, BackgroundRemoval &removal, size_t ownKeySplit, size_t nextOwnKeySplit,
                                  bool isReadAgain) {
-    size_t group = getKeySplitGroup(pref, getKeySplitIndex(pref, ownKeySplit));
+    size_t group = getNodeGroup(pref.nodeKeySplitOffsets, pref.hashRangeGroups, getKeySplitIndex(pref, ownKeySplit));
     if (isReadAgain == false && --groupParts.keySplitsLeft[group] == 0) {
         finishPrefExchangeGroup(removal, pref, groupParts.prefix, groupParts.parts[group], groupParts.kind, group);
-    } else if (nextOwnKeySplit == SIZE_MAX || getKeySplitGroup(pref, getKeySplitIndex(pref, nextOwnKeySplit)) != group) {
+    } else if (nextOwnKeySplit == SIZE_MAX || getNodeGroup(pref.nodeKeySplitOffsets, pref.hashRangeGroups, getKeySplitIndex(pref, nextOwnKeySplit)) != group) {
         PrefExchangeParts closed;
         std::swap(closed, groupParts.parts[group]);
         removal.run([closed]() mutable { closePrefExchangeFiles(closed); });
@@ -1495,7 +1484,7 @@ static void writeKeySplitFlush(const Parameters &par, KeySplitPref &pref, std::v
         size_t ownStart = 0;
         size_t ownSize = 0;
         for (size_t hashRange = 0; hashRange < pref.hashRangeCount; hashRange++) {
-            groupRowBits[hashRange] = (getHashRangeGroup(pref, hashRange) == group) ? rowBits[hashRange] : 0;
+            groupRowBits[hashRange] = (getNodeGroup(pref.hashRangeNodeOffsets, pref.hashRangeGroups, hashRange) == group) ? rowBits[hashRange] : 0;
             size_t rowSize = (groupRowBits[hashRange] + CHAR_BIT - 1) / CHAR_BIT;
             if (hashRange < pref.hashRangeNodeOffsets[MMseqsNode::rank]) {
                 ownStart += rowSize;
@@ -2839,7 +2828,7 @@ static std::string answerHashRanges(const Parameters &par, const KmerExchange &e
             }
             std::vector<size_t> answerStarts(keySplitCount);
             for (size_t keySplit = 0; keySplit < keySplitCount; keySplit++) {
-                size_t group = getKeySplitGroup(pref, keySplit);
+                size_t group = getNodeGroup(pref.nodeKeySplitOffsets, pref.hashRangeGroups, keySplit);
                 answerStarts[keySplit] = flushEnds[group];
                 writers[group].flushOffsets.push_back(flushEnds[group]);
                 writers[group].flushChecksums.push_back(0);
@@ -2873,7 +2862,7 @@ static std::string answerHashRanges(const Parameters &par, const KmerExchange &e
                     memmove(keySplitAnswers + answerSize, answers + answerOffsets[keySplit * subPassHashRanges + i], size);
                     answerSize += size;
                 }
-                size_t group = getKeySplitGroup(pref, keySplit);
+                size_t group = getNodeGroup(pref.nodeKeySplitOffsets, pref.hashRangeGroups, keySplit);
                 PrefExchangeWriter &writer = writers[group];
                 writer.flushChecksums[flushStarts[group] + getKeySplitColumn(pref, group, keySplit)] = MMseqsNode::getRecordChecksum(keySplitAnswers, answerSize);
                 bool isOwn = keySplit >= ownFirst && keySplit < ownEnd;
@@ -2933,10 +2922,6 @@ static void closePartitions(const KeySplitPref &pref, PartitionWriter &writer, s
         writer.data.push_back('\0');
         writer.isOpen = false;
     }
-}
-
-static size_t getRepPartition(const KeySplitPref &pref, DBKeyType key) {
-    return std::upper_bound(pref.partitionFirstKeys.begin(), pref.partitionFirstKeys.end() - 1, key) - pref.partitionFirstKeys.begin() - 1;
 }
 
 // 96 bit pair: high * 2^64 + low
@@ -3167,7 +3152,7 @@ static size_t writeTaskPartitions(const KeySplitPref &pref, DBReader<DBKeyType> 
         while (repEnd < pairCount && getPairRep(pairs[repEnd], keys) == rep) {
             repEnd++;
         }
-        size_t partition = getRepPartition(pref, rep);
+        size_t partition = std::upper_bound(pref.partitionFirstKeys.begin(), pref.partitionFirstKeys.end() - 1, rep) - pref.partitionFirstKeys.begin() - 1;
         if (partition != countPartition) {
             if (repCount > 0) {
                 putPieceCounts(writer, countPartition, targetSplit, pieceSize, cost, repCount, repCounts);
@@ -3243,15 +3228,6 @@ static size_t closePrefFile(const std::string &indexName, FILE *dataFile, const 
     return dataSize + indexSize + 2 * sizeof(uint64_t);
 }
 
-static void appendPartitions(BatchWriter &batchWriter, FILE *dataFile, const std::string &dataName, const PartitionWriter &writer, std::vector<uint64_t> &indexData, size_t &dataSize) {
-    for (size_t i = 0; i < writer.indexData.size(); i += 2) {
-        indexData.push_back(writer.indexData[i]);
-        indexData.push_back(dataSize + writer.indexData[i + 1]);
-    }
-    batchWriter.write(fileno(dataFile), dataName.c_str(), writer.data.data(), writer.data.size(), dataSize);
-    dataSize += writer.data.size();
-}
-
 template <typename T, bool includeAdjacency, typename L, typename Pair>
 static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatrix *subMat, const KmerExchange &exchange, KeySplitPref &pref,
                                   const std::vector<std::vector<PrefExchangeFile> > &markGroups, const std::vector<std::vector<PrefExchangeFile> > &repGroups,
@@ -3296,7 +3272,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
     }
     AnswerGroupParts markParts(par.db2 + ".marks", MARK_FILES, markGroups);
     for (size_t order = 0; order < keySplitOrder.size(); order++) {
-        markParts.keySplitsLeft[getKeySplitGroup(pref, getKeySplitIndex(pref, keySplitOrder[order].second))] += keySplitOrder[order].first == KEY_SPLIT_EXTRACTED;
+        markParts.keySplitsLeft[getNodeGroup(pref.nodeKeySplitOffsets, pref.hashRangeGroups, getKeySplitIndex(pref, keySplitOrder[order].second))] += keySplitOrder[order].first == KEY_SPLIT_EXTRACTED;
     }
     std::vector<size_t> neededBits(pref.hashRangeCount);
     std::vector<BatchReader::ReadRequest> spillReads;
@@ -3436,10 +3412,6 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
         // write buffers, or one rep with every key as target
         size_t encodeMemory = std::max(TASKS_PER_THREAD * par.threads * KMER_FILE_BUFFER_SIZE, keyCount + keyCount / 128 + 1 + maxPairPrefSize);
         size_t encodePairLimit = TASKS_PER_THREAD * par.threads * KMER_FILE_BUFFER_SIZE / maxPairPrefSize;
-        // spare is freed before the pairs are encoded
-        auto getPairMemory = [&](size_t pairs) {
-            return pairs * sizeof(Pair) + std::max(pairs * sizeof(Pair), std::min(encodeMemory, pairs * maxPairPrefSize));
-        };
         auto getSplitPairLimit = [&](size_t memory) {
             size_t freeMemory = exchange.keySplitMemoryLimit - std::min(exchange.keySplitMemoryLimit, memory);
             size_t pairLimit = std::max(freeMemory / (sizeof(Pair) + std::max(sizeof(Pair), maxPairPrefSize)),
@@ -3462,7 +3434,9 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
             size_t nextSize = readKeySplitAnswerOffsets(pref, repParts, removal, nextOwnKeySplit, nextOffsets, nextChecksums);
             size_t repSplitLimit = getSplitPairLimit(usedMemory);
             size_t readAheadLimit = getSplitPairLimit(usedMemory + nextSize);
-            isNextRepRead = usedMemory + nextSize + getPairMemory(2 * readAheadLimit) <= exchange.keySplitMemoryLimit
+            // spare is freed before the pairs are encoded
+            size_t readAheadPairs = 2 * readAheadLimit;
+            isNextRepRead = usedMemory + nextSize + readAheadPairs * sizeof(Pair) + std::max(readAheadPairs * sizeof(Pair), std::min(encodeMemory, readAheadPairs * maxPairPrefSize)) <= exchange.keySplitMemoryLimit
                             && (pairBound + readAheadLimit - 1) / readAheadLimit == (pairBound + repSplitLimit - 1) / repSplitLimit;
         }
         if (isNextRepRead) {
@@ -3476,10 +3450,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
         Util::checkAllocation(pairs, "Can not allocate pairs memory in writeKeySplitPrefs");
         Pair *spare = NULL;
         const Pair sentinel = getPairSentinel<Pair>();
-        PartitionWriter keySplitWriter;
-        keySplitWriter.nextPartition = 0;
-        keySplitWriter.isOpen = false;
-        keySplitWriter.prevRep = 0;
+        PartitionWriter keySplitWriter = {};
         size_t countColumns = 0;
         for (DBKeyType repBegin = keySplitRepBegin; repBegin < keySplitRepEnd; repSplitCount++) {
             // collect the pairs of a rep split
@@ -3810,11 +3781,14 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
         for (; countColumns <= partitionCount; countColumns++) {
             countWriter.addColumn(countWriter.size, countColumns == 0);
         }
-        keySplitWriter.data.clear();
-        keySplitWriter.indexData.clear();
         closePendingPrefFile();
         closePartitions(pref, keySplitWriter, partitionCount);
-        appendPartitions(batchWriter, dataFile, dataName, keySplitWriter, indexData, dataSize);
+        for (size_t i = 0; i < keySplitWriter.indexData.size(); i += 2) {
+            indexData.push_back(keySplitWriter.indexData[i]);
+            indexData.push_back(dataSize + keySplitWriter.indexData[i + 1]);
+        }
+        batchWriter.write(fileno(dataFile), dataName.c_str(), keySplitWriter.data.data(), keySplitWriter.data.size(), dataSize);
+        dataSize += keySplitWriter.data.size();
         pref.neededSize -= (keySplitOrder[order].first == KEY_SPLIT_IN_MEMORY) ? needed.rowOffsets.back() : 0;
         Util::releasePages(needed.data, needed.dataSize);
         delete[] needed.data;

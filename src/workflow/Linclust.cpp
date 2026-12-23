@@ -90,8 +90,9 @@ int linclust(int argc, const char **argv, const Command& command) {
     par.parseParameters(argc, argv, command, false, 0, 0);
     const int dbType = FileUtil::parseDbType(par.db1.c_str());
     const bool isNucleotide = Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES);
+    const bool isLinclust2 = par.linclustVersion == Parameters::LINCLUST_VERSION2;
     // linclust2 aligns amino acids on the best ungapped diagonal
-    if (isNucleotide == false && par.linclustVersion == Parameters::LINCLUST_VERSION2 && par.PARAM_DIAGONAL_MODE.wasSet == false) {
+    if (isNucleotide == false && isLinclust2 && par.PARAM_DIAGONAL_MODE.wasSet == false) {
         par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
     }
     std::string tmpDir = par.db3;
@@ -104,17 +105,17 @@ int linclust(int argc, const char **argv, const Command& command) {
     par.filenames.push_back(tmpDir);
 
     if (par.PARAM_CLUST_HASH.wasSet == false) {
-        par.clustHash = (par.linclustVersion == Parameters::LINCLUST_VERSION2);
+        par.clustHash = isLinclust2;
     }
 
     // Optionally switch to profile-consensus representatives after clustering.
     // This reuses the representative-to-member alignments, so force their creation.
     const bool writeAlnFiles = par.PARAM_INCLUDE_ALIGN_FILES.wasSet;
-    if (par.switchConsensusRep && (par.linclustVersion != Parameters::LINCLUST_VERSION2 || isNucleotide)) {
+    if (par.switchConsensusRep && (isLinclust2 == false || isNucleotide)) {
         Debug(Debug::WARNING) << "--switch-consensus-rep requires --linclust-version 2 on amino acid databases; ignoring.\n";
         par.switchConsensusRep = false;
     }
-    if (par.alignerMode != Parameters::ALIGNER_MODE_FARRAR && par.linclustVersion == Parameters::LINCLUST_VERSION2) {
+    if (par.alignerMode != Parameters::ALIGNER_MODE_FARRAR && isLinclust2) {
         Debug(Debug::WARNING) << "--aligner-mode applies to align, --linclust-version 2 uses --align2clust-aligner-mode; ignoring.\n";
     }
     if (par.switchConsensusRep) {
@@ -158,15 +159,13 @@ int linclust(int argc, const char **argv, const Command& command) {
         Debug(Debug::INFO) << "Set cluster mode " << cluMode << ".\n";
     }
 
-    const bool isLinclust2 = par.linclustVersion == Parameters::LINCLUST_VERSION2;
-    const bool isLowSeqIdLinclust2 = isLinclust2 && par.seqIdThr <= 0.5f;
     if (includeCountTableSet == false) {
         if (nonSymetric) {
             par.includeCountTable = false;
             par.countTableIteration = 0;
         } else {
             par.includeCountTable = true;
-            par.countTableIteration = isLowSeqIdLinclust2 ? 3 : Parameters::CLUST_LINEAR_DEFAULT_NUM_COUNT_TABLE;
+            par.countTableIteration = (isLinclust2 && par.seqIdThr <= 0.5f) ? 3 : Parameters::CLUST_LINEAR_DEFAULT_NUM_COUNT_TABLE;
         }
     }
 
@@ -255,9 +254,6 @@ int linclust(int argc, const char **argv, const Command& command) {
         par.kmerSize = kmerSize;
         bool prevspacedKmer = par.spacedKmer;
         bool prevmaskMode = par.maskMode;
-        MultiParam<NuclAA<float> > prevKmersPerSequenceScale = par.kmersPerSequenceScale;
-        int prevKmerScoreMode = par.kmerScoreMode;
-        int prevSeedMemberPerRep = par.seedMemberPerRep;
         par.spacedKmer = false;
         par.maskMode = false;
         cmd.addVariable("KMERMATCHER_PAR", par.createParameterString(par.kmermatcher).c_str());
@@ -276,14 +272,10 @@ int linclust(int argc, const char **argv, const Command& command) {
 
         par.spacedKmer = prevspacedKmer;
         par.maskMode = prevmaskMode;
-        par.kmersPerSequenceScale = prevKmersPerSequenceScale;
-        par.kmerScoreMode = prevKmerScoreMode;
-        par.seedMemberPerRep = prevSeedMemberPerRep;
-        par.alphabetSize = alphabetSize;
     }
     float prevSeqId = par.seqIdThr;
     // # 0. clust hash
-    setLinclustClusthashParameters(par, par.linclustVersion == 2);
+    setLinclustClusthashParameters(par, isLinclust2);
     cmd.addVariable("CLUSTHASH", par.clustHash ? "TRUE" : NULL);
     cmd.addVariable("CLUSTHASH_PAR", par.createParameterString(par.clusthash).c_str());
     cmd.addVariable("CLUSTHASHFAST_PAR", par.createParameterString(par.clusthashfast).c_str());

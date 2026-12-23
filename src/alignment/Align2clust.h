@@ -73,7 +73,6 @@ struct AlignmentScoring {
 struct SwipeBatch {
     SwipeAligner aligner;
     EvalueComputation &evaluer;
-    bool isQueryInitialized;
     std::vector<unsigned char> sequences;
     std::vector<size_t> offsets;
     std::vector<const unsigned char *> targets;
@@ -89,11 +88,7 @@ struct SwipeBatch {
 
     SwipeBatch(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen)
         : aligner(scoring.subMat, &scoring.biasTable, maxSeqLen, par.compBiasCorrection && scoring.isNucleotide == false, scoring.alignerGapOpen, scoring.gapExtend),
-          evaluer(scoring.evaluer), isQueryInitialized(false) {}
-
-    void startRep() {
-        isQueryInitialized = false;
-    }
+          evaluer(scoring.evaluer) {}
 
     void clear() {
         gapped.clear();
@@ -122,24 +117,6 @@ struct SwipeBatch {
         offsets.push_back(sequences.size());
         sequences.insert(sequences.end(), sequence.numSequence, sequence.numSequence + sequence.L);
         lengths.push_back(sequence.L);
-    }
-
-    // start in 16 bit, most members saturate 8 bit
-    void select(size_t count) {
-        targets.resize(count);
-        diagonals.resize(count);
-        aligns.resize(count);
-        for (size_t i = 0; i < count; i++) {
-            targets[i] = sequences.data() + offsets[entries[i]];
-            aligns[i].word = 1;
-        }
-    }
-
-    void setQuery(Sequence &query) {
-        if (isQueryInitialized == false) {
-            aligner.initQuery(&query);
-            isQueryInitialized = true;
-        }
     }
 };
 
@@ -272,17 +249,16 @@ struct SwipeSeed {
 struct NucleotideAligners {
     Sequence reverseQuery;
     BlockAligner reverseBlockAligner;
-    int strandCount;
     bool isReverseQueryMapped;
     bool reverseBlockAlignerInitialized;
     std::string reverseQuerySeqBuffer;
 
-    NucleotideAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen, int strandCount)
+    NucleotideAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen)
         : reverseQuery(maxSeqLen, Parameters::DBTYPE_NUCLEOTIDES, scoring.subMat, 0, false, par.compBiasCorrection),
           reverseBlockAligner(Parameters::DBTYPE_NUCLEOTIDES, scoring.subMat, &scoring.fastMatrix, &scoring.biasTable,
                               &scoring.evaluer, par.compBiasCorrection, -scoring.alignerGapOpen, -scoring.gapExtend,
                               scoring.memoryLimit, scoring.threads),
-          strandCount(strandCount), isReverseQueryMapped(false), reverseBlockAlignerInitialized(false) {}
+          isReverseQueryMapped(false), reverseBlockAlignerInitialized(false) {}
 
     void startRep(bool isSameRep = false) {
         isReverseQueryMapped = isReverseQueryMapped && isSameRep;
@@ -425,13 +401,6 @@ bool alignNextMembers(const Parameters &par, BlockAligner &blockAligner, Matcher
 void alignClusterMembers(const Parameters &par, BlockAligner &blockAligner, Matcher &matcher, bool &matcherInitialized, Sequence &query, Sequence &element,
                          DBReader<DBKeyType> *cluSeqDbr, unsigned int swMode, unsigned int threadIdx, bool withRecords,
                          MemberChecks &memberChecks);
-bool alignTarget(const Parameters &par, BlockAligner &blockAligner, bool &blockAlignerInitialized, Sequence &query, Sequence &target,
-                 const AlignmentScoring &scoring, int &diagonal, const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result,
-                 SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds = NULL, bool isExactDiagonal = false,
-                 const BlockAligner::UngappedAln_res *ungappedResult = NULL);
-bool alignReverseTarget(const Parameters &par, NucleotideAligners &nucleotideAligners, Sequence &query, Sequence &target, const AlignmentScoring &scoring, int &diagonal,
-                        const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result, SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds,
-                        bool isExactDiagonal = false);
 bool alignTargetStrands(const Parameters &par, BlockAligner &blockAligner, bool &blockAlignerInitialized, NucleotideAligners *nucleotideAligners, Sequence &query, Sequence &target,
                         const AlignmentScoring &scoring, int &diagonal, bool alignForward, bool alignReverse, const ClusterAssignment *assignedCluster, size_t targetId,
                         Matcher::result_t *result, SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds, bool isExactDiagonal = false,
@@ -444,13 +413,16 @@ void alignTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const 
                        std::vector<Matcher::result_t> *results = NULL) {
     int32_t xDrop = swipeTargets.xDrop;
     int bandSide = swipeTargets.bandSide;
+    swipeTargets.targets.resize(swipeTargets.targetKeys.size());
+    swipeTargets.targetSequences.resize(swipeTargets.targetKeys.size());
     size_t count = 0;
     for (size_t i = 0; i < swipeTargets.targetKeys.size(); i++) {
         if (isAssigned(swipeTargets.repKeys[swipeTargets.queryIds[i]]) || isAssigned(swipeTargets.targetKeys[i])) {
             continue;
         }
         swipeTargets.queryIds[count] = swipeTargets.queryIds[i];
-        swipeTargets.offsets[count] = swipeTargets.offsets[i];
+        swipeTargets.targets[count] = swipeTargets.sequences.data() + swipeTargets.offsets[i];
+        swipeTargets.targetSequences[count] = swipeTargets.seqData.data() + swipeTargets.offsets[i];
         swipeTargets.lengths[count] = swipeTargets.lengths[i];
         swipeTargets.seedQueries[count] = swipeTargets.seedQueries[i];
         swipeTargets.seedTargets[count] = swipeTargets.seedTargets[i];
@@ -460,15 +432,9 @@ void alignTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const 
     if (count == 0) {
         return;
     }
-    swipeTargets.targets.resize(count);
-    swipeTargets.targetSequences.resize(count);
     swipeTargets.aligns.resize(count);
     swipeTargets.backtraceData.clear();
     swipeTargets.backtraces.resize(count);
-    for (size_t i = 0; i < count; i++) {
-        swipeTargets.targets[i] = swipeTargets.sequences.data() + swipeTargets.offsets[i];
-        swipeTargets.targetSequences[i] = swipeTargets.seqData.data() + swipeTargets.offsets[i];
-    }
     swipeTargets.extender.extendBanded(count, swipeTargets.queryIds.data(), swipeTargets.targets.data(), swipeTargets.lengths.data(), swipeTargets.seedQueries.data(), swipeTargets.seedTargets.data(), false, xDrop,
                                bandSide, swipeTargets.aligns.data(), swipeTargets.backtraceData, swipeTargets.backtraces.data());
     // keep the targets whose forward extension covers enough
@@ -501,7 +467,7 @@ void alignTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const 
             ClusterPair pair = { swipeTargets.repKeys[swipeTargets.queryIds[i]], swipeTargets.targetKeys[i] };
             pairs.push_back(pair);
             if (results != NULL) {
-                // as alignReverseTarget
+                // as alignTargetStrands
                 if (swipeTargets.repIsReverse[swipeTargets.queryIds[i]]) {
                     std::swap(result.dbStartPos, result.dbEndPos);
                 }
@@ -583,7 +549,6 @@ void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, M
             if (memberChecks.nucleotideAligners != NULL) {
                 memberChecks.nucleotideAligners->startRep();
             }
-            swipeMembers.startRep();
             matcherInitialized = false;
             alignMembersSwipe(par, matcher, matcherInitialized, memberChecks, query, element, cluSeqDbr, swMode, threadIdx, withRecords);
         }

@@ -22,8 +22,6 @@ static const int DIAG_BYTE_SATURATED = 127 + DIAG_MIN_SCORE * DIAG_MAX_STEP;
 static const int DIAG_WORD_SATURATED = 32767 + DIAG_MIN_SCORE * DIAG_MAX_STEP;
 // ungappedAlignTargets: one target per 16 bit lane, up to two vectors at once
 static const int UNGAPPED_VECTOR_LANES = VECSIZE_INT * 2;
-// ungappedAlignDiagonal: 64 * 128 int8 scores fit a 16 bit sum
-static const int UNGAPPED_CHUNK_MAX = 64;
 
 BlockAligner::BlockAligner(
     int dbtype,
@@ -609,7 +607,6 @@ static void ungappedAlignLanes(const int16_t* scores, int length, int16_t* maxSc
 }
 
 struct UngappedLane {
-    size_t id;
     int diagonal;
     int queryStart;
     int targetStart;
@@ -619,11 +616,9 @@ struct UngappedLane {
 void BlockAligner::ungappedAlignTargets(Sequence** targets, const int* diagonals, size_t count, UngappedAln_res* results, bool isExactDiagonal) {
     computeQueryCompBias();
     UngappedLane lanes[UNGAPPED_LANES];
-    size_t laneCount = 0;
     int length = 0;
     for (size_t i = 0; i < count; i++) {
-        UngappedLane &lane = lanes[laneCount++];
-        lane.id = i;
+        UngappedLane &lane = lanes[i];
         lane.diagonal = static_cast<unsigned short>(diagonals[i]);
         lane.diagonal -= (lane.diagonal < queryLength) ? 0 : 65536;
         lane.queryStart = std::max(lane.diagonal, 0);
@@ -631,20 +626,20 @@ void BlockAligner::ungappedAlignTargets(Sequence** targets, const int* diagonals
         lane.length = std::max(0, std::min(queryLength - lane.queryStart, targets[i]->L - lane.targetStart));
         length = std::max(length, lane.length);
     }
-    if (laneCount == 0) {
+    if (count == 0) {
         return;
     }
-    int vectorCount = (laneCount > static_cast<size_t>(UNGAPPED_VECTOR_LANES)) ? 2 : 1;
+    int vectorCount = (count > static_cast<size_t>(UNGAPPED_VECTOR_LANES)) ? 2 : 1;
     size_t stride = vectorCount * UNGAPPED_VECTOR_LANES;
     if (laneScores.size() < length * stride) {
         laneScores.resize(length * stride);
     }
     // SHRT_MIN resets a lane past its end, its maximum stays
     std::fill(laneScores.begin(), laneScores.begin() + length * stride, SHRT_MIN);
-    for (size_t k = 0; k < laneCount; k++) {
+    for (size_t k = 0; k < count; k++) {
         const UngappedLane &lane = lanes[k];
         const char* laneQuery = querySeq + lane.queryStart;
-        const char* laneTarget = targets[lane.id]->getSeqData() + lane.targetStart;
+        const char* laneTarget = targets[k]->getSeqData() + lane.targetStart;
         const int16_t* laneBias = queryCompBias + lane.queryStart;
         for (int j = 0; j < lane.length; j++) {
             laneScores[j * stride + k] = fastMatrix->matrix[static_cast<unsigned char>(laneQuery[j])][static_cast<unsigned char>(laneTarget[j])] + laneBias[j];
@@ -656,10 +651,10 @@ void BlockAligner::ungappedAlignTargets(Sequence** targets, const int* diagonals
     } else {
         ungappedAlignLanes<1>(laneScores.data(), length, maxScores, startPositions, endPositions);
     }
-    for (size_t k = 0; k < laneCount; k++) {
+    for (size_t k = 0; k < count; k++) {
         const UngappedLane &lane = lanes[k];
         if (maxScores[k] == SHRT_MAX) {
-            results[lane.id] = ungappedAlign(targets[lane.id], diagonals[lane.id], isExactDiagonal);
+            results[k] = ungappedAlign(targets[k], diagonals[k], isExactDiagonal);
             continue;
         }
         DistanceCalculator::LocalAlignment alignment;
@@ -669,7 +664,7 @@ void BlockAligner::ungappedAlignTargets(Sequence** targets, const int* diagonals
             alignment.distToDiagonal = std::abs(lane.diagonal);
             alignment.diagonal = lane.diagonal;
         }
-        results[lane.id] = getUngappedAlnRes(targets[lane.id], alignment);
+        results[k] = getUngappedAlnRes(targets[k], alignment);
     }
 }
 
@@ -719,7 +714,8 @@ DistanceCalculator::LocalAlignment BlockAligner::ungappedAlignDiagonal(Sequence*
         UngappedDiagonalChunk maxChunk;
         UngappedDiagonalChunk maxResetChunk;
         while (length - pos >= UNGAPPED_LANES * 16) {
-            const int chunk = std::min(UNGAPPED_CHUNK_MAX, (length - pos) / UNGAPPED_LANES) / 16 * 16;
+            // 64 * 128 int8 scores fit a 16 bit sum
+            const int chunk = std::min(64, (length - pos) / UNGAPPED_LANES) / 16 * 16;
             simd_int vScore[2], vMaxScore[2], vSum[2], vMaxSum[2];
             for (int c = 0; c < 2; c++) {
                 vScore[c] = vMaxScore[c] = vSum[c] = vZero;

@@ -152,7 +152,6 @@ int result2flat(int argc, const char **argv, const Command &command) {
                         while (*data != '\0') {
                             // dbKeyBuffer can contain sequence
                             Util::getWordsOfLine(data, words, 2);
-                            //Util::parseKey(data, dbKeyBuffer);
                             char *target_header_data = NULL;
                             size_t keyLen = 0;
                             for(size_t  i = 0; i < DbValidator::resultDb.size(); i++){
@@ -185,7 +184,6 @@ int result2flat(int argc, const char **argv, const Command &command) {
                                 }
                             }
 
-//                        std::cout << dataStr << std::endl;
                             buffer.append(dataStr);
                             dataStr.clear();
                             data = Util::skipLine(data);

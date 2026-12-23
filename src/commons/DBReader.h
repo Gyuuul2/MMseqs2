@@ -457,8 +457,7 @@ public:
 
     bool readIndex(char *data, size_t indexDataSize, Index *index, size_t & dataSize);
 
-    // USE_LAZY_INDEX
-    void loadIndex();
+    void loadIndex(char *indexDataChar = NULL, size_t indexDataSize = 0);
     void loadIndex(int fd, const std::string &fileName, size_t first, size_t end);
     char *mapIndexData(MemoryMapped &indexData);
     // the lines that end in [begin, end) of the index data
@@ -759,8 +758,6 @@ private:
         size_t indexOffset;
         size_t bufferOffset;
     };
-    // reading over a smaller gap is cheaper than another read
-    static const size_t MARKED_READ_GAP = 32 * 1024;
     uint64_t *entryMarks;
     LoadedEntries *loadedEntries;
     int markedIndexFd;

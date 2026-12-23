@@ -975,14 +975,12 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     dbType = Util::fast_atoi<int>(planPos);
     planPos = Util::skipLine(planPos);
     std::vector<InputSplit> nodeInputSplits;
-    size_t currPos = planPos - planText.c_str();
     const char *cols[3];
-    while (currPos < planText.size()) {
+    while (*planPos != '\0') {
         Util::getWordsOfLine(planPos, cols, 3);
         InputSplit inputSplit = {Util::fast_atoi<size_t>(cols[0]), Util::fast_atoi<size_t>(cols[1]), Util::fast_atoi<size_t>(cols[2])};
         nodeInputSplits.push_back(inputSplit);
         planPos = Util::skipLine(planPos);
-        currPos = planPos - planText.c_str();
     }
     FileUtil::removeSharedFile(planFile);
 
@@ -1765,8 +1763,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         MMseqsNode::addPhaseSeconds(phaseValues, "compressing headers", compressSeconds);
     }
     MMseqsNode::addPhaseSeconds(phaseValues, "writing sequences", timer.getTimediff() - compressSeconds - waitSeconds);
-    std::vector<std::string> exchanges;
-    exchanges.push_back(exchange);
+    std::vector<std::string> exchanges = {exchange};
     if (isSpooled) {
         exchanges.push_back(edges);
     }
@@ -1780,8 +1777,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
             sourceData += SSTR(i) + "\t" + FileUtil::baseName(filenames[i]) + "\n";
         }
         FileUtil::publishFile(dataFile + ".source", sourceData);
-        int headerDbType = DBReader<DBKeyType>::setExtendedDbtype(Parameters::DBTYPE_GENERIC_DB, Parameters::DBTYPE_EXTENDED_LINFINITY);
-        DBWriter::writeDbtypeFile((dataFile + "_h").c_str(), headerDbType, par.compressHeaders);
+        DBWriter::writeDbtypeFile((dataFile + "_h").c_str(), DBReader<DBKeyType>::setExtendedDbtype(Parameters::DBTYPE_GENERIC_DB, Parameters::DBTYPE_EXTENDED_LINFINITY), par.compressHeaders);
         dbType = DBReader<DBKeyType>::setExtendedDbtype(dbType, Parameters::DBTYPE_EXTENDED_LINFINITY);
         DBWriter::writeDbtypeFile(dataFile.c_str(), dbType, false);
         Debug(Debug::INFO) << "Database type: " << Parameters::getDbTypeName(dbType) << "\n";

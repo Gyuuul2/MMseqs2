@@ -1584,7 +1584,6 @@ static void writeKmerMatcherResultWithoutDiagonal(DBWriter &dbw, const KmerPosit
                     topScore++;
                 }
                 h.seqId = targetId;
-                h.diagonal = 0;
                 appendStrandHits(prefResultsOutString, h, topScore, (TYPE == Parameters::DBTYPE_NUCLEOTIDES) ? strandMask : FORWARD_STRAND);
             }
             repSequence[repSeqId] = true;
@@ -1837,23 +1836,16 @@ static void mergeKmerSplitFiles(Parameters &par, DBReader<DBKeyType> &seqDbr, DB
 }
 
 static void writeSingletonEntries(DBReader<DBKeyType> &seqDbr, DBWriter &dbw, std::vector<char> &repSequence) {
-#pragma omp parallel num_threads(1)
-    {
-        unsigned int thread_idx = 0;
-#ifdef OPENMP
-        thread_idx = static_cast<unsigned int>(omp_get_thread_num());
-#endif
-        for (size_t id = 0; id < seqDbr.getSize(); id++) {
-            char buffer[100];
-            DBKeyType dbKey = seqDbr.getDbKey(id);
-            if (repSequence[dbKey] == false) {
-                hit_t h;
-                h.prefScore = 0;
-                h.diagonal = 0;
-                h.seqId = dbKey;
-                int len = QueryMatcher::prefilterHitToBuffer(buffer, h);
-                dbw.writeData(buffer, len, dbKey, thread_idx);
-            }
+    char buffer[100];
+    for (size_t id = 0; id < seqDbr.getSize(); id++) {
+        DBKeyType dbKey = seqDbr.getDbKey(id);
+        if (repSequence[dbKey] == false) {
+            hit_t h;
+            h.prefScore = 0;
+            h.diagonal = 0;
+            h.seqId = dbKey;
+            int len = QueryMatcher::prefilterHitToBuffer(buffer, h);
+            dbw.writeData(buffer, len, dbKey, 0);
         }
     }
 }

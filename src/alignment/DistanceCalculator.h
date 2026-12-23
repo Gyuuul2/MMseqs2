@@ -92,12 +92,11 @@ public:
     template<typename T>
     static LocalAlignment computeUngappedAlignment(const T *querySeq, unsigned int querySeqLen,
                                                    const T *dbSeq, unsigned int dbSeqLen,
-                                                   const unsigned short diagonal, const char **subMat, int alnMode,
-                                                   const int16_t *queryBias = NULL){
+                                                   const unsigned short diagonal, const char **subMat, int alnMode){
         LocalAlignment max;
         for(unsigned int devisions = 1; devisions <= 1 + dbSeqLen / 32768; devisions++) {
             int realDiagonal = (-devisions * 65536  + diagonal);
-            LocalAlignment tmp = ungappedAlignmentByDiagonal(querySeq, querySeqLen, dbSeq, dbSeqLen, realDiagonal, subMat, alnMode, queryBias);
+            LocalAlignment tmp = ungappedAlignmentByDiagonal(querySeq, querySeqLen, dbSeq, dbSeqLen, realDiagonal, subMat, alnMode);
             if(tmp.score > max.score){
                 max = tmp;
             }

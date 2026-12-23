@@ -14,18 +14,44 @@
 template <typename T>
 struct SwipeLanes;
 
-// unsigned and biased by byteBias, as SSW sw_sse2_byte
+// unsigned and biased by byteBias, as SSW sw_sse2_byte, band columns compare signed after adding COLUMN_BIAS
 template <>
 struct SwipeLanes<uint8_t> {
     static const int COUNT = VECSIZE_INT * 4;
     static const int MAX = UINT8_MAX;
+    static const int COLUMN_BIAS = 128;
     static inline simd_int set(int x) { return simdi8_set(static_cast<char>(x)); }
     static inline simd_int addScore(simd_int a, simd_int b, simd_int bias) { return simdui8_subs(simdui8_adds(a, b), bias); }
+#if defined(AVX2)
+    static inline simd_int add(simd_int a, simd_int b) { return _mm256_add_epi8(a, b); }
+    static inline simd_int sub(simd_int a, simd_int b) { return _mm256_sub_epi8(a, b); }
+#else
+    static inline simd_int add(simd_int a, simd_int b) { return _mm_add_epi8(a, b); }
+    static inline simd_int sub(simd_int a, simd_int b) { return _mm_sub_epi8(a, b); }
+#endif
+    static inline simd_int adds(simd_int a, simd_int b) { return simdui8_adds(a, b); }
     static inline simd_int subs(simd_int a, simd_int b) { return simdui8_subs(a, b); }
     static inline simd_int max(simd_int a, simd_int b) { return simdui8_max(a, b); }
     static inline simd_int gt(simd_int a, simd_int b) { return simdi8_gt(simdi_xor(a, simdi8_set(-128)), simdi_xor(b, simdi8_set(-128))); }
     static inline simd_int eq(simd_int a, simd_int b) { return simdi8_eq(a, b); }
-    static inline simd_int addBias(simd_int a, simd_int b) { return simdui8_adds(a, b); }
+    static inline simd_int columnGt(simd_int a, simd_int b) { return simdi8_gt(a, b); }
+    // x where h is above d, 0 elsewhere
+    static inline simd_int keepAbove(simd_int x, simd_int h, simd_int d) {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE) && !defined(AVX2)
+        return vreinterpretq_s64_u8(vandq_u8(vcgtq_u8(vreinterpretq_u8_s64(h), vreinterpretq_u8_s64(d)), vreinterpretq_u8_s64(x)));
+#else
+        return simdi_andnot(simdi8_eq(simdui8_max(h, d), d), x);
+#endif
+    }
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE) && !defined(AVX2)
+    // codes << 4 with the low 4 bits of code
+    static inline simd_int insertCode(simd_int codes, simd_int code) {
+        return vreinterpretq_s64_u8(vsliq_n_u8(vreinterpretq_u8_s64(code), vreinterpretq_u8_s64(codes), 4));
+    }
+    static inline simd_int shiftCodes(simd_int codes) { return vreinterpretq_s64_u8(vshlq_n_u8(vreinterpretq_u8_s64(codes), 4)); }
+#else
+    static inline simd_int shiftCodes(simd_int codes) { return simdi16_slli(codes, 4); }
+#endif
 };
 
 template <>
@@ -38,7 +64,7 @@ struct SwipeLanes<int16_t> {
     static inline simd_int max(simd_int a, simd_int b) { return simdi16_max(a, b); }
     static inline simd_int gt(simd_int a, simd_int b) { return simdi16_gt(a, b); }
     static inline simd_int eq(simd_int a, simd_int b) { return simdi16_eq(a, b); }
-    static inline simd_int addBias(simd_int a, simd_int b) { return simdi16_add(a, b); }
+    static inline simd_int adds(simd_int a, simd_int b) { return simdi16_add(a, b); }
 };
 
 static const int SWIPE_MAX_LANES = VECSIZE_INT * 4;
@@ -203,9 +229,7 @@ SwipeAligner::~SwipeAligner() {
     free(hColumn);
     free(eColumn);
     free(columnScores);
-    free(ring);
-    free(band);
-    free(trace);
+    release();
 }
 
 void SwipeAligner::release() {
@@ -392,7 +416,7 @@ void SwipeAligner::alignFull(const std::vector<size_t> &jobs, const unsigned cha
             simd_int vHd = vZero;
             simd_int vF = vZero;
             for (int i = 0; i < Lq; i++) {
-                simd_int s = V::addBias(W[rowLetters[i]], rowBias[i]);
+                simd_int s = V::adds(W[rowLetters[i]], rowBias[i]);
                 simd_int e = eColumn[i];
                 // next F from H before F
                 simd_int hp = V::max(V::addScore(vHd, s, vBias), e);
@@ -586,7 +610,7 @@ void SwipeAligner::alignBand(const BandJob *jobs, size_t jobCount, const unsigne
         simd_int codes = vZero;
         for (int k = 0; k < width; k++) {
             int ringIndex = (r + k) & ringMask;
-            simd_int s = V::addBias(computeLaneScores(tLo, tHi, ringLo[ringIndex], ringHi[ringIndex]), rb);
+            simd_int s = V::adds(computeLaneScores(tLo, tHi, ringLo[ringIndex], ringHi[ringIndex]), rb);
             simd_int diag = V::addScore(hRow[k], s, vBias);
             // E from H before E of the left cell
             simd_int eo = V::subs(vHl, vGapOpen);
@@ -791,50 +815,8 @@ static inline simd_int laneSelect(simd_int mask, simd_int a, simd_int b) {
 #endif
 }
 
-// band columns compare signed after adding COLUMN_BIAS
-template <typename T>
-struct ExtendLanes;
-
 template <>
-struct ExtendLanes<uint8_t> {
-    static const int COUNT = VECSIZE_INT * 4;
-    static const int MAX = UINT8_MAX;
-    static const int COLUMN_BIAS = 128;
-    static inline simd_int set(int x) { return simdi8_set(static_cast<char>(x)); }
-#if defined(AVX2)
-    static inline simd_int add(simd_int a, simd_int b) { return _mm256_add_epi8(a, b); }
-    static inline simd_int sub(simd_int a, simd_int b) { return _mm256_sub_epi8(a, b); }
-#else
-    static inline simd_int add(simd_int a, simd_int b) { return _mm_add_epi8(a, b); }
-    static inline simd_int sub(simd_int a, simd_int b) { return _mm_sub_epi8(a, b); }
-#endif
-    static inline simd_int adds(simd_int a, simd_int b) { return simdui8_adds(a, b); }
-    static inline simd_int subs(simd_int a, simd_int b) { return simdui8_subs(a, b); }
-    static inline simd_int max(simd_int a, simd_int b) { return simdui8_max(a, b); }
-    static inline simd_int eq(simd_int a, simd_int b) { return simdi8_eq(a, b); }
-    static inline simd_int gt(simd_int a, simd_int b) { return SwipeLanes<uint8_t>::gt(a, b); }
-    static inline simd_int columnGt(simd_int a, simd_int b) { return simdi8_gt(a, b); }
-    // x where h is above d, 0 elsewhere
-    static inline simd_int keepAbove(simd_int x, simd_int h, simd_int d) {
-#if defined(SIMDE_ARM_NEON_A64V8_NATIVE) && !defined(AVX2)
-        return vreinterpretq_s64_u8(vandq_u8(vcgtq_u8(vreinterpretq_u8_s64(h), vreinterpretq_u8_s64(d)), vreinterpretq_u8_s64(x)));
-#else
-        return simdi_andnot(simdi8_eq(simdui8_max(h, d), d), x);
-#endif
-    }
-#if defined(SIMDE_ARM_NEON_A64V8_NATIVE) && !defined(AVX2)
-    // codes << 4 with the low 4 bits of code
-    static inline simd_int insertCode(simd_int codes, simd_int code) {
-        return vreinterpretq_s64_u8(vsliq_n_u8(vreinterpretq_u8_s64(code), vreinterpretq_u8_s64(codes), 4));
-    }
-    static inline simd_int shiftCodes(simd_int codes) { return vreinterpretq_s64_u8(vshlq_n_u8(vreinterpretq_u8_s64(codes), 4)); }
-#else
-    static inline simd_int shiftCodes(simd_int codes) { return simdi16_slli(codes, 4); }
-#endif
-};
-
-template <>
-struct ExtendLanes<uint16_t> {
+struct SwipeLanes<uint16_t> {
     static const int COUNT = VECSIZE_INT * 2;
     static const int MAX = UINT16_MAX;
     static const int COLUMN_BIAS = 0;
@@ -862,7 +844,7 @@ struct ExtendLanes<uint16_t> {
 // codes << 4 | code: H from E 1, from F 2, E opens 4, F opens 8
 template <typename T>
 static inline simd_int addTraceCode(simd_int codes, simd_int fromE, simd_int fromF, simd_int openE, simd_int openF, bool first) {
-    typedef ExtendLanes<T> V;
+    typedef SwipeLanes<T> V;
 #if defined(SIMDE_ARM_NEON_A64V8_NATIVE) && !defined(AVX2)
     simd_int code = laneSelect(V::set(1), fromE, fromF);
     code = laneSelect(V::set(3), code, openE);
@@ -950,7 +932,7 @@ static inline void laneCellScores(const unsigned char *const *letters, const int
 
 template <>
 inline void laneCellScores<uint16_t>(const unsigned char *const *letters, const int8_t *const *rows, const uint16_t *adds, int kb, bool hasHighLetters, simd_int *scores) {
-    int lanes = ExtendLanes<uint16_t>::COUNT;
+    int lanes = SwipeLanes<uint16_t>::COUNT;
     for (int l = 0; l < lanes; l++) {
 #if defined(SIMDE_ARM_NEON_A64V8_NATIVE) && !defined(AVX2)
         uint8x8_t index = vld1_u8(letters[l] + kb);
@@ -1019,7 +1001,7 @@ inline void laneCellScores<uint8_t>(const unsigned char *const *letters, const i
     transposeLanes16(scores);
     simd_int vAdds = simdi_loadu((const simd_int *) adds);
     for (int c = 0; c < 16; c++) {
-        scores[c] = ExtendLanes<uint8_t>::add(scores[c], vAdds);
+        scores[c] = SwipeLanes<uint8_t>::add(scores[c], vAdds);
     }
 #endif
 }
@@ -1032,8 +1014,8 @@ inline void laneCellScores<uint8_t>(const unsigned char *const *letters, const i
 
 SwipeExtender::SwipeExtender(BaseMatrix *subMat, int gapOpen, int gapExtend, int floorDistance, size_t memoryLimit, int threads)
     : gapOpen(gapOpen), gapExtend(gapExtend), floorDistance(floorDistance), matrixBias(0), memoryLimit(memoryLimit), threadMemory(memoryLimit / threads),
-      band(NULL), bandCapacity(0), trace(NULL), traceCapacity(0), laneTargets(ExtendLanes<uint8_t>::COUNT), laneTraces(ExtendLanes<uint8_t>::COUNT),
-      laneTraceStarts(ExtendLanes<uint8_t>::COUNT) {
+      band(NULL), bandCapacity(0), trace(NULL), traceCapacity(0), laneTargets(SwipeLanes<uint8_t>::COUNT), laneTraces(SwipeLanes<uint8_t>::COUNT),
+      laneTraceStarts(SwipeLanes<uint8_t>::COUNT) {
     int alphabetSize = subMat->alphabetSize;
     hasHighLetters = alphabetSize > 16;
     if (alphabetSize > 32) {
@@ -1051,8 +1033,7 @@ SwipeExtender::SwipeExtender(BaseMatrix *subMat, int gapOpen, int gapExtend, int
 
 SwipeExtender::~SwipeExtender() {
     delete[] scoreRows;
-    free(band);
-    free(trace);
+    release();
 }
 
 size_t SwipeExtender::addQuery(const Sequence *q, const int16_t *queryBias) {
@@ -1099,7 +1080,7 @@ void SwipeExtender::release() {
 template <typename T>
 void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool backward, int xDrop, const unsigned char *const *targets,
                                const int *targetLengths, s_align *aligns, std::string &backtraceData, Backtrace *backtraces) {
-    typedef ExtendLanes<T> V;
+    typedef SwipeLanes<T> V;
     int lanes = V::COUNT;
     int block = (sizeof(T) == 1) ? 16 : lanes;
     int width = jobs[0].left + jobs[0].right + 1;

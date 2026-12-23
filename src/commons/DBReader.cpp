@@ -294,12 +294,12 @@ template <typename T> bool DBReader<T>::open(int accessType){
         size_t indexDataSize = indexData.size();
         size = Util::ompCountLines(indexDataChar, indexDataSize, threads);
 
-        indexSize = size;
-        index = new(std::nothrow) Index[indexSize];
-        Util::checkAllocation(index, "Cannot allocate index memory in DBReader");
-        incrementMemory(sizeof(Index) * indexSize);
-
         if (isLinfinity) {
+            indexSize = size;
+            index = new(std::nothrow) Index[indexSize];
+            Util::checkAllocation(index, "Cannot allocate index memory in DBReader");
+            incrementMemory(sizeof(Index) * indexSize);
+
             // headers use <db>.file_keys as index
             const bool isHeader = Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_GENERIC_DB);
             if (isCompressed(dbtype) == COMPRESSED && isHeader == false) {
@@ -361,17 +361,7 @@ template <typename T> bool DBReader<T>::open(int accessType){
             }
             idRangeTable.push_back(indexSize);
         } else {
-            bool isSortedById = readIndex(indexDataChar, indexDataSize, index, dataSize);
-
-            // sortIndex also handles access modes that don't require sorting
-            sortIndex(isSortedById);
-
-            size_t prevOffset = 0; // makes 0 or empty string
-            sortedByOffset = true;
-            for (size_t i = 0; i < size; i++) {
-                sortedByOffset = sortedByOffset && index[i].offset >= prevOffset;
-                prevOffset = index[i].offset;
-            }
+            loadIndex(indexDataChar, indexDataSize);
         }
         indexData.close();
     }
@@ -1597,7 +1587,7 @@ template <typename T> void DBReader<T>::readMarkedEntries(bool isReadingIndex) {
                 }
             }
             destination += entryLength;
-            if (entries.empty() || entryFd != fd || entry.fileOffset < readBegin || entry.fileOffset > readEnd + MARKED_READ_GAP
+            if (entries.empty() || entryFd != fd || entry.fileOffset < readBegin || entry.fileOffset > readEnd + 32 * 1024
                 || roundUp(std::max(readEnd, entry.fileOffset + entry.length), pageSize) > readBegin + MARKED_READ_SIZE) {
                 readJoinedEntries();
                 fd = entryFd;
@@ -1990,10 +1980,12 @@ bool DBReader<T>::readIndex(char *data, size_t indexDataSize, Index *index, size
     return isSortedById;
 }
 
-template <typename T> void DBReader<T>::loadIndex() {
+template <typename T> void DBReader<T>::loadIndex(char *indexDataChar, size_t indexDataSize) {
     MemoryMapped indexData;
-    char *indexDataChar = mapIndexData(indexData);
-    size_t indexDataSize = indexData.size();
+    if (indexDataChar == NULL) {
+        indexDataChar = mapIndexData(indexData);
+        indexDataSize = indexData.size();
+    }
     indexSize = size;
     index = new(std::nothrow) Index[indexSize];
     Util::checkAllocation(index, "Cannot allocate index memory in DBReader");

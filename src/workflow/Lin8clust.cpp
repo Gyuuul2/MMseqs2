@@ -94,7 +94,6 @@ int lin8clust(int argc, const char **argv, const Command& command) {
         cmd.addVariable("KMERMATCHER_PAR2", par.createParameterString(par.kmermatcher).c_str());
     }
 
-    // # 0. clust hash
     setLinclustClusthashParameters(par, true);
     cmd.addVariable("CLUSTHASHFAST_PAR", par.createParameterString(par.clusthashfast).c_str());
 
