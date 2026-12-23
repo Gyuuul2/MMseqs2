@@ -430,6 +430,8 @@ public:
 
     static float computeMinOverlap(float covThr, int covMode, float queryLength, float targetLength);
 
+    static bool canBeCoveredOnDiagonal(float covThr, int covMode, int queryLength, int targetLength, int diagonal);
+
     static int swapCoverageMode(int covMode);
 
     static float computeSeqId(int seqIdMode, int aaIds, int qLen, int tLen, int alnLen);

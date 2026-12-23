@@ -19,7 +19,6 @@
 #include "Masker.h"
 #include "MemoryMapped.h"
 #include "MMseqsNode.h"
-#include "S3Client.h"
 
 #include <sys/stat.h>
 #include <sys/mman.h>
@@ -186,12 +185,8 @@ template <typename KmerPositionType, typename T, bool includeAdjacency, typename
 static void encodeKmerPosition(KmerPositionType *, KmerPosition<T, includeAdjacency, L> *threadKmerBuffer, size_t bufferPos, bool isWholeSequence, size_t keySplitFirstKey,
                                unsigned int strands) {
     KmerPosition<T, includeAdjacency, L> &kmer = threadKmerBuffer[bufferPos];
-    unsigned int adjKey = 0;
-    for (int j = 5; j >= 0; j--) {
-        adjKey = (adjKey << PackedKmerPosition::RESIDUE_BITS) | kmer.getAdjacentSeq(j);
-    }
     KmerPositionType entry;
-    entry.set(kmer.kmer, adjKey, static_cast<size_t>(kmer.seqLen), kmer.id - keySplitFirstKey, static_cast<size_t>(kmer.pos), strands, isWholeSequence);
+    entry.set(kmer.kmer, kmer.getAdjKey(), static_cast<size_t>(kmer.seqLen), kmer.id - keySplitFirstKey, static_cast<size_t>(kmer.pos), strands, isWholeSequence);
     memcpy((char *) threadKmerBuffer + bufferPos * sizeof(entry), &entry, sizeof(entry));
 }
 
@@ -1002,14 +997,8 @@ size_t assignGroup(KmerPositionType *hashSeqPair, SeqPairType *writeSeqPair,
                             T targetLen = hashSeqPair[i].getSeqLen();
                             bool canBeExtended = (diagonal < 0) || (diagonal > (queryLen - targetLen));
                             bool canBeCovered = Util::canBeCovered(covThr, covMode, static_cast<float>(queryLen), static_cast<float>(targetLen));
-                            bool canBeCoveredOnDiagonal = true;
-                            if (diagCovScale > 0.0f) {
-                                const int overlap = std::min(static_cast<int>(queryLen), static_cast<int>(targetLen) + diagonal)
-                                                  - std::max(0, diagonal);
-                                canBeCoveredOnDiagonal = static_cast<float>(overlap)
-                                    >= Util::computeMinOverlap(diagCovScale * covThr, covMode,
-                                                             static_cast<float>(queryLen), static_cast<float>(targetLen));
-                            }
+                            bool canBeCoveredOnDiagonal = diagCovScale <= 0.0f
+                                || Util::canBeCoveredOnDiagonal(diagCovScale * covThr, covMode, static_cast<int>(queryLen), static_cast<int>(targetLen), diagonal);
 
                             if ((includeOnlyExtendable == false && canBeCovered && canBeCoveredOnDiagonal) ||
                                 (canBeExtended && includeOnlyExtendable == true)) {
@@ -1513,12 +1502,9 @@ static size_t getTargetIdsWithoutDiagonal(const KmerPositionType *hashSeqPair, s
             if (Util::canBeCovered(covThr, covMode, static_cast<float>(repLen), static_cast<float>(seqLen)) == false) {
                 continue;
             }
-            if (diagCovScale > 0.0f && repHasPos && hashSeqPair[i].hasPos()) {
-                int diagonal = repPos - static_cast<int>(hashSeqPair[i].getPos());
-                int overlap = std::min(static_cast<int>(repLen), static_cast<int>(seqLen) + diagonal) - std::max(0, diagonal);
-                if (static_cast<float>(overlap) < Util::computeMinOverlap(diagCovScale * covThr, covMode, static_cast<float>(repLen), static_cast<float>(seqLen))) {
-                    continue;
-                }
+            if (diagCovScale > 0.0f && repHasPos && hashSeqPair[i].hasPos()
+                && Util::canBeCoveredOnDiagonal(diagCovScale * covThr, covMode, static_cast<int>(repLen), static_cast<int>(seqLen), repPos - static_cast<int>(hashSeqPair[i].getPos())) == false) {
+                continue;
             }
             targetIds.push_back((TYPE == Parameters::DBTYPE_NUCLEOTIDES) ? ((static_cast<size_t>(id) << STRAND_BITS) | hashSeqPair[i].getStrands()) : id);
         }
@@ -1860,8 +1846,6 @@ static void setupReadChunks(DBReader<DBKeyType> &seqDbr, size_t freeMemory, size
         Debug(Debug::WARNING) << "Cannot read the sequences in large chunks, every split reads them through the page cache\n";
         return;
     }
-    // the split merge opens three files per thread
-    FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + seqDbr.getDataFileCnt() + 3 * threads);
     seqDbr.openBatchReader();
     splitReadChunkOffsets = seqDbr.getSplitKeyOffsets(0, seqDbr.getSize(), readChunkSize, 0);
 }
@@ -1968,13 +1952,7 @@ static void runKmermatcherWithoutDiagonal(Parameters &par, DBReader<DBKeyType> &
     unsigned int recordBits = 1 + std::max(kmerBits + adjKeyBits, 64u) + seqLenBits + idBits + strandBits;
     const bool isPosPacked = recordBits + posBits <= 128;
     posBits = isPosPacked ? posBits : 0;
-    PackedKmerPosition::strandBits = strandBits;
-    PackedKmerPosition::unknownPos = (static_cast<size_t>(1) << posBits) - 1;
-    PackedKmerPosition::idShift = posBits + strandBits;
-    PackedKmerPosition::seqLenShift = PackedKmerPosition::idShift + idBits;
-    PackedKmerPosition::adjKeyShift = PackedKmerPosition::seqLenShift + seqLenBits;
-    PackedKmerPosition::kmerShift = PackedKmerPosition::adjKeyShift + adjKeyBits;
-    PackedKmerPosition::maxSeqLen = maxSeqLen;
+    PackedKmerPosition::setFieldBits(posBits, strandBits, idBits, seqLenBits, adjKeyBits, 0, maxSeqLen);
     if (isPosPacked) {
         kmermatcherWithoutDiagonalInner<PackedKmerPosition, T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, totalKmers);
         return;
@@ -2187,15 +2165,9 @@ int kmermatcherInner(Parameters& par, DBReader<DBKeyType>& seqDbr) {
 
     adjSubMat = subMat;
     if (par.includeAdjacency
-        && par.adjacencyAlphabetSize > 0
         && Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES) == false
-        && par.adjacencyAlphabetSize != par.alphabetSize.values.aminoacid()) {
-        if (par.adjacencyAlphabetSize == 21) {
-            adjSubMat = new SubstitutionMatrix(par.scoringMatrixFile.values.aminoacid().c_str(), 2.0, 0.0);
-        } else {
-            SubstitutionMatrix aMat(par.scoringMatrixFile.values.aminoacid().c_str(), 8.0, -0.2f);
-            adjSubMat = new ReducedMatrix(aMat.probMatrix, aMat.subMatrixPseudoCounts, aMat.aa2num, aMat.num2aa, aMat.alphabetSize, par.adjacencyAlphabetSize, 2.0);
-        }
+        && par.alphabetSize.values.aminoacid() != 21) {
+        adjSubMat = new SubstitutionMatrix(par.scoringMatrixFile.values.aminoacid().c_str(), 2.0, 0.0);
     }
     diagCovScale = (par.linclustVersion == Parameters::LINCLUST_VERSION2 && par.kmerPosFilter)
                    ? Parameters::CLUST_LINEAR_DIAG_COV_SCALE : 0.0f;
@@ -2210,7 +2182,6 @@ int kmermatcherInner(Parameters& par, DBReader<DBKeyType>& seqDbr) {
                                         par.kmersPerSequenceScale.values.nucleotide() : par.kmersPerSequenceScale.values.aminoacid();
     if (isLinfinity) {
         kmermatcherLinfinity<T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, kmersPerSequenceScale);
-        S3Client::startPhase("");
         MMseqsNode::writeNodeLog(par.db2);
     } else {
         size_t totalKmers = computeKmerCount(seqDbr, par.kmerSize, par.kmersPerSequence, kmersPerSequenceScale);
@@ -2547,7 +2518,6 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
             seqData += seedMembers[i].seqLen;
         }
         if (memberDbr.hasPlainEntries()) {
-            FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + memberDbr.getDataFileCnt());
             memberDbr.openBatchReader();
         }
         std::vector<DBKeyType> memberIds;

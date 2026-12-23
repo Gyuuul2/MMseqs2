@@ -496,7 +496,6 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
         }
     }
     if (isReadingBatches) {
-        FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + reader.getDataFileCnt());
         reader.openBatchReader();
     } else if (par.preloadMode != Parameters::PRELOAD_MODE_MMAP) {
         reader.readMmapedDataInMemory();
@@ -522,9 +521,6 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     Debug(Debug::INFO) << "Clustering sequences of the same length and the same hash "
                        << (isNucleotide ? "of both strands" : "in a " + SSTR(par.alphabetSize.values.aminoacid()) + " letter alphabet") << " at "
                        << SSTR(par.seqIdThr) << " sequence identity\n";
-    std::string hashing;
-    MMseqsNode::addPhaseValue(hashing, "Hashing", SSTR(localKeyCount) + " sequences in " + SSTR(splitRangeOffsets.size() - 1) + " sequence batches");
-    MMseqsNode::addNodeLog(hashing);
     Timer timer;
     Debug::Progress progress(splitRangeOffsets.size() - 1);
     for (size_t split = 0; split + 1 < splitRangeOffsets.size(); split++) {

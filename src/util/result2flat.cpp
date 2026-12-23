@@ -6,7 +6,6 @@
 #include "Util.h"
 #include "FileUtil.h"
 #include "MMseqsNode.h"
-#include "Timer.h"
 
 #ifdef OPENMP
 #include <omp.h>
@@ -44,11 +43,8 @@ int result2flat(int argc, const char **argv, const Command &command) {
     // node key splits that fit in memory
     std::vector<size_t> splitKeyOffsets;
     std::vector<size_t> cluKeyOffsets;
-    Timer timer;
-    double waitSeconds = 0;
     if (isLinfinity) {
         cluKeyOffsets = MMseqsNode::getClusterKeyOffsets(par.db3 + "_fasta.cluster_key_offsets", par.db3, seqDbr.getSize());
-        waitSeconds = timer.getTimediff();
         std::vector<size_t> fileKeyOffsets = seqDbr.getFileKeyOffsets(MMseqsNode::count);
         size_t fileFirstKey = fileKeyOffsets[MMseqsNode::rank];
         size_t fileEndKey = fileKeyOffsets[MMseqsNode::rank + 1];
@@ -81,10 +77,6 @@ int result2flat(int argc, const char **argv, const Command &command) {
     std::vector<char> writeBuffer;
     size_t writtenSize = 0;
     std::vector<DBKeyType> repKeys;
-    timer.reset();
-    double loadSeconds = 0;
-    double formatSeconds = 0;
-    double writeSeconds = 0;
     Debug::Progress progress(splitCount);
     for (size_t split = 0; split < splitCount; split++) {
         if (isLinfinity) {
@@ -101,8 +93,6 @@ int result2flat(int argc, const char **argv, const Command &command) {
             MMseqsNode::readClusterKeys(par.db3, cluKeyOffsets, splitKeyOffsets[split], splitKeyOffsets[split + 1], repKeys);
             entryCount = repKeys.size();
         }
-        loadSeconds += timer.getTimediff();
-        timer.reset();
         size_t taskCount = (entryCount + entriesPerTask - 1) / entriesPerTask;
         for (size_t batchBegin = 0; batchBegin < taskCount; batchBegin += tasksPerBatch) {
             size_t batchEnd = std::min(taskCount, batchBegin + tasksPerBatch);
@@ -191,8 +181,6 @@ int result2flat(int argc, const char **argv, const Command &command) {
                     }
                 }
             }
-            formatSeconds += timer.getTimediff();
-            timer.reset();
             taskOffsets[0] = fastaSize;
             for (size_t task = batchBegin; task < batchEnd; task++) {
                 taskOffsets[task - batchBegin + 1] = taskOffsets[task - batchBegin] + taskFastaText[task - batchBegin].size();
@@ -221,8 +209,6 @@ int result2flat(int argc, const char **argv, const Command &command) {
                 }
             }
             fastaSize = taskOffsets[batchEnd - batchBegin];
-            writeSeconds += timer.getTimediff();
-            timer.reset();
         }
     }
 
@@ -234,14 +220,6 @@ int result2flat(int argc, const char **argv, const Command &command) {
         EXIT(EXIT_FAILURE);
     }
     if (isLinfinity) {
-        double closeSeconds = timer.getTimediff();
-        std::string phaseValues;
-        MMseqsNode::addPhaseSeconds(phaseValues, "waiting for the other nodes", waitSeconds);
-        MMseqsNode::addPhaseSeconds(phaseValues, "loading sequences", loadSeconds);
-        MMseqsNode::addPhaseSeconds(phaseValues, "formatting sequences", formatSeconds);
-        MMseqsNode::addPhaseSeconds(phaseValues, "writing sequences", writeSeconds + closeSeconds);
-        MMseqsNode::addNodeLog(phaseValues);
-        MMseqsNode::writeNodeLog(par.db3 + "_fasta");
         seqDbr.close();
     } else {
         targetdb_header.close();

@@ -60,6 +60,20 @@ static void removeExchangeFile(const std::string &file) {
     }
 }
 
+static void closeExchangeFd(int fd, const std::string &name) {
+    if (fd >= 0 && ::close(fd) != 0) {
+        int error = errno;
+        Debug(Debug::WARNING) << "Cannot close " << name << ": " << strerror(error) << "\n";
+    }
+}
+
+template <typename T>
+static void freeArray(T *&array, size_t size) {
+    Util::releasePages(array, size);
+    delete[] array;
+    array = NULL;
+}
+
 static void addFinishedItems(const Parameters &par, std::string &progress, size_t kind, size_t group, size_t items) {
     progress += SSTR(kind) + "\t" + SSTR(group) + "\t" + SSTR(items) + "\n";
     MMseqsNode::publishRunFile(par.db2 + ".progress." + SSTR(MMseqsNode::rank), progress);
@@ -371,10 +385,7 @@ struct LocalExchangeFile {
 
     void close() const {
         for (size_t part = 0; part < fds.size(); part++) {
-            if (fds[part] >= 0 && ::close(fds[part]) != 0) {
-                int error = errno;
-                Debug(Debug::WARNING) << "Cannot close " << names[part] << ": " << strerror(error) << "\n";
-            }
+            closeExchangeFd(fds[part], names[part]);
         }
     }
 };
@@ -434,7 +445,6 @@ struct PrefExchangeWriter {
     void closePart(const char *stage) {
         if (S3Client::isEnabled()) {
             S3Client::finishUpload(file);
-            MMseqsNode::addSentExchangeBytes(getPartOffset(size), getPartOffset(size));
             return;
         }
         MMseqsNode::checkExchangeFile(partName, getPartOffset(size), partStarts.size() - 1, stage, true);
@@ -643,7 +653,6 @@ struct LocalExchange {
     std::string directory;
     size_t nodes;
     std::map<std::string, LocalExchangeFile> files;
-    size_t keptSize;
     size_t heldSize;
 };
 
@@ -656,7 +665,6 @@ struct SequenceCopy {
     std::vector<int> fds;
     std::vector<unsigned char> keySplitStates;
     std::vector<std::vector<BatchReader::ReadRequest> > keySplitCopyReads;
-    size_t keySplits;
     size_t size;
     size_t maxSize;
 };
@@ -692,10 +700,7 @@ struct MarkedFingerprints {
 
     void close() {
         freeBlocks();
-        if (fd >= 0 && ::close(fd) != 0) {
-            int error = errno;
-            Debug(Debug::WARNING) << "Cannot close " << name << ": " << strerror(error) << "\n";
-        }
+        closeExchangeFd(fd, name);
         fd = -1;
         std::vector<size_t>().swap(rowOffsets);
     }
@@ -761,25 +766,6 @@ static void stopSequenceCopy(const Parameters &par, SequenceCopy &copy, const st
     copy.isCopying = false;
 }
 
-static size_t countSequenceCopyFiles(const KeySplitPref &pref, DBReader<DBKeyType> &seqDbr) {
-    const SequenceCopy &copy = pref.sequenceCopy;
-    std::vector<bool> isCounted(copy.fds.size(), false);
-    for (size_t file = 0; file < copy.fds.size(); file++) {
-        isCounted[file] = copy.fds[file] >= 0;
-    }
-    const DBReader<DBKeyType>::Index *index = seqDbr.getIndex();
-    for (size_t ownKeySplit = 0; copy.isCopying && ownKeySplit < copy.keySplitStates.size(); ownKeySplit++) {
-        if (copy.keySplitStates[ownKeySplit] != NOT_COPIED_YET) {
-            continue;
-        }
-        const KeySplit &keySplit = pref.keySplits[getKeySplitIndex(pref, ownKeySplit)];
-        for (size_t range = seqDbr.findIdRange(keySplit.firstKey); range < seqDbr.getIndexSize() && index[range].id < keySplit.endKey; range++) {
-            isCounted[seqDbr.getRangeDataFile(range)] = true;
-        }
-    }
-    return std::count(isCounted.begin(), isCounted.end(), true);
-}
-
 static void freeKeptKeySplits(KeySplitPref &pref) {
     for (size_t keySplit = 0; keySplit < pref.keptKeySplits.size(); keySplit++) {
         delete[] pref.keptKeySplits[keySplit].kmers;
@@ -789,9 +775,7 @@ static void freeKeptKeySplits(KeySplitPref &pref) {
 }
 
 static void freeExtractedKeySplit(KeySplitPref &pref) {
-    Util::releasePages(pref.extractedKeySplit.kmers, pref.keySplitKmerCapacity * sizeof(PackedKmerPosition));
-    delete[] pref.extractedKeySplit.kmers;
-    pref.extractedKeySplit.kmers = NULL;
+    freeArray(pref.extractedKeySplit.kmers, pref.keySplitKmerCapacity * sizeof(PackedKmerPosition));
 }
 
 static size_t getRiceSize(uint64_t value, unsigned int bits) {
@@ -921,18 +905,9 @@ static int getOwnRowFd(KeySplitPref &pref, const PrefExchangeWriter &writer, siz
     } else {
         kept.ranges.emplace_back(offset, offset + size);
     }
-    local.keptSize += size;
     local.heldSize += size;
     fileName = kept.names[part].c_str();
     return kept.fds[part];
-}
-
-static size_t countLocalExchangeFiles(const KeySplitPref &pref) {
-    size_t files = ((pref.localExchange.nodes > 0) ? 1 : 0) + ((pref.marked.fd >= 0) ? 1 : 0);
-    for (std::map<std::string, LocalExchangeFile>::const_iterator kept = pref.localExchange.files.begin(); kept != pref.localExchange.files.end(); ++kept) {
-        files += kept->second.fds.size();
-    }
-    return files;
 }
 
 static PrefExchangeParts openPrefExchangeFiles(const KeySplitPref &pref, const std::string &prefix, size_t group, const std::vector<PrefExchangeFile> &files) {
@@ -956,25 +931,10 @@ static PrefExchangeParts openPrefExchangeFiles(const KeySplitPref &pref, const s
     return parts;
 }
 
-static size_t getPartCount(const std::vector<std::vector<PrefExchangeFile> > &groups) {
-    size_t maxParts = 0;
-    for (size_t group = 0; group < groups.size(); group++) {
-        size_t parts = 0;
-        for (size_t node = 0; node < groups[group].size(); node++) {
-            parts += groups[group][node].partStarts.size();
-        }
-        maxParts = std::max(maxParts, parts);
-    }
-    return maxParts;
-}
-
 static void closePrefExchangeFiles(PrefExchangeParts &parts) {
     for (size_t node = 0; node < parts.fds.size(); node++) {
         for (size_t part = 0; part < parts.fds[node].size(); part++) {
-            if (parts.fds[node][part] >= 0 && close(parts.fds[node][part]) != 0) {
-                int error = errno;
-                Debug(Debug::WARNING) << "Cannot close " << parts.names[node][part] << ": " << strerror(error) << "\n";
-            }
+            closeExchangeFd(parts.fds[node][part], parts.names[node][part]);
         }
     }
 }
@@ -1059,12 +1019,10 @@ static size_t getGroupStart(size_t group, size_t groupCount, size_t ownHashRange
     return (group * ownHashRanges + groupCount - 1) / groupCount;
 }
 
-static std::string publishPrefExchangeWriters(const KeySplitPref &pref, std::vector<PrefExchangeWriter> &writers, size_t &sentSize) {
+static std::string publishPrefExchangeWriters(const KeySplitPref &pref, std::vector<PrefExchangeWriter> &writers) {
     std::string lines;
-    sentSize = 0;
     size_t ownHashRanges = pref.hashRangeNodeOffsets[MMseqsNode::rank + 1] - pref.hashRangeNodeOffsets[MMseqsNode::rank];
     for (size_t group = 0; group < writers.size(); group++) {
-        sentSize += writers[group].size;
         size_t groupHashRanges = getGroupStart(group + 1, writers.size(), ownHashRanges) - getGroupStart(group, writers.size(), ownHashRanges);
         lines += writers[group].publish(MMseqsNode::count * (groupHashRanges + 1));
     }
@@ -1139,6 +1097,17 @@ struct ExchangeReads {
     std::vector<ExchangeRegion> regions;
 };
 
+static void startExchangeReads(const ExchangeReads &reads, bool isAsync, BatchReader &batchReader) {
+    if (reads.requests.empty()) {
+        return;
+    }
+    if (isAsync) {
+        batchReader.readAsync(reads.requests);
+    } else {
+        batchReader.readSync(reads.requests);
+    }
+}
+
 static void addExchangeRegion(ExchangeReads &reads, const PrefExchangeParts &parts, const PrefExchangeFile &file, size_t node, const char *data, size_t offset, size_t size,
                               uint64_t checksum) {
     BatchReader::ReadRequest read = parts.getRead(file, node, NULL, offset, size);
@@ -1173,14 +1142,7 @@ static ExchangeReads readTableColumns(const PrefExchangeParts &parts, const std:
             data += size;
         }
     }
-    if (reads.requests.empty()) {
-        return reads;
-    }
-    if (isAsync) {
-        batchReader.readAsync(reads.requests);
-    } else {
-        batchReader.readSync(reads.requests);
-    }
+    startExchangeReads(reads, isAsync, batchReader);
     return reads;
 }
 
@@ -1212,8 +1174,7 @@ static ExchangeReads readKeySplitAnswers(const KeySplitPref &pref, AnswerGroupPa
     std::vector<std::vector<size_t> > checksums;
     size_t size = readKeySplitAnswerOffsets(pref, groupParts, removal, ownKeySplit, offsets, checksums);
     size_t group = getNodeGroup(pref.nodeKeySplitOffsets, pref.hashRangeGroups, getKeySplitIndex(pref, ownKeySplit));
-    Util::releasePages(answers, answerSize);
-    delete[] answers;
+    freeArray(answers, answerSize);
     answerSize = size;
     answers = new(std::nothrow) char[answerSize];
     Util::checkAllocation(answers, "Can not allocate answers memory in readKeySplitAnswers");
@@ -1244,14 +1205,7 @@ static void closeKeySplitAnswers(const Parameters &par, KeySplitPref &pref, Answ
 }
 
 static void setKeySplitShifts(const KmerExchange &exchange, const KeySplit &keySplit) {
-    PackedKmerPosition::strandBits = exchange.strandBits;
-    PackedKmerPosition::kmerLowBits = exchange.kmerLowBits;
-    PackedKmerPosition::unknownPos = (static_cast<size_t>(1) << exchange.posBits) - 1;
-    PackedKmerPosition::idShift = exchange.posBits + exchange.strandBits;
-    PackedKmerPosition::seqLenShift = PackedKmerPosition::idShift + keySplit.idBits;
-    PackedKmerPosition::adjKeyShift = PackedKmerPosition::idShift + keySplit.idBits;
-    PackedKmerPosition::kmerShift = PackedKmerPosition::idShift + keySplit.idBits + exchange.adjKeyBits;
-    PackedKmerPosition::maxSeqLen = 0;
+    PackedKmerPosition::setFieldBits(exchange.posBits, exchange.strandBits, keySplit.idBits, 0, exchange.adjKeyBits, exchange.kmerLowBits, 0);
 }
 
 template <typename T, bool includeAdjacency, typename L>
@@ -1396,7 +1350,6 @@ static const KeySplitKmers &getKeySplitKmers(Parameters &par, DBReader<DBKeyType
         copyReads.clear();
     } else if (isWritingCopy) {
         copyState = COPIED;
-        copy.keySplits++;
         copy.size += copySize;
     }
     return keySplitKmers;
@@ -1540,8 +1493,7 @@ static size_t putFingerprintRow(const KeySplitPref &pref, const PackedKmerPositi
 }
 
 template <typename T, bool includeAdjacency, typename L>
-static std::string sendFingerprints(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatrix *subMat, const KmerExchange &exchange, KeySplitPref &pref, MMseqsNode::WorkQueue &sendQueue,
-                                    size_t &sentSize) {
+static std::string sendFingerprints(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatrix *subMat, const KmerExchange &exchange, KeySplitPref &pref, MMseqsNode::WorkQueue &sendQueue) {
     std::vector<PrefExchangeWriter> writers = createPrefExchangeWriters(par.db2 + ".fingerprints", pref.hashRangeGroups);
     BatchWriter batchWriter(exchange.writeBehindSize, par.threads, fileno(writers[0].file));
     std::string keySplitLines;
@@ -1610,7 +1562,7 @@ static std::string sendFingerprints(Parameters &par, DBReader<DBKeyType> &seqDbr
     MMseqsNode::printProgress(progress, pref.sendSplits.size(), ownSendSplits, ownSendSplits);
     seqDbr.releaseDataPages();
     batchWriter.waitWrites();
-    return publishPrefExchangeWriters(pref, writers, sentSize) + keySplitLines;
+    return publishPrefExchangeWriters(pref, writers) + keySplitLines;
 }
 
 struct PrefRowRead {
@@ -2165,7 +2117,7 @@ static void storeNeededGroups(const Parameters &par, const KmerExchange &exchang
 
 template <typename T, bool includeAdjacency, typename L>
 static std::string sendCandidates(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatrix *subMat, const KmerExchange &exchange, KeySplitPref &pref,
-                                  const std::vector<std::vector<PrefExchangeFile> > &markGroups, size_t &sentSize) {
+                                  const std::vector<std::vector<PrefExchangeFile> > &markGroups) {
     MMseqsNode::Progress progress;
     std::vector<PrefExchangeWriter> writers = createPrefExchangeWriters(par.db2 + ".candidates", pref.hashRangeGroups);
     // separate write queue for a --local-tmp spill
@@ -2242,7 +2194,7 @@ static std::string sendCandidates(Parameters &par, DBReader<DBKeyType> &seqDbr, 
     }
     removal.wait();
     publishFinishedGroups(par, removal, pref.progress);
-    return publishPrefExchangeWriters(pref, writers, sentSize);
+    return publishPrefExchangeWriters(pref, writers);
 }
 
 static size_t getRepAnswerBits(const KmerExchange &exchange, const size_t *groupCounts) {
@@ -2452,14 +2404,7 @@ static ExchangeReads readSentRows(const KeySplitPref &pref, const PrefExchangePa
             readRequests.push_back(markedRead);
         }
     }
-    if (readRequests.empty()) {
-        return reads;
-    }
-    if (isAsync) {
-        batchReader.readAsync(readRequests);
-    } else {
-        batchReader.readSync(readRequests);
-    }
+    startExchangeReads(reads, isAsync, batchReader);
     return reads;
 }
 
@@ -2505,8 +2450,7 @@ static bool reserveMarkedFingerprints(KeySplitPref &pref, size_t bound, size_t m
 }
 
 static std::string answerHashRanges(const Parameters &par, const KmerExchange &exchange, KeySplitPref &pref, size_t sentKind, const std::string &sentPrefix,
-                                    const std::vector<std::vector<PrefExchangeFile> > &sentGroups, const std::string &answerPrefix, bool isPickingReps, size_t &receivedSize,
-                                    size_t &passCount) {
+                                    const std::vector<std::vector<PrefExchangeFile> > &sentGroups, const std::string &answerPrefix, bool isPickingReps) {
     MMseqsNode::Progress progress;
     size_t memoryLimit = exchange.keySplitMemoryLimit - std::min(exchange.keySplitMemoryLimit, getHeldMemory(pref));
     size_t firstHashRange = pref.hashRangeNodeOffsets[MMseqsNode::rank];
@@ -2524,9 +2468,6 @@ static std::string answerHashRanges(const Parameters &par, const KmerExchange &e
     for (size_t group = 0; group < groupCount; group++) {
         size_t groupFirst = groupStarts[group];
         size_t groupEnd = groupStarts[group + 1];
-        if (groupEnd == groupFirst) {
-            continue;
-        }
         const std::vector<PrefExchangeFile> &sentFiles = sentGroups[group];
         PrefExchangeParts parts = openPrefExchangeFiles(pref, sentPrefix, group, sentFiles);
         std::vector<std::vector<size_t> > tables(sentFiles.size());
@@ -2591,9 +2532,6 @@ static std::string answerHashRanges(const Parameters &par, const KmerExchange &e
     }
     size_t markedReservedSize = isPickingReps ? 0 : getSpillReserve(exchange, pref, 0, 0);
     for (size_t group = 0; group < groupCount; group++) {
-        if (groupStarts[group + 1] == groupStarts[group]) {
-            continue;
-        }
         std::vector<size_t> groupSizes(hashRangeSizes.begin() + groupStarts[group], hashRangeSizes.begin() + groupStarts[group + 1]);
         std::vector<size_t> groupPassOffsets;
         std::vector<size_t> groupPassSizes;
@@ -2631,7 +2569,6 @@ static std::string answerHashRanges(const Parameters &par, const KmerExchange &e
     if (isPickingReps == false && markedMemoryLimit == 0 && pref.localExchange.nodes != 1) {
         marked.isKeeping = false;
     }
-    passCount = passOffsets.size() - 1;
     size_t answeredHashRanges = 0;
     for (size_t pass = 0; pass + 1 < passOffsets.size(); pass++) {
         size_t passFirst = passOffsets[pass];
@@ -2658,7 +2595,6 @@ static std::string answerHashRanges(const Parameters &par, const KmerExchange &e
         for (; nextGroup < groupCount && groupStarts[nextGroup + 1] <= passEnd; nextGroup++) {
             finishPrefExchangeGroup(removal, pref, sentPrefix, groupParts[nextGroup], sentKind, nextGroup);
         }
-        receivedSize += keySplitDataOffsets[keySplitCount];
         // read the next pass while answering this one
         if (pass + 2 < passOffsets.size()) {
             size_t group = std::upper_bound(groupStarts.begin(), groupStarts.end(), passEnd) - groupStarts.begin() - 1;
@@ -2869,17 +2805,12 @@ static std::string answerHashRanges(const Parameters &par, const KmerExchange &e
                 batchWriter.write(isOwn ? ownFds[group] : fileno(writer.file), isOwn ? ownNames[group] : writer.partName.c_str(), keySplitAnswers, answerSize,
                                   writer.getPartOffset(answerStarts[keySplit]));
             }
-            Util::releasePages(answers, answerOffsets.back() + sizeof(uint64_t));
-            delete[] answers;
+            freeArray(answers, answerOffsets.back() + sizeof(uint64_t));
         }
     }
-    Util::releasePages(rowBuffers, 2 * rowBufferSize);
-    delete[] rowBuffers;
+    freeArray(rowBuffers, 2 * rowBufferSize);
     delete batchReader;
     batchWriter.waitWrites();
-    for (; nextGroup < groupCount; nextGroup++) {
-        finishPrefExchangeGroup(removal, pref, sentPrefix, groupParts[nextGroup], sentKind, nextGroup);
-    }
     removal.wait();
     publishFinishedGroups(par, removal, pref.progress);
     if (isPickingReps) {
@@ -3070,22 +3001,6 @@ static size_t uniquePairs(Pair *first, Pair *last, unsigned int countBits) {
     return dest + 1 - first;
 }
 
-// merge path split, ties from first as in std::merge
-template <typename Pair>
-static size_t getMergeRank(const Pair *first, size_t firstCount, const Pair *second, size_t secondCount, size_t rank, const compareClusterPairs &compare) {
-    size_t low = rank - std::min(rank, secondCount);
-    size_t high = std::min(rank, firstCount);
-    while (low < high) {
-        size_t mid = low + (high - low) / 2;
-        if (compare(second[rank - mid - 1], first[mid])) {
-            high = mid;
-        } else {
-            low = mid + 1;
-        }
-    }
-    return low;
-}
-
 // sorts after every pair
 template <typename Pair>
 static Pair getPairSentinel() {
@@ -3216,7 +3131,7 @@ static size_t writeTaskPartitions(const KeySplitPref &pref, DBReader<DBKeyType> 
     return taskTargetCount;
 }
 
-static size_t closePrefFile(const std::string &indexName, FILE *dataFile, const std::string &dataName, size_t dataSize, const std::vector<uint64_t> &indexData) {
+static void closePrefFile(const std::string &indexName, FILE *dataFile, const std::string &dataName, size_t dataSize, const std::vector<uint64_t> &indexData) {
     if (S3Client::isEnabled()) {
         S3Client::finishUpload(dataFile);
         dataFile = NULL;
@@ -3225,13 +3140,11 @@ static size_t closePrefFile(const std::string &indexName, FILE *dataFile, const 
     size_t indexSize = indexData.size() * sizeof(uint64_t);
     FileUtil::pwriteAll(fileno(indexFile), indexName.c_str(), (const char *) indexData.data(), indexSize, 0);
     MMseqsNode::closeClusterFiles(dataFile, dataName, indexFile, indexName, dataSize, indexSize);
-    return dataSize + indexSize + 2 * sizeof(uint64_t);
 }
 
 template <typename T, bool includeAdjacency, typename L, typename Pair>
 static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatrix *subMat, const KmerExchange &exchange, KeySplitPref &pref,
-                                  const std::vector<std::vector<PrefExchangeFile> > &markGroups, const std::vector<std::vector<PrefExchangeFile> > &repGroups,
-                                  size_t &prefSize, size_t &pairCount, size_t &sortedPairCount, size_t &visitedPairCount, size_t &repSplitCount, size_t &regionCount) {
+                                  const std::vector<std::vector<PrefExchangeFile> > &markGroups, const std::vector<std::vector<PrefExchangeFile> > &repGroups) {
     MMseqsNode::Progress progress;
     PrefExchangeWriter countWriter(getPrefExchangeName(par.db2 + ".piece_counts", MMseqsNode::rank, 0));
     AnswerGroupParts repParts(par.db2 + ".reps", REP_FILES, repGroups);
@@ -3316,7 +3229,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
             return;
         }
         batchWriter.waitWrites();
-        prefSize += closePrefFile(pendingIndexName, pendingDataFile, *pendingDataName, pendingDataSize, pendingIndexData);
+        closePrefFile(pendingIndexName, pendingDataFile, *pendingDataName, pendingDataSize, pendingIndexData);
         pendingDataFile = NULL;
         std::vector<uint64_t>().swap(pendingIndexData);
     };
@@ -3452,7 +3365,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
         const Pair sentinel = getPairSentinel<Pair>();
         PartitionWriter keySplitWriter = {};
         size_t countColumns = 0;
-        for (DBKeyType repBegin = keySplitRepBegin; repBegin < keySplitRepEnd; repSplitCount++) {
+        for (DBKeyType repBegin = keySplitRepBegin; repBegin < keySplitRepEnd;) {
             // collect the pairs of a rep split
 #pragma omp parallel for schedule(static) num_threads(par.threads)
             for (size_t thread = 0; thread < threadRecentPairs.size(); thread++) {
@@ -3461,7 +3374,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
             DBKeyType repEnd = keySplitRepEnd;
             size_t pairEnd = 0;
             size_t sortedEnd = 0;
-            for (size_t nextHashRange = 0; nextHashRange < pref.hashRangeCount; regionCount++) {
+            for (size_t nextHashRange = 0; nextHashRange < pref.hashRangeCount;) {
                 if (nextHashRange > 0) {
                     if (spare == NULL) {
                         spare = (Pair *) malloc(arraySize * sizeof(Pair));
@@ -3535,7 +3448,6 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
                     std::pair<DBKeyType, DBKeyType> coveredKeys;
                     int repLength = 0;
                     size_t memberRange = SIZE_MAX;
-                    size_t visitedPairs = 0;
                     size_t rangePairs = 0;
                     auto addPair = [&](const Pair &pair) {
                         if (blockPos == blockEnd) {
@@ -3603,7 +3515,6 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
                                     }
                                     size_t memberBegin = std::lower_bound(members.begin(), members.end(), coveredKeys.first << idShift) - members.begin();
                                     size_t memberEnd = std::lower_bound(members.begin() + memberBegin, members.end(), coveredKeys.second << idShift) - members.begin();
-                                    visitedPairs += memberEnd - memberBegin;
                                     for (size_t member = memberBegin; member < memberEnd; member++) {
                                         DBKeyType memberKey = members[member] >> idShift;
                                         if (memberKey == repKey) {
@@ -3663,14 +3574,12 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
                         }
                     }
                     std::fill(pairs + blockPos, pairs + blockEnd, sentinel);
-                    __sync_fetch_and_add(&visitedPairCount, visitedPairs);
                 }
             }
             sortCollectedPairs(pairs, spare, sortedEnd, pairEnd, countBits, par.threads);
             Util::releasePages(spare, arraySize * sizeof(Pair));
             free(spare);
             spare = NULL;
-            sortedPairCount += pairEnd;
 
             // encode at most encodePairLimit pairs at a time
             size_t encodeBegin = 0;
@@ -3724,7 +3633,6 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
                         startPartition(pref, writer, taskEndPartition - 1);
                     }
                 }
-                pairCount += encodedPairCount;
                 std::vector<size_t> taskDataOffsets(taskCount);
                 std::vector<size_t> taskPieceOffsets(taskCount);
                 size_t encodedPieceSize = 0;
@@ -3790,16 +3698,12 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
         batchWriter.write(fileno(dataFile), dataName.c_str(), keySplitWriter.data.data(), keySplitWriter.data.size(), dataSize);
         dataSize += keySplitWriter.data.size();
         pref.neededSize -= (keySplitOrder[order].first == KEY_SPLIT_IN_MEMORY) ? needed.rowOffsets.back() : 0;
-        Util::releasePages(needed.data, needed.dataSize);
-        delete[] needed.data;
-        needed.data = NULL;
+        freeArray(needed.data, needed.dataSize);
         if (isNextRepRead) {
             std::swap(repAnswers, nextRepAnswers);
             std::swap(repAnswerSize, nextRepAnswerSize);
             std::swap(repReads, nextRepReads);
-            Util::releasePages(nextRepAnswers, nextRepAnswerSize);
-            delete[] nextRepAnswers;
-            nextRepAnswers = NULL;
+            freeArray(nextRepAnswers, nextRepAnswerSize);
             nextRepAnswerSize = 0;
         }
         // read the next key split while writing this one
@@ -3814,8 +3718,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
         MMseqsNode::printProgress(progress, order, order + 1, keySplitOrder.size());
     }
     closePendingPrefFile();
-    Util::releasePages(repAnswers, repAnswerSize);
-    delete[] repAnswers;
+    freeArray(repAnswers, repAnswerSize);
     if (countWriter.flushOffsets.empty()) {
         for (size_t column = 0; column <= partitionCount; column++) {
             countWriter.addColumn(countWriter.size, column == 0);
@@ -3826,7 +3729,7 @@ static std::string writeKeySplitPrefs(Parameters &par, DBReader<DBKeyType> &seqD
     return countWriter.publish(pref.partitionFirstKeys.size());
 }
 
-static std::string writeSizeClasses(const Parameters &par, const KmerExchange &exchange, KeySplitPref &pref, const std::vector<PrefExchangeFile> &countFiles, size_t &classSize) {
+static std::string writeSizeClasses(const Parameters &par, const KmerExchange &exchange, KeySplitPref &pref, const std::vector<PrefExchangeFile> &countFiles) {
     MMseqsNode::Progress progress;
     std::string prefix = par.db2 + ".piece_counts";
     size_t firstPartition = pref.partitionNodeOffsets[MMseqsNode::rank];
@@ -4035,15 +3938,12 @@ static std::string writeSizeClasses(const Parameters &par, const KmerExchange &e
         }
         MMseqsNode::printProgress(progress, passFirst, passEnd, ownPartitions);
     }
-    Util::releasePages(classes, classBufferSize);
-    delete[] classes;
-    Util::releasePages(countBuffers, 2 * countBufferSize);
-    delete[] countBuffers;
+    freeArray(classes, classBufferSize);
+    freeArray(countBuffers, 2 * countBufferSize);
     batchWriter.waitWrites();
-    classSize = 0;
     for (size_t split = 0; split < targetSplitCount; split++) {
-        classSize += closePrefFile(par.db2 + ".index." + SSTR(pref.keySplits.size() + MMseqsNode::rank * targetSplitCount + split), dataFiles[split], dataNames[split], dataSizes[split],
-                                   indexData[split]);
+        closePrefFile(par.db2 + ".index." + SSTR(pref.keySplits.size() + MMseqsNode::rank * targetSplitCount + split), dataFiles[split], dataNames[split], dataSizes[split],
+                      indexData[split]);
     }
     removal.wait();
     closePrefExchangeFiles(parts);
@@ -4052,8 +3952,13 @@ static std::string writeSizeClasses(const Parameters &par, const KmerExchange &e
 }
 
 static void printStep(const KmerExchange &exchange, size_t step, const std::string &description) {
-    S3Client::startPhase("kmermatcher step " + SSTR(step + exchange.hasSeedMembers));
     Debug(Debug::INFO) << "K-mer matching step " << step + exchange.hasSeedMembers << " of " << 6 + exchange.hasSeedMembers << ": " << description << "\n";
+}
+
+static void logWaitTime(std::string &values, const std::string &phase, Timer &timer) {
+    MMseqsNode::addPhaseTime(values, phase, timer);
+    MMseqsNode::addNodeLog(values);
+    values.clear();
 }
 
 template <typename T, bool includeAdjacency, typename L>
@@ -4115,23 +4020,20 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
     pref.spill = spill;
     SequenceCopy &copy = pref.sequenceCopy;
     copy.isCopying = spill.nodes > 0;
-    copy.keySplits = 0;
     copy.size = 0;
     sequenceCopyError = 0;
     LocalExchange &localExchange = pref.localExchange;
     localExchange.directory = par.localTmp;
     localExchange.nodes = 0;
-    localExchange.keptSize = 0;
     localExchange.heldSize = 0;
-    std::string localTmpReason = "it is not local flash";
     if (spill.nodes > 0) {
-        localTmpReason = MMseqsNode::checkLocalTmp(par.localTmp, par.db1Index);
+        bool isLocalTmpUsable = MMseqsNode::checkLocalTmp(par.localTmp, par.db1Index).empty();
         struct stat localTmpStat, sharedStat;
-        if (localTmpReason.empty() && stat(par.localTmp.c_str(), &localTmpStat) == 0 && stat(FileUtil::dirName(par.db2).c_str(), &sharedStat) == 0
+        if (isLocalTmpUsable && stat(par.localTmp.c_str(), &localTmpStat) == 0 && stat(FileUtil::dirName(par.db2).c_str(), &sharedStat) == 0
             && localTmpStat.st_dev == sharedStat.st_dev) {
-            localTmpReason = "it is on the device of the shared temporary folder";
+            isLocalTmpUsable = false;
         }
-        localExchange.nodes = localTmpReason.empty() ? spill.nodes : 0;
+        localExchange.nodes = isLocalTmpUsable ? spill.nodes : 0;
     }
     MarkedFingerprints &marked = pref.marked;
     marked.keptHashRanges = 0;
@@ -4141,11 +4043,6 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
     marked.fd = -1;
     marked.name = par.localTmp + "/" + FileUtil::baseName(par.db2) + ".marked_fingerprints." + SSTR(MMseqsNode::rank);
     printStep(exchange, 1, "send the k-mer hashes to the nodes that own their hash range");
-    if (MMseqsNode::isMaster()) {
-        std::string layout;
-        MMseqsNode::addPhaseValue(layout, "Layout", "about " + SSTR(totalKmerCount) + " k-mers, " + SSTR(exchange.sendSplitCount) + " parts of the database, " + SSTR(pref.hashRangeCount) + " hash ranges");
-        MMseqsNode::addNodeLog(layout);
-    }
 
     BackgroundRemoval removal;
     BackgroundRemoval releasedRemovals[PREF_FILE_KINDS];
@@ -4170,13 +4067,9 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
         }
     }
     Timer phaseTimer;
-    size_t sentSize = 0;
-    FileUtil::checkRlimitNoFile(3 * seqDbr.getDataFileCnt() + seedMemberFiles.size() + FileUtil::UNCOUNTED_OPEN_FILES + pref.hashRangeGroups * ((localExchange.nodes > 0) ? 2 : 1));
-    std::string keySplitLines = sendFingerprints<T, includeAdjacency, L>(par, seqDbr, subMat, exchange, pref, sendQueue, sentSize);
+    std::string keySplitLines = sendFingerprints<T, includeAdjacency, L>(par, seqDbr, subMat, exchange, pref, sendQueue);
     freeExtractedKeySplit(pref);
     MMseqsNode::addPhaseTime(values, "sending k-mer hashes", phaseTimer);
-    MMseqsNode::addPhaseValue(values, "K-mer hash data sent", MMseqsNode::formatBytes(sentSize));
-    MMseqsNode::addPhaseValue(values, "Sequence batches", SSTR(pref.sendSplitKeySplitOffsets.back()) + (pref.isKeeping ? " (k-mers kept in memory)" : " (k-mers computed again later)"));
     keySplitLines = MMseqsNode::barrier(par.db2 + ".fingerprints.done", keySplitLines);
     removal.run([&sendQueue]() { sendQueue.removeTakenItemFiles(); });
     if (MMseqsNode::isMaster()) {
@@ -4214,8 +4107,6 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
             pref.keySplitRepKeys[keySplit].second = (endRepRange < seqDbr.getIndexSize()) ? seqDbr.getIndex()[endRepRange].id : seqDbr.getSize();
         }
     }
-    const size_t fixedOpenFiles = 2 * seqDbr.getDataFileCnt() + countSequenceCopyFiles(pref, seqDbr) + seedMemberFiles.size() + FileUtil::UNCOUNTED_OPEN_FILES;
-    FileUtil::checkRlimitNoFile(fixedOpenFiles + std::max(2 * nodeCount + pref.sendSplitKeySplitOffsets.back() + 2, nodeCount + pref.targetSplitKeyOffsets.size()));
     std::vector<std::vector<PrefExchangeFile> > fingerprintGroups = getPrefExchangeGroups(fingerprintFiles, pref.hashRangeGroups);
     removeReleasedPrefExchangeFiles(releasedRemovals[FINGERPRINT_FILES], prefPrefixes[FINGERPRINT_FILES], fingerprintGroups);
     std::vector<std::pair<size_t, size_t> > keySplitOrder;
@@ -4227,22 +4118,11 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
     for (size_t i = 0; i < keySplitOrder.size(); i++) {
         pref.keySplitFiles[keySplitOrder[i].second] = i;
     }
-    MMseqsNode::addPhaseTime(values, "waiting for the other nodes to send k-mer hashes", phaseTimer);
-    MMseqsNode::addNodeLog(values);
-    values.clear();
+    logWaitTime(values, "waiting for the other nodes to send k-mer hashes", phaseTimer);
 
     printStep(exchange, 2, "find the k-mer hashes shared by several sequence batches");
-    size_t receivedSize = 0;
-    size_t passCount = 0;
-    FileUtil::checkRlimitNoFile(fixedOpenFiles + getPartCount(fingerprintGroups) + countLocalExchangeFiles(pref) + pref.hashRangeGroups);
-    std::string answer = answerHashRanges(par, exchange, pref, FINGERPRINT_FILES, prefPrefixes[FINGERPRINT_FILES], fingerprintGroups, prefPrefixes[MARK_FILES], false, receivedSize,
-                                          passCount);
+    std::string answer = answerHashRanges(par, exchange, pref, FINGERPRINT_FILES, prefPrefixes[FINGERPRINT_FILES], fingerprintGroups, prefPrefixes[MARK_FILES], false);
     MMseqsNode::addPhaseTime(values, "marking shared k-mer hashes", phaseTimer);
-    MMseqsNode::addPhaseValue(values, "K-mer hash data received", MMseqsNode::formatBytes(receivedSize) + " in " + SSTR(passCount) + " passes");
-    size_t ownHashRanges = pref.hashRangeNodeOffsets[MMseqsNode::rank + 1] - pref.hashRangeNodeOffsets[MMseqsNode::rank];
-    MMseqsNode::addPhaseValue(values, "Marked k-mer hashes kept", (marked.keptHashRanges == 0) ? std::string("none, the shared k-mers come with their whole hash")
-                                  : MMseqsNode::formatBytes(marked.rowOffsets.back()) + ((marked.fd >= 0) ? " in --local-tmp" : " in memory") + " for " + SSTR(marked.keptHashRanges) + " of "
-                                    + SSTR(ownHashRanges) + " hash ranges");
     // append the kept marked hash ranges
     std::string markLines;
     for (char *line = (char *) answer.c_str(); *line != '\0'; line = Util::skipLine(line)) {
@@ -4264,62 +4144,30 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
     if (MMseqsNode::isMaster()) {
         removal.removeFile(par.db2 + ".fingerprints.done");
     }
-    MMseqsNode::addPhaseTime(values, "waiting for the other nodes to mark shared k-mer hashes", phaseTimer);
-    MMseqsNode::addNodeLog(values);
-    values.clear();
+    logWaitTime(values, "waiting for the other nodes to mark shared k-mer hashes", phaseTimer);
 
     printStep(exchange, 3, "send the shared k-mers to the nodes that own their hash range");
-    FileUtil::checkRlimitNoFile(fixedOpenFiles + std::min((size_t) 2, pref.hashRangeGroups) * getPartCount(markGroups) + ((localExchange.nodes == 1) ? pref.hashRangeGroups : 0)
-                                + ((marked.fd >= 0) ? 1 : 0));
-    size_t keptFingerprintSize = localExchange.keptSize;
-    std::string sent = sendCandidates<T, includeAdjacency, L>(par, seqDbr, subMat, exchange, pref, markGroups, sentSize);
+    std::string sent = sendCandidates<T, includeAdjacency, L>(par, seqDbr, subMat, exchange, pref, markGroups);
     freeExtractedKeySplit(pref);
-    size_t spilledKeySplits = 0;
-    size_t extractedKeySplits = 0;
-    for (size_t keySplit = 0; keySplit < pref.neededGroups.size(); keySplit++) {
-        spilledKeySplits += pref.neededGroups[keySplit].spillOffset != SIZE_MAX;
-        extractedKeySplits += pref.neededGroups[keySplit].data == NULL && pref.neededGroups[keySplit].spillOffset == SIZE_MAX;
-    }
     MMseqsNode::addPhaseTime(values, "sending shared k-mers", phaseTimer);
-    MMseqsNode::addPhaseValue(values, "K-mer groups kept for the pairs", MMseqsNode::formatBytes(pref.neededSize) + " in memory, " + MMseqsNode::formatBytes(pref.spill.size) + " in --local-tmp ("
-                                                                         + SSTR(spilledKeySplits) + " sequence batches), k-mers of " + SSTR(extractedKeySplits) + " sequence batches computed again later");
-    MMseqsNode::addPhaseValue(values, "Shared k-mer data sent", MMseqsNode::formatBytes(sentSize)
-                                      + (localTmpReason.empty() ? ", " + MMseqsNode::formatBytes(localExchange.keptSize - keptFingerprintSize) + " of it kept in --local-tmp" : ""));
-    if (copy.keySplits > 0) {
-        MMseqsNode::addPhaseValue(values, "Local tmp", "holds the sequences of " + SSTR(copy.keySplits) + " sequence batches (" + MMseqsNode::formatBytes(copy.size) + ")");
-    }
     std::vector<std::vector<PrefExchangeFile> > candidateGroups = getPrefExchangeGroups(readPrefExchangeFiles(MMseqsNode::barrier(par.db2 + ".candidates.done", sent)), pref.hashRangeGroups);
     removeReleasedPrefExchangeFiles(releasedRemovals[CANDIDATE_FILES], prefPrefixes[CANDIDATE_FILES], candidateGroups);
     if (MMseqsNode::isMaster()) {
         removal.removeFile(par.db2 + ".marks.done");
     }
-    MMseqsNode::addPhaseTime(values, "waiting for the other nodes to send shared k-mers", phaseTimer);
-    MMseqsNode::addNodeLog(values);
-    values.clear();
+    logWaitTime(values, "waiting for the other nodes to send shared k-mers", phaseTimer);
 
     printStep(exchange, 4, "pick representatives for the shared k-mers");
-    receivedSize = 0;
-    FileUtil::checkRlimitNoFile(fixedOpenFiles + getPartCount(candidateGroups) + countLocalExchangeFiles(pref) + pref.hashRangeGroups * ((localExchange.nodes > 0) ? 2 : 1));
-    answer = answerHashRanges(par, exchange, pref, CANDIDATE_FILES, prefPrefixes[CANDIDATE_FILES], candidateGroups, prefPrefixes[REP_FILES], true, receivedSize, passCount);
+    answer = answerHashRanges(par, exchange, pref, CANDIDATE_FILES, prefPrefixes[CANDIDATE_FILES], candidateGroups, prefPrefixes[REP_FILES], true);
     MMseqsNode::addPhaseTime(values, "picking representatives", phaseTimer);
-    MMseqsNode::addPhaseValue(values, "Shared k-mer data received", MMseqsNode::formatBytes(receivedSize) + " in " + SSTR(passCount) + " passes");
     std::vector<std::vector<PrefExchangeFile> > repGroups = getPrefExchangeGroups(readPrefExchangeFiles(MMseqsNode::barrier(par.db2 + ".reps.done", answer)), pref.hashRangeGroups);
     removeReleasedPrefExchangeFiles(releasedRemovals[REP_FILES], prefPrefixes[REP_FILES], repGroups);
     if (MMseqsNode::isMaster()) {
         removal.removeFile(par.db2 + ".candidates.done");
     }
-    MMseqsNode::addPhaseTime(values, "waiting for the other nodes to pick representatives", phaseTimer);
-    MMseqsNode::addNodeLog(values);
-    values.clear();
+    logWaitTime(values, "waiting for the other nodes to pick representatives", phaseTimer);
 
     printStep(exchange, 5, "write the candidate pairs (representative, member)");
-    size_t prefSize = 0;
-    size_t pairCount = 0;
-    size_t sortedPairCount = 0;
-    size_t visitedPairCount = 0;
-    size_t repSplitCount = 0;
-    size_t regionCount = 0;
-    FileUtil::checkRlimitNoFile(fixedOpenFiles + getPartCount(markGroups) + getPartCount(repGroups) + countLocalExchangeFiles(pref) + pref.sendSplitKeySplitOffsets.back() + 2);
     // 8 or 12 byte pairs if the offsets fit
     unsigned int pairBits = 0;
     for (size_t ownKeySplit = 0; ownKeySplit < pref.sendSplitKeySplitOffsets.back(); ownKeySplit++) {
@@ -4327,16 +4175,12 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
         pairBits = std::max(pairBits, getBitWidth(pref.keySplitRepKeys[keySplit].second - pref.keySplitRepKeys[keySplit].first) + pref.keySplits[keySplit].idBits
                                       + exchange.strandBits + exchange.diagonalBits + exchange.countBits);
     }
-    size_t pairSize;
     if (pairBits <= 63) {
-        pairSize = sizeof(uint64_t);
-        sent = writeKeySplitPrefs<T, includeAdjacency, L, uint64_t>(par, seqDbr, subMat, exchange, pref, markGroups, repGroups, prefSize, pairCount, sortedPairCount, visitedPairCount, repSplitCount, regionCount);
+        sent = writeKeySplitPrefs<T, includeAdjacency, L, uint64_t>(par, seqDbr, subMat, exchange, pref, markGroups, repGroups);
     } else if (pairBits <= 95) {
-        pairSize = sizeof(WidePackedPair);
-        sent = writeKeySplitPrefs<T, includeAdjacency, L, WidePackedPair>(par, seqDbr, subMat, exchange, pref, markGroups, repGroups, prefSize, pairCount, sortedPairCount, visitedPairCount, repSplitCount, regionCount);
+        sent = writeKeySplitPrefs<T, includeAdjacency, L, WidePackedPair>(par, seqDbr, subMat, exchange, pref, markGroups, repGroups);
     } else {
-        pairSize = sizeof(ClusterPair);
-        sent = writeKeySplitPrefs<T, includeAdjacency, L, ClusterPair>(par, seqDbr, subMat, exchange, pref, markGroups, repGroups, prefSize, pairCount, sortedPairCount, visitedPairCount, repSplitCount, regionCount);
+        sent = writeKeySplitPrefs<T, includeAdjacency, L, ClusterPair>(par, seqDbr, subMat, exchange, pref, markGroups, repGroups);
     }
     std::vector<int> copyFds;
     copyFds.swap(copy.fds);
@@ -4358,11 +4202,8 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
     seedMemberSendSplit = SIZE_MAX;
     freeKeptKeySplits(pref);
     freeExtractedKeySplit(pref);
-    Util::releasePages(pref.writeBuffers, par.threads * KMER_FILE_BUFFER_SIZE);
-    delete[] pref.writeBuffers;
+    freeArray(pref.writeBuffers, par.threads * KMER_FILE_BUFFER_SIZE);
     MMseqsNode::addPhaseTime(values, "writing candidate pairs", phaseTimer);
-    MMseqsNode::addPhaseValue(values, "Candidate pairs", SSTR(pairCount) + " written in " + SSTR(repSplitCount) + " write batches in " + SSTR(regionCount) + " parallel regions, " + SSTR(sortedPairCount) + " sorted as "
-                                                         + SSTR(pairSize) + " byte records, " + SSTR(visitedPairCount) + " visited");
     std::vector<PrefExchangeFile> countFiles = readPrefExchangeFiles(MMseqsNode::barrier(par.db2 + ".piece_counts.done", sent));
     std::vector<std::vector<PrefExchangeFile> > countGroups(1, countFiles);
     removeReleasedPrefExchangeFiles(releasedRemovals[PIECE_COUNT_FILES], prefPrefixes[PIECE_COUNT_FILES], countGroups);
@@ -4372,25 +4213,11 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
     if (exchange.hasSeedMembers) {
         removal.removeFile(par.db2 + ".served_seed_members." + SSTR(MMseqsNode::rank));
     }
-    MMseqsNode::addPhaseTime(values, "waiting for the other nodes to write candidate pairs", phaseTimer);
-    MMseqsNode::addNodeLog(values);
-    values.clear();
+    logWaitTime(values, "waiting for the other nodes to write candidate pairs", phaseTimer);
 
     printStep(exchange, 6, "count the candidate pairs of each representative");
-    size_t classSize = 0;
-    FileUtil::checkRlimitNoFile(fixedOpenFiles + getPartCount(countGroups) + pref.targetSplitKeyOffsets.size());
-    std::string rows = writeSizeClasses(par, exchange, pref, countFiles, classSize);
+    std::string rows = writeSizeClasses(par, exchange, pref, countFiles);
     MMseqsNode::addPhaseTime(values, "counting the candidate pairs of each representative", phaseTimer);
-    MMseqsNode::addPhaseValue(values, "Candidate pair data written", MMseqsNode::formatBytes(prefSize + classSize) + ", " + MMseqsNode::formatBytes(classSize) + " of it in size class files");
-    if (par.localTmp.empty() == false) {
-        size_t exchangeSize = countFiles[MMseqsNode::rank].size;
-        for (size_t group = 0; group < pref.hashRangeGroups; group++) {
-            exchangeSize += fingerprintGroups[group][MMseqsNode::rank].size + markGroups[group][MMseqsNode::rank].size + candidateGroups[group][MMseqsNode::rank].size
-                            + repGroups[group][MMseqsNode::rank].size;
-        }
-        MMseqsNode::addPhaseValue(values, "Exchange data kept in --local-tmp", localTmpReason.empty() ? MMseqsNode::formatBytes(localExchange.keptSize) + ", "
-                                  + MMseqsNode::formatBytes(exchangeSize - localExchange.keptSize) + " in the shared folder" : "none, " + localTmpReason);
-    }
     MMseqsNode::addNodeLog(values);
     for (size_t kind = 0; kind < PREF_FILE_KINDS; kind++) {
         releasedRemovals[kind].wait("the deletion of the " + prefPrefixes[kind] + " files once all nodes read them");
@@ -4544,10 +4371,8 @@ static void serveSeedMembers(const Parameters &par, DBReader<DBKeyType> &seqDbr,
     }
     delete[] data;
     delete[] requests;
-    size_t flushCount = flushOffsets.size() / (exchange.sendSplitCount + 1);
-    size_t fileSize = MMseqsNode::closeExchangeTableFile(served, servedFile, flushOffsets, exchange.sendSplitCount + 1, servedSize);
+    MMseqsNode::closeExchangeTableFile(served, servedFile, flushOffsets, exchange.sendSplitCount + 1, servedSize);
     MMseqsNode::addPhaseTime(values, "sending cluster members", timer);
-    MMseqsNode::addPhaseValue(values, "Cluster member data sent", MMseqsNode::formatBytes(fileSize) + " in " + SSTR(flushCount) + " writes");
 }
 
 template <typename T, bool includeAdjacency, typename L>

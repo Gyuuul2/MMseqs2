@@ -643,7 +643,6 @@ static DBKeyType writeFilesInParallel(Parameters &par, const std::vector<std::st
 
 enum DataFileType { SEQUENCE_DATA, HEADER_DATA, HEADER_OFFSETS, DATA_FILE_TYPE_COUNT };
 static const char *const dataFileSuffixes[DATA_FILE_TYPE_COUNT] = {".", "_h.", "_h.index."};
-static const char *const dataFileWritePhases[DATA_FILE_TYPE_COUNT] = {"writing the sequence file", "writing the header file", "writing the header offset file"};
 
 struct LengthRangeLayout {
     size_t length;
@@ -1053,7 +1052,6 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     if (nodeReason.empty()) {
         Debug(Debug::INFO) << "Keeping the read sequences in --local-tmp " << par.localTmp << " instead of the shared temporary folder\n";
         // one spool per thread, ext4 serializes writes to one file
-        FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + 2 * localThreads);
         spoolFiles.assign(localThreads, par.localTmp + "/" + FileUtil::baseName(dataFile) + "_sent_sequences." + SSTR(MMseqsNode::rank) + ".XXXXXX");
         spoolHandles.assign(localThreads, NULL);
         for (size_t i = 0; i < spoolFiles.size(); i++) {
@@ -1065,9 +1063,6 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         }
     } else if (hasLocalTmp && MMseqsNode::isMaster()) {
         MMseqsNode::reportUnusableLocalTmp("Cannot write the read sequences to --local-tmp " + par.localTmp + ": " + nodeReason);
-    }
-    if (hasLocalTmp) {
-        MMseqsNode::addPhaseValue(phaseValues, "Local tmp", nodeReason.empty() ? "holds the read sequences" : "not used, " + nodeReason);
     }
     bool isSpooled = spoolHandles[0] != exchangeHandle;
     std::vector<size_t> spoolSizes(spoolHandles.size(), 0);
@@ -1190,7 +1185,6 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     MMseqsNode::addPhaseTime(phaseValues, "sending sequences", timer);
     std::string nodeLines = MMseqsNode::barrier(exchange + ".index", nodeLine + "\n");
     MMseqsNode::addPhaseTime(phaseValues, "waiting for the other nodes to send sequences", timer);
-    Timer partTimer;
 
     // every node computes the same layout
     std::vector<size_t> tableOffsets(MMseqsNode::count);
@@ -1340,7 +1334,6 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     const std::vector<LengthRangeLayout> &sentHistogram = nodeHistograms[MMseqsNode::rank];
     std::vector<size_t> binSentOffsets(isSpooled ? sentHistogram.size() : 0, 0);
     size_t sentSequenceSize = 0;
-    size_t edgeSize = 0;
     if (isSpooled) {
         std::vector<size_t> rangeOffsets(globalHistogram.size());
         for (size_t i = 0; i < globalHistogram.size(); i++) {
@@ -1387,9 +1380,6 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                     edgeRanges.push_back(seqRange);
                 }
             }
-            if (node == MMseqsNode::rank) {
-                edgeSize = nodeEdgeSize;
-            }
         }
     }
 
@@ -1404,8 +1394,6 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                        << MMseqsNode::count << " files\n";
 
     // receive the compression units of this node
-    double compressSeconds = 0;
-    double waitSeconds = 0;
     std::string tmpHeaderName = dataFileNames[HEADER_DATA] + ".tmp";
     {
         std::vector<FILE *> exchangeFiles(MMseqsNode::count, NULL);
@@ -1421,16 +1409,6 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         for (size_t i = 0; i < sentRanges.size(); i++) {
             sequenceFileNames[sentRanges[i].file] = dataFile + "." + SSTR(sentRanges[i].file);
         }
-        // exchange and sequence files are open together, edge files later
-        size_t openFiles = 0;
-        for (size_t node = 0; node < MMseqsNode::count; node++) {
-            openFiles += (nodeRowRanges[node].first != nodeRowRanges[node].second) + (node != MMseqsNode::rank && sequenceFileNames[node].empty() == false);
-        }
-        size_t edgeFileCount = 0;
-        for (size_t i = 0; i < edgeRanges.size(); i++) {
-            edgeFileCount += (i == 0 || edgeRanges[i].node != edgeRanges[i - 1].node);
-        }
-        FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + std::max(openFiles + (isSpooled ? spoolHandles.size() : 0), edgeFileCount));
 #pragma omp parallel for schedule(dynamic, 1)
         for (size_t node = 0; node < MMseqsNode::count; node++) {
             size_t firstRow = nodeRowRanges[node].first;
@@ -1452,7 +1430,6 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         std::vector<std::vector<std::vector<std::pair<size_t, size_t> > > > readerLengthOffsets(DATA_FILE_TYPE_COUNT);
         std::vector<std::pair<size_t, size_t> > rowHeaderStarts;
         size_t receivedRowCount = 0;
-        size_t ownSize = 0;
         for (size_t node = 0; node < MMseqsNode::count; node++) {
             const std::vector<SentLengthRow> &rows = nodeSentRows[node];
             for (size_t i = 0; i < rows.size(); i++) {
@@ -1467,7 +1444,6 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                     }
                     readers[fileType].back().end = rows[i].ends[fileType];
                     readerLengthOffsets[fileType].back().push_back(std::make_pair(rows[i].length, start.offsets[fileType]));
-                    ownSize += (node == MMseqsNode::rank) ? rows[i].ends[fileType] - rows[i].starts[fileType] : 0;
                 }
                 rowHeaderStarts.push_back(std::make_pair(start.offsets[HEADER_OFFSETS], start.offsets[HEADER_DATA]));
                 start.offsets[SEQUENCE_DATA] += rows[i].sequenceCount * (rows[i].length + 2);
@@ -1496,7 +1472,6 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         receivedRowCount += sentRows.size();
         std::vector<SentLengthRow>().swap(sentRows);
 
-        MMseqsNode::addSentExchangeBytes(exchangeBytes, exchangeBytes - ownSize);
         SORT_SERIAL(rowHeaderStarts.begin(), rowHeaderStarts.end());
 
         // half for reader buffers, an eighth for writes
@@ -1553,7 +1528,6 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
             writeTotal += (isSpooled && fileType == SEQUENCE_DATA) ? sentSequenceSize : dataFileSizes[fileType * MMseqsNode::count + MMseqsNode::rank];
         }
         MMseqsNode::Progress writeProgress;
-        MMseqsNode::addPhaseTime(phaseValues, "preparing the writes", partTimer);
         for (size_t fileType = 0; fileType < DATA_FILE_TYPE_COUNT; fileType++) {
             bool isCompressedHeader = par.compressHeaders && fileType == HEADER_DATA;
             for (size_t writeBufferBegin = 0; writeBufferBegin != SIZE_MAX; ) {
@@ -1573,7 +1547,6 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                 }
                 writes.clear();
                 if (isCompressedHeader) {
-                    Timer compressTimer;
                     size_t writeBufferEnd = std::min(nextOffset, headerDataSize);
                     // carry the last partial frame to the next write buffer
                     size_t frameEnd = (writeBufferEnd == headerDataSize) ? writeBufferEnd : writeBufferEnd - writeBufferEnd % frameSize;
@@ -1620,7 +1593,6 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                     writeTotal -= frameEnd - writeBufferBegin;
                     memmove(writeBuffer, writeBuffer + (frameEnd - writeBufferBegin), writeBufferEnd - frameEnd);
                     writeBufferBegin = (frameEnd == headerDataSize) ? SIZE_MAX : frameEnd;
-                    compressSeconds += compressTimer.getTimediff();
                 } else {
                     SORT_SERIAL(compressionUnits.begin(), compressionUnits.end());
                     for (size_t i = 0; i < compressionUnits.size(); i++) {
@@ -1664,11 +1636,9 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                 }
                 MMseqsNode::printProgress(writeProgress, 0, batchWriter.getWrittenBytes(), writeTotal);
             }
-            MMseqsNode::addPhaseTime(phaseValues, dataFileWritePhases[fileType], partTimer);
         }
 
         batchWriter.waitWrites();
-        MMseqsNode::addPhaseTime(phaseValues, "waiting for the writes", partTimer);
         MMseqsNode::printProgress(writeProgress, 0, 1, 1);
         Util::releasePages(writeBuffer, writeBufferSize + MAX_UNIT_SIZE);
         delete[] writeBuffer;
@@ -1682,19 +1652,13 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                     EXIT(EXIT_FAILURE);
                 }
             }
-            MMseqsNode::addSentExchangeBytes(edgeSize, edgeSize);
-            Timer waitTimer;
             MMseqsNode::barrier(edges + ".index");
-            waitSeconds = waitTimer.getTimediff();
-            MMseqsNode::addPhaseSeconds(phaseValues, "waiting for the other nodes to write the shared pages", waitSeconds);
             // close after all nodes wrote, fsync stalls their writes
             for (unsigned int file = 0; file < MMseqsNode::count; file++) {
                 if (sequenceFds[file] != -1 && file != MMseqsNode::rank) {
                     FileUtil::closeSharedFd(sequenceFds[file], sequenceFileNames[file]);
                 }
             }
-            MMseqsNode::addPhaseSeconds(phaseValues, "closing the files shared with other nodes", partTimer.getTimediff() - waitSeconds);
-            partTimer.reset();
             FileUtil::removeSharedFile(exchangeFile);
 
             // write the partial pages of other nodes
@@ -1730,7 +1694,6 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
                 }
             }
             MMseqsNode::closeExchangeFiles(edgeFiles, edges);
-            MMseqsNode::addPhaseTime(phaseValues, "writing the pages shared with other nodes", partTimer);
         }
 
         if (par.compressHeaders) {
@@ -1756,13 +1719,11 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     for (size_t i = 0; i < DATA_FILE_TYPE_COUNT; i++) {
         FileUtil::closeSharedFile(dataFiles[i], dataFileNames[i]);
     }
-    MMseqsNode::addPhaseTime(phaseValues, "closing the sequence files", partTimer);
 
     if (par.compressHeaders) {
         FileUtil::move(tmpHeaderName.c_str(), dataFileNames[HEADER_DATA].c_str());
-        MMseqsNode::addPhaseSeconds(phaseValues, "compressing headers", compressSeconds);
     }
-    MMseqsNode::addPhaseSeconds(phaseValues, "writing sequences", timer.getTimediff() - compressSeconds - waitSeconds);
+    MMseqsNode::addPhaseTime(phaseValues, "writing sequences", timer);
     std::vector<std::string> exchanges = {exchange};
     if (isSpooled) {
         exchanges.push_back(edges);

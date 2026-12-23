@@ -2,7 +2,6 @@
 #include "Debug.h"
 #include "FastSort.h"
 #include "FileUtil.h"
-#include "MMseqsNode.h"
 #include "S3Client.h"
 #include "Util.h"
 #include "simd.h"
@@ -359,12 +358,8 @@ void BatchWriter::writeBuffers(char *joinedWrites) {
             size_t end = firstRequest.fileOffset + joinedSize;
             size_t directStart = std::min((firstRequest.fileOffset + pageSize - 1) / pageSize * pageSize, end);
             size_t directEnd = std::max(end / pageSize * pageSize, directStart);
-            size_t directBytes;
-            {
-                MMseqsNode::IoCall io("pwrite", firstRequest.fileName);
-                int writeError;
-                directBytes = FileUtil::tryPwriteAll(directFd, writeData + (directStart - firstRequest.fileOffset), directEnd - directStart, directStart, writeError);
-            }
+            int writeError;
+            size_t directBytes = FileUtil::tryPwriteAll(directFd, writeData + (directStart - firstRequest.fileOffset), directEnd - directStart, directStart, writeError);
             if (directBytes < directEnd - directStart) {
                 directEnd = directStart;
                 lock.lock();

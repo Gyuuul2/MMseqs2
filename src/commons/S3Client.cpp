@@ -5,8 +5,6 @@
 #include "Debug.h"
 #include "FastSort.h"
 #include "FileUtil.h"
-#include "MMseqsNode.h"
-#include "Timer.h"
 #include "Util.h"
 
 #include <algorithm>
@@ -19,7 +17,6 @@
 #include <ctime>
 #include <map>
 #include <mutex>
-#include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
 
@@ -27,10 +24,6 @@
 #include <curl/curl.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
-#endif
-
-#ifdef OPENMP
-#include <omp.h>
 #endif
 
 bool S3Client::enabled = false;
@@ -67,7 +60,6 @@ static size_t cleanupHandlesInUse = 0;
 static size_t maxHandles = 1;
 // cleanup requests wait on S3, not on the CPU
 static const size_t CLEANUP_CONNECTIONS = 32;
-static size_t maxHandlesInUse = 0;
 static std::mutex handleMutex;
 // never freed, threads may still wait at exit
 static std::condition_variable &handleCondition = *new std::condition_variable();
@@ -91,17 +83,6 @@ struct StagedSegment {
     int fd;
     size_t dataSize;
 };
-
-static size_t putBytes = 0;
-static size_t putRequests = 0;
-static size_t getBytes = 0;
-static size_t getRequests = 0;
-static size_t deletedObjects = 0;
-static size_t deleteRequests = 0;
-static size_t retries = 0;
-static size_t throttledRetries = 0;
-static std::string lastRetryError;
-static size_t credentialRefreshes = 0;
 
 static std::string toHex(const std::string &data) {
     static const char digits[] = "0123456789abcdef";
@@ -237,13 +218,8 @@ static long requestMetadata(const char *method, const std::string &path, const s
     }
     body.clear();
     struct curl_slist *list = curl_slist_append(NULL, header.c_str());
-    const char *metadataEndpoint = getenv("AWS_EC2_METADATA_SERVICE_ENDPOINT");
-    std::string url = (metadataEndpoint != NULL && *metadataEndpoint != '\0') ? metadataEndpoint : "http://169.254.169.254";
-    while (url.empty() == false && url[url.size() - 1] == '/') {
-        url.erase(url.size() - 1);
-    }
     curl_easy_reset(metadataCurl);
-    curl_easy_setopt(metadataCurl, CURLOPT_URL, (url + "/latest/" + path).c_str());
+    curl_easy_setopt(metadataCurl, CURLOPT_URL, ("http://169.254.169.254/latest/" + path).c_str());
     curl_easy_setopt(metadataCurl, CURLOPT_CUSTOMREQUEST, method);
     curl_easy_setopt(metadataCurl, CURLOPT_HTTPHEADER, list);
     curl_easy_setopt(metadataCurl, CURLOPT_NOSIGNAL, 1L);
@@ -322,7 +298,6 @@ static Credentials getCredentials(const Credentials *expired) {
     isRefreshing = false;
     if (isLoaded) {
         credentials = loaded;
-        __sync_fetch_and_add(&credentialRefreshes, 1);
     }
     return credentials;
 }
@@ -341,7 +316,6 @@ static CURL *acquireHandle(bool isCleanup) {
         freeHandles.pop_back();
     }
     (isCleanup ? cleanupHandlesInUse : handlesInUse)++;
-    maxHandlesInUse = std::max(maxHandlesInUse, handlesInUse + cleanupHandlesInUse);
     return curl;
 }
 
@@ -547,14 +521,6 @@ static long perform(const Request &request, std::string &body, bool mayFail) {
                                 << (isFatal ? "" : "Run the same command again\n");
             EXIT(EXIT_FAILURE);
         }
-        __sync_fetch_and_add(&retries, 1);
-        if (isThrottled) {
-            __sync_fetch_and_add(&throttledRetries, 1);
-        }
-        {
-            std::lock_guard<std::mutex> lock(handleMutex);
-            lastRetryError = std::string(request.method) + ": " + error;
-        }
         if (attempts == 10 || (warnedAt != 0 && now - warnedAt >= 600)) {
             warnedAt = now;
             Debug(Debug::WARNING) << "Retrying " << request.method << " " << getObjectUri(request.key) << " after " << attempts << " attempts: " << error << "\n";
@@ -572,8 +538,6 @@ static void putSegment(int fd, const std::string &stagingName, const std::string
     request.uploadDataSize = dataSize;
     std::string body;
     perform(request, body, false);
-    __sync_fetch_and_add(&putBytes, size);
-    __sync_fetch_and_add(&putRequests, 1);
 }
 
 void S3Client::init(const std::string &uri, const std::string &directory, int threads) {
@@ -589,11 +553,6 @@ void S3Client::init(const std::string &uri, const std::string &directory, int th
     }
     keyPrefix = prefix.empty() ? "" : prefix + "/";
     stagingDirectory = directory;
-    // ranks of a machine may create it at once
-    if (directory.empty() == false && FileUtil::makeDir(directory.c_str()) == false && FileUtil::directoryExists(directory.c_str()) == false) {
-        Debug(Debug::ERROR) << "Cannot create local tmp dir " << directory << "\n";
-        EXIT(EXIT_FAILURE);
-    }
     maxHandles = std::max(1, threads);
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
         Debug(Debug::ERROR) << "Cannot initialize libcurl\n";
@@ -855,8 +814,6 @@ void S3Client::read(const std::string &fileName, char *destination, size_t offse
         request.downloadSize = bytes;
         std::string body;
         perform(request, body, false);
-        __sync_fetch_and_add(&getBytes, bytes);
-        __sync_fetch_and_add(&getRequests, 1);
         done += bytes;
     }
 }
@@ -904,10 +861,7 @@ void S3Client::removeObjects(const std::vector<std::string> &keys) {
         request.uploadSize = xml.size();
         std::string body;
         long status = perform(request, body, true);
-        __sync_fetch_and_add(&deleteRequests, 1);
-        if (status == 200 && body.find("<Error>") == std::string::npos) {
-            __sync_fetch_and_add(&deletedObjects, end - first);
-        } else {
+        if (status != 200 || body.find("<Error>") != std::string::npos) {
             warnRemoveFailure(status, body);
         }
     }
@@ -946,38 +900,6 @@ void S3Client::removeFiles(const std::string &fileNamePrefix) {
     removeObjects(keys[0]);
 }
 
-void S3Client::startPhase(const std::string &nextPhase) {
-    if (enabled == false) {
-        return;
-    }
-    static std::string phase;
-    static Timer timer;
-    size_t connections;
-    std::string retryError;
-    {
-        std::lock_guard<std::mutex> lock(handleMutex);
-        connections = maxHandlesInUse;
-        maxHandlesInUse = handlesInUse + cleanupHandlesInUse;
-        retryError = lastRetryError.empty() ? "" : ", last " + lastRetryError;
-        lastRetryError.clear();
-    }
-    char line[512];
-    snprintf(line, sizeof(line), "PUT %zu bytes in %zu requests, GET %zu bytes in %zu requests, deleted %zu objects in %zu requests, %zu retries (%zu throttled%s), "
-             "%zu credential refreshes, at most %zu connections at once, %.3f s",
-             __atomic_exchange_n(&putBytes, 0, __ATOMIC_RELAXED), __atomic_exchange_n(&putRequests, 0, __ATOMIC_RELAXED),
-             __atomic_exchange_n(&getBytes, 0, __ATOMIC_RELAXED), __atomic_exchange_n(&getRequests, 0, __ATOMIC_RELAXED),
-             __atomic_exchange_n(&deletedObjects, 0, __ATOMIC_RELAXED), __atomic_exchange_n(&deleteRequests, 0, __ATOMIC_RELAXED),
-             __atomic_exchange_n(&retries, 0, __ATOMIC_RELAXED), __atomic_exchange_n(&throttledRetries, 0, __ATOMIC_RELAXED), retryError.c_str(),
-             __atomic_exchange_n(&credentialRefreshes, 0, __ATOMIC_RELAXED), connections, timer.getTimediff());
-    if (phase.empty() == false) {
-        std::string values;
-        MMseqsNode::addPhaseValue(values, "S3 in " + phase, line);
-        MMseqsNode::addNodeLog(values);
-    }
-    phase = nextPhase;
-    timer.reset();
-}
-
 #else
 void S3Client::init(const std::string &, const std::string &, int) {
     Debug(Debug::ERROR) << "MMseqs2 was not compiled with S3 support. Cannot use --s3-tmp\n";
@@ -1011,6 +933,4 @@ void S3Client::removeFiles(const std::string &) {}
 size_t S3Client::getMaxStagingSize() {
     return 0;
 }
-
-void S3Client::startPhase(const std::string &) {}
 #endif

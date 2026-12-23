@@ -117,11 +117,6 @@ public:
 
     static void fixRlimitNoFile();
 
-    // stdio, logs and readers the callers do not count
-    static const size_t UNCOUNTED_OPEN_FILES = 64;
-
-    static void checkRlimitNoFile(size_t minOpenFiles);
-
     // remove forbidden symbols in from filenames
     static std::string sanitizeFilename(std::string name);
 };

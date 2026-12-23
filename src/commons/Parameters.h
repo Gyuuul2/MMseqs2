@@ -467,7 +467,6 @@ public:
     int    realignMaxSeqs;               // Max alignments to realign
     std::string spacedKmerPattern;       // User-specified kmer pattern
     std::string localTmp;                // Local temporary path
-    bool localTmpFallback;               // warn instead of stopping when align2clust cannot use --local-tmp
     std::string s3Tmp;                   // S3 temporary path
 
 
@@ -619,7 +618,6 @@ public:
     bool includeAdjacency;
     int adjIteration;
     int linclustIterations;
-    int adjacencyAlphabetSize;
     int diagonalMode;
     int align2clustAlignerMode;
     int alignerMode;
@@ -876,7 +874,6 @@ public:
     PARAMETER(PARAM_PRELOAD_MODE)
     PARAMETER(PARAM_SPACED_KMER_PATTERN)
     PARAMETER(PARAM_LOCAL_TMP)
-    PARAMETER(PARAM_LOCAL_TMP_FALLBACK)
     PARAMETER(PARAM_S3_TMP)
     std::vector<MMseqsParameter*> prefilter;
     std::vector<MMseqsParameter*> ungappedprefilter;
@@ -999,7 +996,6 @@ public:
     PARAMETER(PARAM_INCLUDE_ADJACENCY)
     PARAMETER(PARAM_NUM_ADJACENCY)
     PARAMETER(PARAM_LINCLUST_ITERATIONS)
-    PARAMETER(PARAM_ADJACENCY_ALPH_SIZE)
     PARAMETER(PARAM_DIAGONAL_MODE)
     PARAMETER(PARAM_ALIGN2CLUST_ALIGNER_MODE)
     PARAMETER(PARAM_ALIGNER_MODE)

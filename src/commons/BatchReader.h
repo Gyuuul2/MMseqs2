@@ -37,13 +37,6 @@ public:
     void readSync(const std::vector<ReadRequest> &requests);
     static bool preadRequest(const ReadRequest &request, size_t pageSize, int &error);
 
-    StorageKind getStorage() const {
-        return storage;
-    }
-    int getMaxInflightRequests() const {
-        return maxInflightRequests;
-    }
-
 private:
     void startRead(const std::vector<ReadRequest> &requests, bool callingThreadReads);
     void readWithPread();

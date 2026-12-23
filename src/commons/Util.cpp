@@ -625,6 +625,11 @@ float Util::computeMinOverlap(float covThr, int covMode, float queryLength, floa
     }
 }
 
+bool Util::canBeCoveredOnDiagonal(float covThr, int covMode, int queryLength, int targetLength, int diagonal) {
+    int overlap = std::min(queryLength, targetLength + diagonal) - std::max(0, diagonal);
+    return static_cast<float>(overlap) >= computeMinOverlap(covThr, covMode, static_cast<float>(queryLength), static_cast<float>(targetLength));
+}
+
 bool Util::hasCoverage(float covThr, int covMode, float queryCov, float targetCov){
     switch (covMode) {
         case Parameters::COV_MODE_BIDIRECTIONAL:

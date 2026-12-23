@@ -268,6 +268,12 @@ struct NucleotideAligners {
     void mapReverseQuery(Sequence &query);
 };
 
+inline void startNucleotideRep(NucleotideAligners *nucleotideAligners, bool isSameRep = false) {
+    if (nucleotideAligners != NULL) {
+        nucleotideAligners->startRep(isSameRep);
+    }
+}
+
 // CD-HIT short word filter, above --min-seq-id 2/3
 struct ShortWordFilter {
     static const int WORD_LENGTH = 3;
@@ -497,9 +503,7 @@ void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, M
                 continue;
             }
             mapRep(query, blockAligner, repKeys[rep]);
-            if (memberChecks.nucleotideAligners != NULL) {
-                memberChecks.nucleotideAligners->startRep();
-            }
+            startNucleotideRep(memberChecks.nucleotideAligners);
             if (batchSize == 1) {
                 prepareMemberChecks(par, query, cluSeqDbr, withRecords, memberChecks, repMemberCheckOffsets[rep], repMemberCheckOffsets[rep + 1]);
             }
@@ -546,9 +550,7 @@ void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, M
                 continue;
             }
             mapRep(query, blockAligner, repKeys[rep]);
-            if (memberChecks.nucleotideAligners != NULL) {
-                memberChecks.nucleotideAligners->startRep();
-            }
+            startNucleotideRep(memberChecks.nucleotideAligners);
             matcherInitialized = false;
             alignMembersSwipe(par, matcher, matcherInitialized, memberChecks, query, element, cluSeqDbr, swMode, threadIdx, withRecords);
         }

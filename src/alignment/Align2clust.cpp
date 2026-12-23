@@ -745,10 +745,6 @@ bool alignNextMembers(const Parameters &par, BlockAligner &blockAligner, Matcher
 
             // 1. ungapped alignment
             element.mapSequence(elementId, elementKey, check.memberData.empty() ? cluSeqDbr->getData(elementId, threadIdx) : check.memberData[i], elementLength);
-            if (Util::canBeCovered(par.covThr, par.covMode, query.L, element.L) == false) {
-                check.isPassing = false;
-                break;
-            }
             int minDiag, maxDiag;
             if (isOwnDiagonal && canBeCoveredOnDiagonals(par, query.L, element.L, minDiag, maxDiag) == false) {
                 check.isPassing = false;
@@ -1677,20 +1673,12 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
 
     size_t endRange = (mode == Parameters::SET_COVER) ? dbSize : alnDbr.getSize();
     unsigned int swMode = Alignment::initSWMode(par.alignmentMode, par.covThr, par.seqIdThr);
-    MMseqsNode::Progress progress;
-    size_t startedReps = 0;
+    Debug::Progress progress(endRange);
     // read the next prefilter window ahead
     size_t windowEnd = plan.isPrefBatched ? 0 : endRange;
     size_t nextWindowEnd = 0;
     std::vector<DBKeyType> nextWindowIds;
     if (plan.isPrefBatched) {
-        size_t openFiles = alnDbr.getDataFileCnt();
-        if (plan.isSequenceWindowed) {
-            openFiles += seqDbr->getDataFileCnt() + ((cluSeqDbr != NULL) ? cluSeqDbr->getDataFileCnt() : 0) + (plan.isClusterLoaded ? cluDbr->getDataFileCnt() : 0);
-            // large files are also opened with O_DIRECT
-            openFiles *= 2;
-        }
-        FileUtil::checkRlimitNoFile(FileUtil::UNCOUNTED_OPEN_FILES + openFiles + ((alnWriter != NULL) ? 2 * par.threads : 0));
         if (plan.isSequenceWindowed) {
             alnDbr.openMarkedEntries();
         } else {
@@ -1864,9 +1852,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                     if (memberChecks.isMemberCheckDeferred == false && acceptedTargetOffsets[r] < acceptedTargetOffsets[r + 1]) {
                         mapRep(query, blockAligner, seqDbr->getDbKey(result.representativeId));
                         matcherInitialized = false;
-                        if (nucleotideAligners != NULL) {
-                            nucleotideAligners->startRep();
-                        }
+                        startNucleotideRep(nucleotideAligners);
                     }
                     for (size_t a = acceptedTargetOffsets[r]; a < acceptedTargetOffsets[r + 1]; a++) {
                         size_t targetId = acceptedTargets[a].first;
@@ -1996,9 +1982,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
             for (ClusterResult &result : pendingResults) {
                 DBKeyType repKey = seqDbr->getDbKey(result.representativeId);
                 mapRep(query, blockAligner, repKey);
-                if (nucleotideAligners != NULL) {
-                    nucleotideAligners->startRep();
-                }
+                startNucleotideRep(nucleotideAligners);
                 swipeTargets.startRep(repKey);
                 for (const SwipeSeed &seed : result.swipeSeeds) {
                     if (loadAssignedCluster(assignedCluster, seed.targetId) == DB_LOCAL_ID_INVALID) {
@@ -2290,8 +2274,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                 }
             }
             for (size_t i = takeNextRep(); i < windowEnd; i = takeNextRep()) {
-                size_t started = __sync_add_and_fetch(&startedReps, 1);
-                MMseqsNode::printProgress(progress, started - 1, started, endRange);
+                progress.updateProgress();
                 if ((swipeTargets.targetKeys.empty() && isWaitingForMembers == false)
                     || swipeTargets.targetKeys.size() + acceptedTargets.size() + pendingResults.size() >= maxTargets) {
                     alignPendingResults(false);
@@ -2340,9 +2323,7 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
                     blockAligner.setQuery(&query);
                 }
                 bool blockAlignerInitialized = false;
-                if (nucleotideAligners != NULL) {
-                    nucleotideAligners->startRep();
-                }
+                startNucleotideRep(nucleotideAligners);
                 matcherInitialized = false;
                 swipeTargets.startRep(queryKey);
                 ungappedLanes.clear(0);

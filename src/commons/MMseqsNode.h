@@ -60,7 +60,6 @@ public:
     public:
         WaitWarning();
         void check(const std::string &what);
-        bool isDue() const;
         void reset();
 
     private:
@@ -111,31 +110,17 @@ public:
         size_t offset;
     };
     struct LogReader {
-        explicit LogReader(const std::string &file = "") : file(file), offset(0), chunks(0), key(0), size(0), failedSince(0), failedReads(0) {}
+        explicit LogReader(const std::string &file = "") : file(file), offset(0), chunks(0), key(0), failedSince(0), failedReads(0) {}
         std::string file;
         size_t offset;
         uint64_t chunks;
         size_t key;
-        size_t size;
         time_t failedSince;
         unsigned int failedReads;
         std::vector<char> buffer;
     };
     static void appendLog(LogWriter &log, size_t key, const char *data, size_t size);
     static bool readLog(LogReader &log, std::vector<uint64_t> &words, size_t maxSize);
-    static std::string describeLog(const LogReader &log);
-
-    class IoCall {
-    public:
-        IoCall(const char *op, const char *file);
-        IoCall(const char *op, const std::string &file) : IoCall(op, file.c_str()) {}
-        ~IoCall();
-        static std::string describeOldest();
-        struct Slot;
-
-    private:
-        Slot *slot;
-    };
 
     // mayRewrite needs region checksums for the data
     static void checkExchangeFile(const std::string &fileName, size_t size, uint64_t exchangeFileNumber, const char *stage, bool mayRewrite);
@@ -160,9 +145,7 @@ public:
     static std::string barrier(const std::string &file, const std::string &content = "");
     static void removeOnceRead(const std::string &file);
 
-    static void addPhaseValue(std::string &content, const std::string &name, const std::string &value);
     static void addPhaseTime(std::string &content, const std::string &phase, Timer &timer);
-    static void addPhaseSeconds(std::string &content, const std::string &phase, double seconds);
     static void addNodeLog(const std::string &values);
     static void writeNodeLog(const std::string &file);
     struct Progress {
@@ -218,11 +201,10 @@ public:
 
     static size_t writeExchangeTable(int fd, const std::string &fileName, const std::vector<size_t> &flushOffsets, size_t columns, const std::vector<size_t> &tail, size_t tableOffset);
     static void readExchangeTableColumns(int fd, const std::string &fileName, size_t tableOffset, size_t flushCount, size_t column, std::vector<size_t> &offsets);
-    static size_t closeExchangeTableFile(FILE *file, const std::string &fileName, const std::vector<size_t> &flushOffsets, size_t columns, size_t tableOffset);
+    static void closeExchangeTableFile(FILE *file, const std::string &fileName, const std::vector<size_t> &flushOffsets, size_t columns, size_t tableOffset);
     static int openExchangeTableFile(const std::string &fileName, size_t &tableOffset, size_t &flushCount);
     static void addExchangeFlush(std::vector<size_t> &indexData, size_t &writtenSize, const std::vector<size_t> &nodeOffsets, size_t lineBegin, size_t lineEnd);
     static void keepOwnExchangeRecords(const std::string &exchange, char *records, size_t size);
-    static void addSentExchangeBytes(size_t size, size_t otherNodeSize);
     static std::string closeExchange(FILE *file, const std::string &fileName, const std::string &indexFile, const std::vector<size_t> &indexData);
     static void openExchange(const std::string &index, const std::string &prefix, std::vector<ExchangeReader> &readers, std::vector<FILE *> &files);
     static size_t readExchangeRecordsUpTo(std::vector<ExchangeReader> &readers, size_t bufferMemory, size_t (*recordSize)(const char *, size_t),

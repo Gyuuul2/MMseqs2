@@ -3,7 +3,6 @@
 #include "Debug.h"
 #include "simd.h"
 #include "BatchReader.h"
-#include "MMseqsNode.h"
 
 #include <cstddef>
 #include <cerrno>
@@ -174,7 +173,6 @@ int FileUtil::openFile(const std::string &file, int flags) {
 }
 
 int FileUtil::openListedFile(const std::string &file, int flags) {
-    MMseqsNode::IoCall io("open", file);
     int fd = openFile(file, flags);
     int openError = errno;
     if (fd < 0 && openError == ENOENT && isListed(file)) {
@@ -285,7 +283,6 @@ bool FileUtil::waitBeforeReadRetry(int fd, const char *fileName, int readError, 
 }
 
 void FileUtil::preadAll(int fd, const char *fileName, char *data, size_t size, size_t offset) {
-    MMseqsNode::IoCall io("pread", fileName);
     time_t failedSince = 0;
     unsigned int attempts = 0;
     int readError;
@@ -326,14 +323,10 @@ void FileUtil::pwriteSynced(int &fd, const std::string &file, int flags, const c
             fd = openSharedFd(file, flags);
         }
         int error;
-        {
-            MMseqsNode::IoCall io("pwrite", file);
-            if (tryPwriteAll(fd, head, headSize, offset, error) == headSize) {
-                tryPwriteAll(fd, data, size, offset + headSize, error);
-            }
+        if (tryPwriteAll(fd, head, headSize, offset, error) == headSize) {
+            tryPwriteAll(fd, data, size, offset + headSize, error);
         }
         if (error == 0) {
-            MMseqsNode::IoCall io("fsync", file);
             error = (fsync(fd) != 0) ? errno : 0;
         }
         if (error == 0) {
@@ -349,7 +342,6 @@ void FileUtil::pwriteSynced(int &fd, const std::string &file, int flags, const c
 }
 
 void FileUtil::pwriteAll(int fd, const char *fileName, const char *data, size_t size, size_t offset) {
-    MMseqsNode::IoCall io("pwrite", fileName);
     time_t failedSince = 0;
     unsigned int attempts = 0;
     int writeError;
@@ -429,17 +421,14 @@ void FileUtil::publishFile(const std::string &file, const std::string &content) 
     for (;;) {
         int fd = openSharedFd(tmpFile, O_WRONLY | O_CREAT | O_TRUNC);
         int error;
-        {
-            MMseqsNode::IoCall io("publish", file);
-            if (tryPwriteAll(fd, content.data(), content.size(), 0, error) == content.size() && fsync(fd) != 0) {
-                error = errno;
-            }
-            if (close(fd) != 0 && error == 0) {
-                error = errno;
-            }
-            if (error == 0 && rename(tmpFile.c_str(), file.c_str()) != 0) {
-                error = errno;
-            }
+        if (tryPwriteAll(fd, content.data(), content.size(), 0, error) == content.size() && fsync(fd) != 0) {
+            error = errno;
+        }
+        if (close(fd) != 0 && error == 0) {
+            error = errno;
+        }
+        if (error == 0 && rename(tmpFile.c_str(), file.c_str()) != 0) {
+            error = errno;
         }
         if (error == 0) {
             return;
@@ -486,12 +475,7 @@ static bool needsSyncBeforeClose(const std::string &file) {
 }
 
 int FileUtil::tryCloseSharedFile(FILE *file, const std::string &fileName) {
-    int error;
-    {
-        MMseqsNode::IoCall io("flush", fileName);
-        error = (fflush(file) != 0 || (needsSyncBeforeClose(fileName) && fsync(fileno(file)) != 0)) ? errno : 0;
-    }
-    MMseqsNode::IoCall io("close", fileName);
+    int error = (fflush(file) != 0 || (needsSyncBeforeClose(fileName) && fsync(fileno(file)) != 0)) ? errno : 0;
     if (fclose(file) != 0 && error == 0) {
         error = errno;
     }
@@ -507,12 +491,7 @@ void FileUtil::closeSharedFile(FILE *file, const std::string &fileName) {
 }
 
 int FileUtil::tryCloseSharedFd(int fd, const std::string &fileName) {
-    int error;
-    {
-        MMseqsNode::IoCall io("fsync", fileName);
-        error = (needsSyncBeforeClose(fileName) && fsync(fd) != 0) ? errno : 0;
-    }
-    MMseqsNode::IoCall io("close", fileName);
+    int error = (needsSyncBeforeClose(fileName) && fsync(fd) != 0) ? errno : 0;
     if (close(fd) != 0 && error == 0) {
         error = errno;
     }
@@ -906,20 +885,6 @@ void FileUtil::fixRlimitNoFile() {
     }
 }
 
-void FileUtil::checkRlimitNoFile(size_t minOpenFiles) {
-    struct rlimit limit;
-    if (getrlimit(RLIMIT_NOFILE, &limit) != 0) {
-        int error = errno;
-        Debug(Debug::WARNING) << "Could not check maximum number of open files (getrlimit " << error << "). Use ulimit -n " << minOpenFiles << " manually\n";
-        return;
-    }
-    struct rlimit raised = { (rlim_t) minOpenFiles, limit.rlim_max };
-    if (minOpenFiles > limit.rlim_cur && setrlimit(RLIMIT_NOFILE, &raised) != 0) {
-        Debug(Debug::ERROR) << "Raise the open file limit (ulimit -n) to at least " << minOpenFiles << "\n";
-        EXIT(EXIT_FAILURE);
-    }
-}
-
 std::string FileUtil::sanitizeFilename(std::string name){
     static const std::vector<std::pair<char, char>> symbolTable =
             {{'\\', '@'},
@@ -1010,10 +975,8 @@ std::string FileUtil::copyToLocalDir(const std::string &db, const std::string &l
         } while (failed != 0 && errno == EINTR);
         int reserveError = errno;
         if (failed != 0 && reserveError != EOPNOTSUPP && reserveError != ENOSYS) {
-            std::string copyEnd;
-            MMseqsNode::addPhaseValue(copyEnd, "Local tmp", "cannot reserve " + copies[firstCopy + chunks[chunkCount].first] + " at offset " + SSTR(chunks[chunkCount].second) + ": " + strerror(reserveError)
-                                      + ", the copy ends there");
-            MMseqsNode::addNodeLog(copyEnd);
+            Debug(Debug::WARNING) << "Cannot reserve " << copies[firstCopy + chunks[chunkCount].first] << " at offset " << chunks[chunkCount].second << ": " << strerror(reserveError)
+                                  << ", the copy ends there\n";
             punchHole(fd, copies[firstCopy + chunks[chunkCount].first], chunks[chunkCount].second, chunkBytes[chunkCount]);
             break;
         }
@@ -1036,9 +999,7 @@ std::string FileUtil::copyToLocalDir(const std::string &db, const std::string &l
             size_t file = chunks[i].first;
             int writeError = copyRange(sourceFds[file], dataFiles[file].c_str(), copyFds[file], buffer.data(), chunkBytes[i], chunks[i].second);
             if (writeError == ENOSPC || writeError == EDQUOT) {
-                std::string copyEnd;
-                MMseqsNode::addPhaseValue(copyEnd, "Local tmp", "cannot write " + copies[firstCopy + file] + " at offset " + SSTR(chunks[i].second) + ": " + strerror(writeError) + ", the copy ends there");
-                MMseqsNode::addNodeLog(copyEnd);
+                Debug(Debug::WARNING) << "Cannot write " << copies[firstCopy + file] << " at offset " << chunks[i].second << ": " << strerror(writeError) << ", the copy ends there\n";
                 size_t failed = __atomic_load_n(&failedChunk, __ATOMIC_RELAXED);
                 while (i < failed && __atomic_compare_exchange_n(&failedChunk, &failed, i, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) == false) {}
             } else if (writeError != 0) {
@@ -1068,8 +1029,5 @@ std::string FileUtil::copyToLocalDir(const std::string &db, const std::string &l
         }
     }
     copiedBytes = totalBytes;
-    std::string copied;
-    MMseqsNode::addPhaseValue(copied, "Local tmp", (isReservingOnly ? "reserved " : "copied ") + MMseqsNode::formatBytes(totalBytes) + " of " + db + " to " + localDb);
-    MMseqsNode::addNodeLog(copied);
     return localDb;
 }

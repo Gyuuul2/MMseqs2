@@ -1,6 +1,5 @@
 #include "DBReader.h"
 #include "FastSort.h"
-#include "MMseqsNode.h"
 #include "S3Client.h"
 #include <algorithm>
 #include <climits>
@@ -367,7 +366,6 @@ template <typename T> bool DBReader<T>::open(int accessType){
     }
 
     if (externalData == false && isLinfinity && (dataMode & USE_DATA)) {
-        size_t directFiles = 0;
         for (size_t fileIdx = 0; fileIdx < dataFileNames.size() + entryOffsetsFileNames.size(); fileIdx++) {
             const std::string &fileName = (fileIdx < dataFileNames.size()) ? dataFileNames[fileIdx] : entryOffsetsFileNames[fileIdx - dataFileNames.size()];
             if ((dataMode & USE_S3) && fileIdx < dataFileNames.size()) {
@@ -375,17 +373,10 @@ template <typename T> bool DBReader<T>::open(int accessType){
                 bufferedFds.push_back(S3Client::OBJECT_FD);
                 continue;
             }
-            directFiles += openDataFile(fileName, fileSizes[fileIdx], dataFds, bufferedFds);
+            openDataFile(fileName, fileSizes[fileIdx], dataFds, bufferedFds);
         }
 
         batchReader = new BatchReader(threads, dataFds[0]);
-        if (entryOffsetsFileNames.empty()) {
-            std::string reading;
-            MMseqsNode::addPhaseValue(reading, "Reading", std::string(dataFileName) + " from " + getStorageName(batchReader->getStorage()) + ", up to " + SSTR(batchReader->getMaxInflightRequests())
-                                      + " reads at once"
-                                      + ((directFiles > 0) ? ", " + SSTR(directFiles) + " of " + SSTR(dataFds.size()) + " files without the page cache (O_DIRECT)" : ""));
-            MMseqsNode::addNodeLog(reading);
-        }
 
         if (isCompressed(dbtype) == COMPRESSED) {
             frameOffsets.resize(dataFileNames.size());
@@ -1689,7 +1680,7 @@ template <typename T> void DBReader<T>::cacheBlocks(EntryReadBuffer &buffer) {
     buffer.blocks.clear();
 }
 
-template <typename T> bool DBReader<T>::openDataFile(const std::string &fileName, size_t fileSize, std::vector<int> &fds, std::vector<int> &bufferedFds) {
+template <typename T> void DBReader<T>::openDataFile(const std::string &fileName, size_t fileSize, std::vector<int> &fds, std::vector<int> &bufferedFds) {
     // O_DIRECT only for large files on local devices
     size_t pageCacheLimit = static_cast<size_t>(Util::getTotalSystemMemory() * 0.1);
     bufferedFds.push_back(FileUtil::openSharedFd(fileName, O_RDONLY));
@@ -1702,7 +1693,6 @@ template <typename T> bool DBReader<T>::openDataFile(const std::string &fileName
     }
 #endif
     fds.push_back((fd < 0) ? bufferedFds.back() : fd);
-    return fd >= 0;
 }
 
 template <typename T> int DBReader<T>::writeLoadedData(const std::vector<int> &fds) {
@@ -1726,17 +1716,12 @@ template <typename T> bool DBReader<T>::copyCachedBlockData(size_t block, size_t
 }
 
 template <typename T> void DBReader<T>::setLocalBlocks(const std::string &localDataFileName, const std::vector<char> &blocks) {
-    size_t directFiles = 0;
     for (size_t fileIdx = 0; fileIdx < dataFileNames.size(); fileIdx++) {
         // the copy keeps the suffix of the data file
         std::string fileName = localDataFileName + dataFileNames[fileIdx].substr(strlen(dataFileName));
-        directFiles += openDataFile(fileName, FileUtil::getFileSize(fileName), localDataFds, localBufferedFds);
+        openDataFile(fileName, FileUtil::getFileSize(fileName), localDataFds, localBufferedFds);
     }
     localBlocks = blocks;
-    std::string localRead;
-    MMseqsNode::addPhaseValue(localRead, "Local tmp", "reading " + SSTR(std::count(blocks.begin(), blocks.end(), 1)) + " of " + SSTR(blocks.size()) + " blocks of " + dataFileName + " from " + localDataFileName
-                              + ((directFiles > 0) ? ", " + SSTR(directFiles) + " of " + SSTR(localDataFds.size()) + " files opened with O_DIRECT" : ""));
-    MMseqsNode::addNodeLog(localRead);
 }
 
 template <typename T> void DBReader<T>::setLocalBlock(size_t block) {

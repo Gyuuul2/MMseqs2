@@ -148,7 +148,6 @@ private:
     bool compBiasCorrection;
     bool hasQueryCompBias;
 
-    int dbtype;
     // costs to open and extend a gap
 
     // substitution matrix

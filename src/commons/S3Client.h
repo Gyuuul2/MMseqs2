@@ -31,7 +31,6 @@ public:
     static void removeObjects(const std::vector<std::string> &keys);
     static void removeFiles(const std::string &fileNamePrefix);
 
-    static void startPhase(const std::string &phase);
 
 private:
     static bool enabled;

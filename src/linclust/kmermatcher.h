@@ -116,6 +116,18 @@ struct __attribute__((__packed__)) PackedKmerPosition {
     static size_t maxSeqLen;
     uint128 value;
 
+    static void setFieldBits(unsigned int posBits, unsigned int strandBits, unsigned int idBits, unsigned int seqLenBits, unsigned int adjKeyBits, unsigned int kmerLowBits,
+                             size_t maxSeqLen) {
+        PackedKmerPosition::strandBits = strandBits;
+        PackedKmerPosition::kmerLowBits = kmerLowBits;
+        PackedKmerPosition::unknownPos = (static_cast<size_t>(1) << posBits) - 1;
+        PackedKmerPosition::idShift = posBits + strandBits;
+        PackedKmerPosition::seqLenShift = PackedKmerPosition::idShift + idBits;
+        PackedKmerPosition::adjKeyShift = PackedKmerPosition::seqLenShift + seqLenBits;
+        PackedKmerPosition::kmerShift = PackedKmerPosition::adjKeyShift + adjKeyBits;
+        PackedKmerPosition::maxSeqLen = maxSeqLen;
+    }
+
     void set(size_t kmer, unsigned int adjKey, size_t seqLen, DBKeyType id, size_t pos, unsigned int strands, bool isWholeSequence) {
         value = (static_cast<uint128>(isWholeSequence) << WHOLE_SEQUENCE_SHIFT)
                 | (static_cast<uint128>(id) << idShift);
@@ -135,7 +147,6 @@ struct __attribute__((__packed__)) PackedKmerPosition {
     uint128 getKmer() const { return isWholeSequence() ? value >> adjKeyShift : (value >> kmerShift) << kmerLowBits; }
     unsigned int getAdjKey() const { return getBits(adjKeyShift, kmerShift); }
     static unsigned char getAdjacentSeq(unsigned int adjKey, int index) { return (adjKey >> (RESIDUE_BITS * index)) & ((1u << RESIDUE_BITS) - 1); }
-    unsigned char getAdjacentSeq(int index) const { return getAdjacentSeq(getAdjKey(), index); }
     size_t getSeqLen() const { return maxSeqLen - getBits(seqLenShift, adjKeyShift); }
     DBKeyType getId() const { return getBits(idShift, seqLenShift); }
     size_t getPos() const { return static_cast<size_t>(value) & unknownPos; }

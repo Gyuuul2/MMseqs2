@@ -33,7 +33,6 @@ BlockAligner::BlockAligner(
     threadMemory(memoryLimit / threads),
     gaps({gapOpen, gapExtend}),
     compBiasCorrection(compBiasCorrection),
-    dbtype(dbtype),
     subMat((SubstitutionMatrix*) m),
     fastMatrix(fastMatrix),
     evaluer(evaluer),
