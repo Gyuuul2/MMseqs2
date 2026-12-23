@@ -1015,16 +1015,19 @@ void MMseqsNode::reportUnusableLocalTmp(const std::string &reason) {
     Debug(Debug::WARNING) << reason << ". Continuing without --local-tmp\n";
 }
 
-std::string MMseqsNode::checkLocalTmp(const Parameters &par) {
+std::string MMseqsNode::checkLocalTmp(const std::string &localTmp, const std::string &dbFile) {
     // ranks on one machine may create it at once
-    if (FileUtil::makeDir(par.localTmp.c_str()) == false && FileUtil::directoryExists(par.localTmp.c_str()) == false) {
-        Debug(Debug::ERROR) << "Cannot create local tmp dir " << par.localTmp << "\n";
+    if (FileUtil::makeDir(localTmp.c_str()) == false && FileUtil::directoryExists(localTmp.c_str()) == false) {
+        Debug(Debug::ERROR) << "Cannot create local tmp dir " << localTmp << "\n";
         EXIT(EXIT_FAILURE);
     }
-    int fd = open(par.localTmp.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int fd = open(localTmp.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return std::string("it cannot be opened: ") + strerror(errno);
+    }
     StorageKind storage = getStorageKind(fd);
     struct stat localStat, dbStat;
-    bool isDbDevice = fstat(fd, &localStat) == 0 && stat(par.db1Index.c_str(), &dbStat) == 0 && localStat.st_dev == dbStat.st_dev;
+    bool isDbDevice = fstat(fd, &localStat) == 0 && stat(dbFile.c_str(), &dbStat) == 0 && localStat.st_dev == dbStat.st_dev;
     close(fd);
     if (storage != STORAGE_LOCAL_FLASH) {
         return std::string("it is on ") + getStorageName(storage) + ", not local flash";
@@ -1112,13 +1115,11 @@ std::string MMseqsNode::getSeedMemberRequestsFile(const std::string &db, size_t 
     return db + ".seed_member_requests." + SSTR(node);
 }
 
-// buffer offsets, own records [ownBegin, ownEnd) are not in the file
-void MMseqsNode::addExchangeFlush(std::vector<size_t> &indexData, size_t &writtenSize, const std::vector<size_t> &nodeOffsets, size_t ownBegin, size_t ownEnd, size_t lineBegin, size_t lineEnd) {
-    lineBegin = getExchangeFileOffset(lineBegin, ownBegin, ownEnd);
-    lineEnd = getExchangeFileOffset(lineEnd, ownBegin, ownEnd);
+// offsets in the file part
+void MMseqsNode::addExchangeFlush(std::vector<size_t> &indexData, size_t &writtenSize, const std::vector<size_t> &nodeOffsets, size_t lineBegin, size_t lineEnd) {
     std::vector<size_t> offsets(count + 1);
     for (size_t node = 0; node <= count; node++) {
-        offsets[node] = std::min(std::max(getExchangeFileOffset(nodeOffsets[node], ownBegin, ownEnd), lineBegin), lineEnd) - lineBegin;
+        offsets[node] = std::min(std::max(nodeOffsets[node], lineBegin), lineEnd) - lineBegin;
         indexData.push_back(writtenSize + offsets[node]);
     }
     writtenSize += offsets[count];
@@ -1661,7 +1662,7 @@ static size_t writePairs(ClusterPair *pairs, size_t pairCount, bool (*compare)(c
     size_t threads = threadOffsets.size() - 1;
     size_t lines = std::max((size_t) 1, threads / MMseqsNode::count);
     for (size_t line = 0; line < lines; line++) {
-        MMseqsNode::addExchangeFlush(indexData, writtenSize, nodeOffsets, 0, 0, threadOffsets[threads * line / lines], threadOffsets[threads * (line + 1) / lines]);
+        MMseqsNode::addExchangeFlush(indexData, writtenSize, nodeOffsets, threadOffsets[threads * line / lines], threadOffsets[threads * (line + 1) / lines]);
     }
     return ownEnd - ownBegin;
 }
@@ -1765,7 +1766,7 @@ std::string MMseqsNode::ClusterPairWriter::close(const uint64_t *singletonBits, 
                 nodeOffsets[node] = binByteOffsets[flushBegin + nodeBinOffsets[node]];
             }
             for (size_t line = 0; line < lines; line++) {
-                addExchangeFlush(indexData, writtenSize, nodeOffsets, 0, 0, binByteOffsets[flushBegin + bins * line / lines], binByteOffsets[flushBegin + bins * (line + 1) / lines]);
+                addExchangeFlush(indexData, writtenSize, nodeOffsets, binByteOffsets[flushBegin + bins * line / lines], binByteOffsets[flushBegin + bins * (line + 1) / lines]);
             }
         }
         std::vector<size_t>().swap(binOffsets);

@@ -963,7 +963,7 @@ bool ShortWordFilter::canPass(Sequence &query, const char *data, size_t length) 
 UngappedLanes::UngappedLanes(const Parameters &par, const AlignmentScoring &scoring, BlockAligner &blockAligner, Sequence &query, size_t maxSeqLen)
     : par(par), scoring(scoring), blockAligner(blockAligner), query(query), shortWordFilter(par, scoring.isNucleotide), count(0), end(0) {
     for (int i = 0; i < BlockAligner::UNGAPPED_LANES; i++) {
-        targets[i] = new Sequence(maxSeqLen, scoring.seqType, scoring.subMat, 0, false, par.compBiasCorrection);
+        targets[i] = new Sequence((maxSeqLen < MAX_PAIR_LENGTH) ? maxSeqLen : MAX_PAIR_LENGTH, scoring.seqType, scoring.subMat, 0, false, par.compBiasCorrection);
     }
 }
 

@@ -126,7 +126,7 @@ static size_t writeMemberAccessions(MemberAccession *memberAccessions, size_t ac
     }
 
     for (int indexLine = 0; indexLine < indexLines; indexLine++) {
-        MMseqsNode::addExchangeFlush(indexData, writtenBytes, nodeOffsets, 0, 0, threadOffsets[threads * indexLine / indexLines], threadOffsets[threads * (indexLine + 1) / indexLines]);
+        MMseqsNode::addExchangeFlush(indexData, writtenBytes, nodeOffsets, threadOffsets[threads * indexLine / indexLines], threadOffsets[threads * (indexLine + 1) / indexLines]);
     }
     return ownEnd - ownBegin;
 }
@@ -356,11 +356,14 @@ int createtsv(int argc, const char **argv, const Command &command) {
     Parameters &par = Parameters::getInstance();
     par.parseParameters(argc, argv, command, true, Parameters::PARSE_VARIADIC, 0);
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db1.c_str())) & Parameters::DBTYPE_EXTENDED_LINFINITY;
+    const bool hasTargetDB = par.filenames.size() > 3;
     if (isLinfinity) {
-        int clusterDbtype = FileUtil::parseDbType(par.db3.c_str());
+        const std::string& cluDb = hasTargetDB ? par.db3 : par.db2;
+        const std::string& dataFile = hasTargetDB ? par.db4 : par.db3;
+        int clusterDbtype = FileUtil::parseDbType(cluDb.c_str());
         if (Parameters::isEqualDbtype(clusterDbtype, Parameters::DBTYPE_CLUSTER_RES) == false
             || (DBReader<DBKeyType>::getExtendedDbtype(clusterDbtype) & Parameters::DBTYPE_EXTENDED_LINFINITY) == 0) {
-            Debug(Debug::ERROR) << par.db3 << " is not a linfinity clustering. Cluster linfinity databases with lin8clust\n";
+            Debug(Debug::ERROR) << cluDb << " is not a linfinity clustering. Cluster linfinity databases with lin8clust\n";
             EXIT(EXIT_FAILURE);
         }
 
@@ -371,13 +374,13 @@ int createtsv(int argc, const char **argv, const Command &command) {
         Timer timer;
 
         // exchange files next to the clustering
-        std::string sortedByMember = par.db3 + "_tsv_by_member";
+        std::string sortedByMember = cluDb + "_tsv_by_member";
         Debug(Debug::INFO) << "Sending the cluster pairs to the nodes of their members\n";
-        std::string sortedByMemberIndex = MMseqsNode::sendClusterPairs(par.db3, true, ClusterPair::compareByMember, nodeKeyOffsets, sortedByMember);
+        std::string sortedByMemberIndex = MMseqsNode::sendClusterPairs(cluDb, true, ClusterPair::compareByMember, nodeKeyOffsets, sortedByMember);
         MMseqsNode::addPhaseTime(phaseValues, "sending cluster pairs", timer);
 
-        std::string sortedByRep = par.db3 + "_tsv_by_rep";
-        std::vector<size_t> tsvKeyOffsets = MMseqsNode::getBalancedClusterKeyOffsets(par.db3 + "_tsv.cluster_key_offsets", par.db3, headers.getSize());
+        std::string sortedByRep = cluDb + "_tsv_by_rep";
+        std::vector<size_t> tsvKeyOffsets = MMseqsNode::getBalancedClusterKeyOffsets(cluDb + "_tsv.cluster_key_offsets", cluDb, headers.getSize());
         Debug(Debug::INFO) << "Sending the member names to the nodes of their representatives\n";
         std::string sortedByRepIndex = readMemberAccessions(sortedByMemberIndex, sortedByMember, headers, nodeKeyOffsets, tsvKeyOffsets,
                                                             Util::computeMemory(par.splitMemoryLimit), par.threads, sortedByRep);
@@ -385,15 +388,13 @@ int createtsv(int argc, const char **argv, const Command &command) {
         MMseqsNode::addPhaseTime(phaseValues, "sending member names", timer);
         FileUtil::remove((sortedByMember + "." + SSTR(MMseqsNode::rank)).c_str());
 
-        Debug(Debug::INFO) << "Writing the cluster table to " << par.db4 << ".<node>, one file per node\n";
-        writeClusterTsvLines(sortedByRepIndex, sortedByRep, par.db4, Util::computeMemory(par.splitMemoryLimit), par.threads);
+        Debug(Debug::INFO) << "Writing the cluster table to " << dataFile << ".<node>, one file per node\n";
+        writeClusterTsvLines(sortedByRepIndex, sortedByRep, dataFile, Util::computeMemory(par.splitMemoryLimit), par.threads);
         MMseqsNode::addPhaseTime(phaseValues, "writing TSV", timer);
 
-        std::vector<std::string> exchanges;
-        exchanges.push_back(sortedByMember);
-        exchanges.push_back(sortedByRep);
+        std::vector<std::string> exchanges = {sortedByMember, sortedByRep};
         MMseqsNode::removeExchanges(sortedByRep, sortedByRep, exchanges, phaseValues);
-        MMseqsNode::writeNodeLog(par.db3 + "_tsv");
+        MMseqsNode::writeNodeLog(cluDb + "_tsv");
         return EXIT_SUCCESS;
     }
 
@@ -407,7 +408,6 @@ int createtsv(int argc, const char **argv, const Command &command) {
     DBReader<DBKeyType> * queryDB = qDbrHeader.sequenceReader;
     DBReader<DBKeyType> * targetDB = NULL;
     bool sameDB = (par.db2.compare(par.db1) == 0);
-    const bool hasTargetDB = par.filenames.size() > 3;
     DBReader<DBKeyType>::Index * qHeaderIndex = qDbrHeader.sequenceReader->getIndex();
     DBReader<DBKeyType>::Index * tHeaderIndex = NULL;
 

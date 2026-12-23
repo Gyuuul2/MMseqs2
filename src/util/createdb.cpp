@@ -17,7 +17,6 @@
 
 #include "zstd/contrib/seekable_format/zstd_seekable.h"
 #include <sys/stat.h>
-#include <sys/statvfs.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <algorithm>
@@ -1016,39 +1015,17 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     }
 
     // spool to local flash if every node has room
-    struct stat dbStat;
-    if (fstat(fileno(dataFiles[SEQUENCE_DATA]), &dbStat) != 0) {
-        Debug(Debug::ERROR) << "Cannot stat " << dataFileNames[SEQUENCE_DATA] << "\n";
-        EXIT(EXIT_FAILURE);
-    }
-    std::string reason = par.localTmp.empty() ? "no --local-tmp" : "";
+    std::string reason = par.localTmp.empty() ? "no --local-tmp" : MMseqsNode::checkLocalTmp(par.localTmp, dataFileNames[SEQUENCE_DATA]);
     std::string localDevice = "none";
-    size_t localFreeSize = 0;
-    if (par.localTmp.empty() == false) {
-        if (FileUtil::makeDir(par.localTmp.c_str()) == false && FileUtil::directoryExists(par.localTmp.c_str()) == false) {
-            Debug(Debug::ERROR) << "Cannot create local tmp dir " << par.localTmp << "\n";
-            EXIT(EXIT_FAILURE);
-        }
-        int fd = open(par.localTmp.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        StorageKind storage = getStorageKind(fd);
-        struct stat localStat;
-        struct statvfs fs;
-        if (fd < 0 || fstat(fd, &localStat) != 0 || fstatvfs(fd, &fs) != 0) {
-            reason = "it cannot be read";
-        } else if (storage != STORAGE_LOCAL_FLASH) {
-            reason = std::string("it is on ") + getStorageName(storage) + ", not local flash";
-        } else if (localStat.st_dev == dbStat.st_dev) {
-            reason = "it is on the device of the database";
-        } else {
-            char host[256] = "";
-            gethostname(host, sizeof(host) - 1);
-            localDevice = std::string(host) + ":" + SSTR((size_t) localStat.st_dev);
-            localFreeSize = (size_t) fs.f_bavail * fs.f_frsize;
-        }
-        if (fd >= 0 && close(fd) != 0) {
-            Debug(Debug::ERROR) << "Cannot close " << par.localTmp << "\n";
-            EXIT(EXIT_FAILURE);
-        }
+    size_t localFreeSize = reason.empty() ? FileUtil::getAvailableSpace(par.localTmp.c_str()) : 0;
+    struct stat localStat;
+    if (reason.empty() && (localFreeSize == SIZE_MAX || stat(par.localTmp.c_str(), &localStat) != 0)) {
+        reason = "it cannot be read";
+        localFreeSize = 0;
+    } else if (reason.empty()) {
+        char host[256] = "";
+        gethostname(host, sizeof(host) - 1);
+        localDevice = std::string(host) + ":" + SSTR((size_t) localStat.st_dev);
     }
     std::string nodeSpools = MMseqsNode::barrier(dataFile + ".local_tmp", SSTR(spoolSize) + "\t" + SSTR(localFreeSize) + "\t" + localDevice + "\t" + reason + "\n");
     bool hasLocalTmp = false;

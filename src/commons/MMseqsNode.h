@@ -56,7 +56,7 @@ public:
     }
 
     static void reportUnusableLocalTmp(const std::string &reason);
-    static std::string checkLocalTmp(const Parameters &par);
+    static std::string checkLocalTmp(const std::string &localTmp, const std::string &dbFile);
 
     class WaitWarning {
     public:
@@ -222,10 +222,7 @@ public:
     static void readExchangeTableColumns(int fd, const std::string &fileName, size_t tableOffset, size_t flushCount, size_t column, std::vector<size_t> &offsets);
     static size_t closeExchangeTableFile(FILE *file, const std::string &fileName, const std::vector<size_t> &flushOffsets, size_t columns, size_t tableOffset);
     static int openExchangeTableFile(const std::string &fileName, size_t &tableOffset, size_t &flushCount);
-    static size_t getExchangeFileOffset(size_t offset, size_t ownBegin, size_t ownEnd) {
-        return offset - (std::min(offset, ownEnd) - std::min(offset, ownBegin));
-    }
-    static void addExchangeFlush(std::vector<size_t> &indexData, size_t &writtenSize, const std::vector<size_t> &nodeOffsets, size_t ownBegin, size_t ownEnd, size_t lineBegin, size_t lineEnd);
+    static void addExchangeFlush(std::vector<size_t> &indexData, size_t &writtenSize, const std::vector<size_t> &nodeOffsets, size_t lineBegin, size_t lineEnd);
     static void keepOwnExchangeRecords(const std::string &exchange, char *records, size_t size);
     static void addSentExchangeBytes(size_t size, size_t otherNodeSize);
     static std::string closeExchange(FILE *file, const std::string &fileName, const std::string &indexFile, const std::vector<size_t> &indexData);

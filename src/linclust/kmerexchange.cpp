@@ -105,26 +105,17 @@ static void releaseFileGroups(const Parameters &par, const std::vector<std::stri
     }
 }
 
-static size_t planPasses(const std::vector<size_t> &itemSizes, size_t passLimit, std::vector<size_t> &passOffsets, std::vector<size_t> &passSizes) {
+static void planPasses(const std::vector<size_t> &itemSizes, size_t passLimit, std::vector<size_t> &passOffsets, std::vector<size_t> &passSizes) {
     passOffsets.assign(1, 0);
     passSizes.assign(1, 0);
-    size_t maxPassSize = 0;
     for (size_t item = 0; item < itemSizes.size(); item++) {
         if (item > passOffsets.back() && passSizes.back() + itemSizes[item] > passLimit) {
             passOffsets.push_back(item);
             passSizes.push_back(0);
         }
         passSizes.back() += itemSizes[item];
-        if (passSizes.back() <= passLimit) {
-            maxPassSize = std::max(maxPassSize, passSizes.back());
-        }
     }
     passOffsets.push_back(itemSizes.size());
-    return maxPassSize;
-}
-
-static size_t getPassLimit(size_t memory) {
-    return memory / 3 / sizeof(size_t) * sizeof(size_t);
 }
 
 struct SeedMemberFile {
@@ -268,8 +259,8 @@ static bool compareKmerHash(const PackedKmerPosition &kmer, uint64_t hash) {
     return static_cast<uint64_t>(kmer.getKmer()) < hash;
 }
 
-static size_t addKeySplits(const Parameters &par, DBReader<DBKeyType> &seqDbr, const KmerExchange &exchange, size_t dbFrom, size_t from, size_t to, size_t kmerCapacity,
-                           std::vector<size_t> &keySplitOffsets) {
+static void addKeySplits(const Parameters &par, DBReader<DBKeyType> &seqDbr, const KmerExchange &exchange, size_t dbFrom, size_t from, size_t to, size_t kmerCapacity,
+                         std::vector<size_t> &keySplitOffsets) {
     // ids must fit next to the other record fields
     unsigned int kmerRecordBits = std::max(64u, 64 - exchange.kmerLowBits + exchange.adjKeyBits);
     size_t keyLimit = (1ULL << (128 - 1 - kmerRecordBits - exchange.strandBits - exchange.posBits)) - 1;
@@ -1354,7 +1345,7 @@ static const KeySplitKmers &getKeySplitKmers(Parameters &par, DBReader<DBKeyType
     std::vector<BatchReader::ReadRequest> &copyReads = copy.keySplitCopyReads[ownKeySplit];
     bool isWritingCopy = copyState == NOT_COPIED_YET && (keptCapacity > 0 || pref.isKeeping == false) && copy.isCopying;
     if (isWritingCopy && copy.fds.empty()) {
-        std::string reason = MMseqsNode::checkLocalTmp(par);
+        std::string reason = MMseqsNode::checkLocalTmp(par.localTmp, par.db1Index);
         size_t freeSize = FileUtil::getAvailableSpace(par.localTmp.c_str());
         if (reason.empty() && freeSize == SIZE_MAX) {
             reason = "its free space is unknown";
@@ -4160,7 +4151,7 @@ static void kmermatcherKeySplitPref(Parameters &par, DBReader<DBKeyType> &seqDbr
     localExchange.heldSize = 0;
     std::string localTmpReason = "it is not local flash";
     if (spill.nodes > 0) {
-        localTmpReason = MMseqsNode::checkLocalTmp(par);
+        localTmpReason = MMseqsNode::checkLocalTmp(par.localTmp, par.db1Index);
         struct stat localTmpStat, sharedStat;
         if (localTmpReason.empty() && stat(par.localTmp.c_str(), &localTmpStat) == 0 && stat(FileUtil::dirName(par.db2).c_str(), &sharedStat) == 0
             && localTmpStat.st_dev == sharedStat.st_dev) {
@@ -4648,7 +4639,8 @@ void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatr
 
     exchange.fileKeyOffsets = seqDbr.getFileKeyOffsets(MMseqsNode::count);
     exchange.hasRepresentativeBits = representativeCount < seqDbr.getSize();
-    exchange.hasSeedMembers = seedMemberCount > 0;
+    // seed members have no k-mer positions
+    exchange.hasSeedMembers = seedMemberCount > 0 && par.diagonalMode != Parameters::DIAGONAL_MODE_KMER;
     seqDbr.setBlockCacheSize(0);
     // the master writes the dbtype last
     if (MMseqsNode::isMaster()) {
@@ -4699,7 +4691,7 @@ void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatr
     if (exchange.hasSeedMembers) {
         MMseqsNode::addPhaseTime(values, "waiting for the other nodes to send cluster members", timer);
     }
-    size_t minPassLimit = std::max((size_t) 1, getPassLimit(minMemoryLimit));
+    size_t minPassLimit = std::max((size_t) 1, minMemoryLimit / 3 / sizeof(size_t) * sizeof(size_t));
     if (par.localTmp.empty() == false && localNodes == 0) {
         MMseqsNode::reportUnusableLocalTmp("Cannot keep k-mer groups in --local-tmp " + par.localTmp + ": it is not local flash");
     }

@@ -3193,7 +3193,6 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
 #ifdef OPENMP
             thread_idx = static_cast<unsigned int>(omp_get_thread_num());
 #endif
-            threadRecordKeys[thread_idx].clear();
 #pragma omp for schedule(dynamic, 100)
             for (size_t i = sequences.begin; i < sequences.end; i++) {
                 // entries of a record stay unset until its keys are placed
@@ -3236,6 +3235,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
 #pragma omp for schedule(static) nowait
             for (size_t thread = 0; thread < threadRecordKeys.size(); thread++) {
                 std::copy(threadRecordKeys[thread].begin(), threadRecordKeys[thread].end(), recordKeys.begin() + threadRecordKeyOffsets[thread]);
+                threadRecordKeys[thread].clear();
             }
         }
         SORT_PARALLEL(recordKeys.begin(), recordKeys.end());
@@ -5302,7 +5302,7 @@ int align2clustLinfinity(Parameters &par) {
     std::string localDir;
     ServedBlockCopy servedBlockCopy;
     if (isCopyingServedBlocks) {
-        std::string localTmpReason = MMseqsNode::checkLocalTmp(par);
+        std::string localTmpReason = MMseqsNode::checkLocalTmp(par.localTmp, par.db1Index);
         if (localTmpReason.empty()) {
             const std::vector<size_t> &blockKeyOffsets = blockDbr.getBlockKeyOffsets();
             const DBReader<DBKeyType>::Index *blockIndex = blockDbr.getIndex();
@@ -5380,7 +5380,7 @@ int align2clustLinfinity(Parameters &par) {
 
     std::string setCoverPrefix = par.db3;
     if ((MMseqsNode::isMaster() || isAligningNode) && par.clusteringMode == Parameters::SET_COVER && par.localTmp.empty() == false) {
-        std::string localTmpReason = MMseqsNode::checkLocalTmp(par);
+        std::string localTmpReason = MMseqsNode::checkLocalTmp(par.localTmp, par.db1Index);
         if (localTmpReason.empty()) {
             setCoverPrefix = par.localTmp + "/" + FileUtil::baseName(par.db3);
         } else if (par.localTmpFallback == false) {
