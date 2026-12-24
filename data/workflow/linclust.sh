@@ -21,28 +21,13 @@ SOURCE="$INPUT"
 if [ "$LINCLUST_MODULE" = "linclust2" ]; then
     # 0. clusthash
     if [ -n "$CLUSTHASH" ]; then
-        if notExists "${TMP_PATH}/input_clusthash.dbtype"; then
-            # shellcheck disable=SC2086
-            $RUNNER "$MMSEQS" clusthash "$INPUT" "${TMP_PATH}/input_clusthash" ${CLUSTHASH_PAR} \
-                || fail "clusthash died"
-        fi
-
         if notExists "${TMP_PATH}/input_clusthash_clust.dbtype"; then
             # shellcheck disable=SC2086
-            $RUNNER "$MMSEQS" clust "$INPUT" "${TMP_PATH}/input_clusthash" "${TMP_PATH}/input_clusthash_clust" ${CLUSTHASH_CLUST_PAR} \
-                || fail "clusthash-based clust died"
+            $RUNNER "$MMSEQS" clusthashfast "$INPUT" "${TMP_PATH}/input_clusthash_clust" ${CLUSTHASHFAST_PAR} \
+                || fail "clusthashfast died"
         fi
 
-        awk '{print $1}' "${TMP_PATH}/input_clusthash_clust.index" \
-            > "${TMP_PATH}/order_clusthash_redundancy"
-
-        if notExists "${TMP_PATH}/input_clusthash_redundancy.dbtype"; then
-            # shellcheck disable=SC2086
-            "$MMSEQS" createsubdb "${TMP_PATH}/order_clusthash_redundancy" "$SOURCE" \
-                "${TMP_PATH}/input_clusthash_redundancy" ${VERBOSITY} --subdb-mode 1 \
-                || fail "createsubdb (clusthash representatives) died"
-        fi
-        INPUT="${TMP_PATH}/input_clusthash_redundancy"
+        INPUT="${TMP_PATH}/input_clusthash_clust_redundancy"
     fi
 
     # 1. k-mer matching
@@ -74,32 +59,40 @@ if [ "$LINCLUST_MODULE" = "linclust2" ]; then
     fi
 
     # 3. Refinement pass: re-cluster representative sequences
-    if notExists "${TMP_PATH}/input_rep.dbtype"; then
-        # shellcheck disable=SC2086
-        "$MMSEQS" createsubdb "$CLUDB" "$INPUT" "${TMP_PATH}/input_rep" ${VERBOSITY} --subdb-mode 1 \
-            || fail "createsubdb (representatives) died"
-    fi
+    if [ "$LINCLUST_ITERATIONS" -ge 2 ]; then
+        if notExists "${TMP_PATH}/input_rep.dbtype"; then
+            # shellcheck disable=SC2086
+            "$MMSEQS" createsubdb "$CLUDB" "$INPUT" "${TMP_PATH}/input_rep" ${VERBOSITY} --subdb-mode 1 \
+                || fail "createsubdb (representatives) died"
+        fi
 
-    if notExists "${TMP_PATH}/pref_rep.dbtype"; then
-        # shellcheck disable=SC2086
-        $RUNNER "$MMSEQS" kmermatcher "${TMP_PATH}/input_rep" "${TMP_PATH}/pref_rep" ${KMERMATCHER_PAR2} \
-            || fail "kmermatcher (representatives) died"
-    fi
+        if notExists "${TMP_PATH}/pref_rep.dbtype"; then
+            # shellcheck disable=SC2086
+            $RUNNER "$MMSEQS" kmermatcher "${TMP_PATH}/input_rep" "${TMP_PATH}/pref_rep" ${KMERMATCHER_PAR2} \
+                --filter-cludb-file "$CLUDB" \
+                --filter-seqdb-file "$SOURCE" \
+                || fail "kmermatcher (representatives) died"
+        fi
 
-    if notExists "${TMP_PATH}/clu_rep.dbtype"; then
-        # shellcheck disable=SC2086
-        $RUNNER "$MMSEQS" align2clust "${TMP_PATH}/input_rep" "${TMP_PATH}/pref_rep" "${TMP_PATH}/clu_rep" \
-            ${ALIGN2CLUST_PAR} \
-            --filter-cludb-file "$CLUDB" \
-            --filter-seqdb-file "$SOURCE" \
-            || fail "align2clust (representatives) died"
-    fi
+        if notExists "${TMP_PATH}/clu_rep.dbtype"; then
+            # shellcheck disable=SC2086
+            $RUNNER "$MMSEQS" align2clust "${TMP_PATH}/input_rep" "${TMP_PATH}/pref_rep" "${TMP_PATH}/clu_rep" \
+                ${ALIGN2CLUST_PAR} \
+                --filter-cludb-file "$CLUDB" \
+                --filter-seqdb-file "$SOURCE" \
+                || fail "align2clust (representatives) died"
+        fi
 
-    if notExists "$2.dbtype"; then
+        if notExists "$2.dbtype"; then
+            # shellcheck disable=SC2086
+            "$MMSEQS" mergeclusters "$SOURCE" "$2" \
+                "$CLUDB" "${TMP_PATH}/clu_rep" $MERGECLU_PAR \
+                || fail "mergeclusters died"
+        fi
+    elif notExists "$2.dbtype"; then
         # shellcheck disable=SC2086
-        "$MMSEQS" mergeclusters "$SOURCE" "$2" \
-            "$CLUDB" "${TMP_PATH}/clu_rep" $MERGECLU_PAR \
-            || fail "mergeclusters died"
+        "$MMSEQS" mvdb "$CLUDB" "$2" ${VERBOSITY} \
+            || fail "mvdb (first round clustering) died"
     fi
 
     # Expose alignment results (only produced when --include-align-files is set).
@@ -276,14 +269,13 @@ if [ -n "$REMOVE_TMP" ]; then
         fi
         if [ -n "$CLUSTHASH" ]; then
             # shellcheck disable=SC2086
-            "$MMSEQS" rmdb "${TMP_PATH}/input_clusthash" ${VERBOSITY}
-            # shellcheck disable=SC2086
             "$MMSEQS" rmdb "${TMP_PATH}/input_clusthash_clust" ${VERBOSITY}
             # shellcheck disable=SC2086
-            "$MMSEQS" rmdb "${TMP_PATH}/input_clusthash_redundancy" ${VERBOSITY}
+            "$MMSEQS" rmdb "${TMP_PATH}/input_clusthash_clust_redundancy" ${VERBOSITY}
+            # shellcheck disable=SC2086
+            "$MMSEQS" rmdb "${TMP_PATH}/input_clusthash_clust_redundancy_h" ${VERBOSITY}
             # shellcheck disable=SC2086
             "$MMSEQS" rmdb "${TMP_PATH}/clu_merged" ${VERBOSITY}
-            rm -f "${TMP_PATH}/order_clusthash_redundancy"
         fi
         rm -f "${TMP_PATH}/linclust.sh"
     elif [ "$LINCLUST_MODULE" = "linclust1" ]; then
