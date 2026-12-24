@@ -131,6 +131,26 @@ public:
 
     static size_t countLines(const char *data, size_t length);
 
+    static inline size_t putVarint(char *buffer, uint64_t value) {
+        size_t bytes = 0;
+        for (; value >= 0x80; value >>= 7) {
+            buffer[bytes++] = static_cast<char>(value | 0x80);
+        }
+        buffer[bytes++] = static_cast<char>(value);
+        return bytes;
+    }
+
+    static inline uint64_t getVarint(const char *&data) {
+        uint64_t value = 0;
+        for (unsigned int shift = 0;; shift += 7) {
+            unsigned char byte = static_cast<unsigned char>(*data++);
+            value |= static_cast<uint64_t>(byte & 0x7F) << shift;
+            if (byte < 0x80) {
+                return value;
+            }
+        }
+    }
+
     static size_t ompCountLines(const char *data, size_t length, unsigned int threads);
 
     static int readMapping(std::string mappingFilename, std::vector<std::pair<unsigned int, unsigned int> > & mapping);
@@ -425,5 +445,19 @@ public:
 
     static void reserveMemory(size_t bytes, size_t memoryLimit);
     static void releaseMemory(size_t bytes);
+
+    // evenly spaced seed members go to the front
+    template <typename T, typename Compare>
+    static size_t pickSeedMembers(std::vector<T> &members, size_t seedMembersPerRep, Compare compare) {
+        size_t memberCount = std::min(members.size(), seedMembersPerRep);
+        typename std::vector<T>::iterator unranked = members.begin();
+        for (size_t m = 0; m < memberCount; m++) {
+            typename std::vector<T>::iterator rank = members.begin() + (m + 1) * members.size() / (memberCount + 1);
+            std::nth_element(unranked, rank, members.end(), compare);
+            unranked = rank + 1;
+            std::iter_swap(members.begin() + m, rank);
+        }
+        return memberCount;
+    }
 };
 #endif

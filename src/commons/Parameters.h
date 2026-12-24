@@ -613,6 +613,9 @@ public:
     int diagonalMode;
     int align2clustAlignerMode;
     int alignerMode;
+    bool kmerPosFilter;
+    int kmerScoreMode;
+    int seedMembersPerRep;
     bool clustHash;
     int linclustVersion;
     int clusterVersion;
@@ -985,8 +988,11 @@ public:
     PARAMETER(PARAM_DIAGONAL_MODE)
     PARAMETER(PARAM_ALIGN2CLUST_ALIGNER_MODE)
     PARAMETER(PARAM_ALIGNER_MODE)
+    PARAMETER(PARAM_KMER_POS_FILTER)
     PARAMETER(PARAM_USE_PARALLELISM)
     PARAMETER(PARAM_NEED_WRITEBUFFER)
+    PARAMETER(PARAM_KMER_SCORE_MODE)
+    PARAMETER(PARAM_SEED_MEMBER_PER_REP)
     PARAMETER(PARAM_CLUST_HASH)
     PARAMETER(PARAM_LINCLUST_VERSION)
     PARAMETER(PARAM_CLUSTER_VERSION)
