@@ -5,6 +5,7 @@
 #include "CommandCaller.h"
 #include "ByteParser.h"
 #include "FileUtil.h"
+#include "DBReader.h"
 
 #include <map>
 #include <iomanip>
@@ -2351,6 +2352,7 @@ void Parameters::checkIfDatabaseIsValid(const Command& command, int argc, const 
                     }
                 }
                 int dbtype = FileUtil::parseDbType(filenames[fileIdx].c_str());
+                DBReader<DBKeyType>::checkIndexFormat(filenames[fileIdx].c_str(), dbtype);
                 if (db.specialType & DbType::NEED_HEADER && FileUtil::fileExists((filenames[fileIdx] + "_h.dbtype").c_str()) == false && Parameters::isEqualDbtype(dbtype, Parameters::DBTYPE_INDEX_DB) == false) {
                     printParameters(command.cmd, argc, argv, *command.params);
                     Debug(Debug::ERROR) << "Database " << filenames[fileIdx] << " needs header information\n";
