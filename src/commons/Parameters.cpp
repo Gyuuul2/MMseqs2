@@ -2340,6 +2340,7 @@ void Parameters::checkIfDatabaseIsValid(const Command& command, int argc, const 
                     continue;
                 }
 
+                FileUtil::refreshDirectory(filenames[fileIdx]);
                 if (filenames[fileIdx] != "stdin" && FileUtil::fileExists((filenames[fileIdx]).c_str()) == false && FileUtil::fileExists((filenames[fileIdx] + ".dbtype").c_str()) == false) {
                     regex_t regex;
                     compileRegex(&regex, "[a-zA-Z][a-zA-Z0-9+-.]*:\\/\\/");

@@ -1069,7 +1069,7 @@ typedef void (*DbAction)(const std::string &, const std::string &);
 void copyLinkDb(const std::string &databaseName, const std::string &outDb, DBFiles::Files dbFilesFlags, DbAction action) {
     if (dbFilesFlags & DBFiles::DATA) {
         std::vector<std::string> names = FileUtil::findDatafiles(databaseName.c_str());
-        if (names.size() == 1) {
+        if (names.size() == 1 && names[0] == databaseName) {
             action(names[0], outDb);
         } else {
             for (size_t i = 0; i < names.size(); i++) {
@@ -1114,9 +1114,11 @@ void copyLinkDb(const std::string &databaseName, const std::string &outDb, DBFil
     };
 
     for (size_t i = 0; i < ARRAY_SIZE(suffices); ++i) {
-        std::string file = databaseName + suffices[i].suffix;
-        if (dbFilesFlags & suffices[i].flag && FileUtil::fileExists(file.c_str())) {
-            action(file, outDb + suffices[i].suffix);
+        if (dbFilesFlags & suffices[i].flag) {
+            std::vector<std::string> names = FileUtil::findDatafiles((databaseName + suffices[i].suffix).c_str());
+            for (size_t j = 0; j < names.size(); j++) {
+                action(names[j], outDb + names[j].substr(databaseName.size()));
+            }
         }
     }
 }
