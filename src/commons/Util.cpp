@@ -602,6 +602,24 @@ bool Util::canBeCovered(const float covThr, const int covMode, float queryLength
     }
 }
 
+float Util::computeMinOverlap(float covThr, int covMode, float queryLength, float targetLength) {
+    switch (covMode) {
+        case Parameters::COV_MODE_BIDIRECTIONAL:
+            return covThr * std::max(queryLength, targetLength);
+        case Parameters::COV_MODE_QUERY:
+            return covThr * queryLength;
+        case Parameters::COV_MODE_TARGET:
+            return covThr * targetLength;
+        default:
+            return 0.0f;
+    }
+}
+
+bool Util::canBeCoveredOnDiagonal(float covThr, int covMode, int queryLength, int targetLength, int diagonal) {
+    int overlap = std::min(queryLength, targetLength + diagonal) - std::max(0, diagonal);
+    return static_cast<float>(overlap) >= computeMinOverlap(covThr, covMode, static_cast<float>(queryLength), static_cast<float>(targetLength));
+}
+
 bool Util::hasCoverage(float covThr, int covMode, float queryCov, float targetCov){
     switch (covMode) {
         case Parameters::COV_MODE_BIDIRECTIONAL:
@@ -690,6 +708,21 @@ uint64_t Util::revComplement(const uint64_t kmer, const int k) {
 
 }
 
+std::string Util::formatBytes(size_t bytes) {
+    if (bytes < 1024) {
+        return SSTR(bytes) + "B";
+    }
+    const char units[] = "KMGTPE";
+    double value = bytes / 1024.0;
+    size_t unit = 0;
+    // %.1f prints 1023.95 and up as 1024.0
+    for (; value >= 1023.95 && unit + 1 < sizeof(units) - 1; unit++) {
+        value /= 1024;
+    }
+    char buffer[32];
+    snprintf(buffer, sizeof(buffer), "%.1f%c", value, units[unit]);
+    return buffer;
+}
 size_t Util::computeMemory(size_t limit) {
     size_t memoryLimit;
     if (limit > 0) {
