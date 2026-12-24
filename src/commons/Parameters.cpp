@@ -173,6 +173,7 @@ Parameters::Parameters():
         PARAM_NUM_COUNTS(PARAM_NUM_COUNTS_ID, "--num-count-table", "Number of count table based center swapping", "Number of count table based center swapping", typeid(int), (void *) &countTableIteration, "^[0-9]{1}[0-9]*$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_INCLUDE_ADJACENCY(PARAM_INCLUDE_ADJACENCY_ID, "--include-adjacency", "Include adjacency based center swapping", "Include adjacency based center swapping", typeid(bool), (void *) &includeAdjacency, "", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_NUM_ADJACENCY(PARAM_NUM_ADJACENCY_ID, "--num-adjacency", "Number of adjacency based center swapping", "Number of adjacency based center swapping", typeid(int), (void *) &adjIteration, "^[0-9]{1}[0-9]*$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_LINCLUST_ITERATIONS(PARAM_LINCLUST_ITERATIONS_ID, "--linclust-iterations", "Linclust iterations", "Number of linclust2 rounds, round 2 reclusters the round 1 representatives with spaced k-mers and 0.1 more --kmer-per-seq-scale (1 from --min-seq-id 0.7 and for nucleotides)", typeid(int), (void *) &linclustIterations, "^[1-2]$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_DIAGONAL_MODE(PARAM_DIAGONAL_MODE_ID, "--diagonal-mode", "Diagonal mode", "0: diagonal of the k-mer match or prefilter hit\n1: best diagonal of an ungapped scan (linclust2 uses 1 for proteins)", typeid(int), (void *) &diagonalMode, "^[0-1]{1}$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_ALIGN2CLUST_ALIGNER_MODE(PARAM_ALIGN2CLUST_ALIGNER_MODE_ID, "--align2clust-aligner-mode", "Align2clust aligner mode", "0: Farrar forward pass, then Farrar or block aligner backward pass and traceback\n1: forward pass and traceback of several targets at once (SWIPE), also the seed extensions of the representative targets", typeid(int), (void *) &align2clustAlignerMode, "^[0-1]{1}$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
         PARAM_ALIGNER_MODE(PARAM_ALIGNER_MODE_ID, "--aligner-mode", "Aligner mode", "0: Farrar forward pass, then Farrar or block aligner backward pass and traceback\n1: SWIPE forward pass for full batches of targets, then the same backward pass and traceback as 0", typeid(int), (void *) &alignerMode, "^[0-1]$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
@@ -488,6 +489,7 @@ Parameters::Parameters():
     align2clust.push_back(&PARAM_CLUSTER_MODE);
     align2clust.push_back(&PARAM_FILTER_CLUDB_FILE);
     align2clust.push_back(&PARAM_FILTER_SEQDB_FILE);
+    align2clust.push_back(&PARAM_LOCAL_TMP);
     align2clust.push_back(&PARAM_INCLUDE_ALIGN_FILES);
     align2clust.push_back(&PARAM_DIAGONAL_MODE);
     align2clust.push_back(&PARAM_ALIGN2CLUST_ALIGNER_MODE);
@@ -672,6 +674,7 @@ Parameters::Parameters():
     createtsv.push_back(&PARAM_IDX_SEQ_SRC);
     createtsv.push_back(&PARAM_DB_OUTPUT);
     createtsv.push_back(&PARAM_PRELOAD_MODE);
+    createtsv.push_back(&PARAM_SPLIT_MEMORY_LIMIT);
     createtsv.push_back(&PARAM_THREADS);
     createtsv.push_back(&PARAM_COMPRESSED);
     createtsv.push_back(&PARAM_V);
@@ -928,6 +931,7 @@ Parameters::Parameters():
     createdb.push_back(&PARAM_PARALLEL_READ);
     createdb.push_back(&PARAM_ID_OFFSET);
     createdb.push_back(&PARAM_SPLIT_MEMORY_LIMIT);
+    createdb.push_back(&PARAM_LOCAL_TMP);
     createdb.push_back(&PARAM_THREADS);
     createdb.push_back(&PARAM_COMPRESSED);
     createdb.push_back(&PARAM_MASK_RESIDUES);
@@ -954,6 +958,7 @@ Parameters::Parameters():
 
     // result2flat
     result2flat.push_back(&PARAM_USE_HEADER);
+    result2flat.push_back(&PARAM_SPLIT_MEMORY_LIMIT);
     result2flat.push_back(&PARAM_THREADS);
     result2flat.push_back(&PARAM_V);
 
@@ -1136,6 +1141,7 @@ Parameters::Parameters():
     kmermatcher.push_back(&PARAM_MAX_SEQ_LEN);
     kmermatcher.push_back(&PARAM_HASH_SHIFT);
     kmermatcher.push_back(&PARAM_SPLIT_MEMORY_LIMIT);
+    kmermatcher.push_back(&PARAM_LOCAL_TMP);
     kmermatcher.push_back(&PARAM_INCLUDE_ONLY_EXTENDABLE);
     kmermatcher.push_back(&PARAM_IGNORE_MULTI_KMER);
     kmermatcher.push_back(&PARAM_THREADS);
@@ -1308,6 +1314,9 @@ Parameters::Parameters():
     // createsubdb
     createsubdb.push_back(&PARAM_SUBDB_MODE);
     createsubdb.push_back(&PARAM_ID_MODE);
+    createsubdb.push_back(&PARAM_SPLIT_MEMORY_LIMIT);
+    createsubdb.push_back(&PARAM_SEED_MEMBER_PER_REP);
+    createsubdb.push_back(&PARAM_THREADS);
     createsubdb.push_back(&PARAM_V);
 
     // renamedbkeys
@@ -1558,6 +1567,7 @@ Parameters::Parameters():
     linclustworkflow.push_back(&PARAM_SWITCH_CONSENSUS_REP);
     linclustworkflow.push_back(&PARAM_CLUST_HASH);
     linclustworkflow.push_back(&PARAM_REMOVE_TMP_FILES);
+    linclustworkflow.push_back(&PARAM_LINCLUST_ITERATIONS);
     linclustworkflow.push_back(&PARAM_REUSELATEST);
     linclustworkflow.push_back(&PARAM_RUNNER);
 
@@ -2849,6 +2859,7 @@ void Parameters::setDefaults() {
     countTableScale = 0.1;
     includeAdjacency = true;
     adjIteration = 3;
+    linclustIterations = 2;
     diagonalMode = DIAGONAL_MODE_KMER;
     align2clustAlignerMode = ALIGNER_MODE_SWIPE;
     alignerMode = ALIGNER_MODE_FARRAR;

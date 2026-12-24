@@ -300,6 +300,10 @@ public:
     static const int SEQUENCE_SPLIT_MODE_SOFT = 1;
     static const int SEQUENCE_SPLIT_MODE_GPU = 2;
     static const int SEQUENCE_SPLIT_MODE_LENGTH_DESCENDING = 4;
+    static const int CLUST_LINEAR_DEFAULT_NUM_COUNT_TABLE = 2;
+    static const int CLUST_LINEAR_DEFAULT_NUM_ADJACENCY = 4;
+    static const int CLUST_LINEAR_SYMMETRIC_NUM_ADJACENCY = 1;
+    static const int CLUST_LINEAR2_NUM_ADJACENCY = 5;
     static constexpr float CLUST_LINEAR_DIAG_COV_SCALE = 0.95f;
     static constexpr float CLUST_LINEAR_DIAG_BAND_COV_SCALE = 0.9f; // align2clust --diagonal-mode 1 diagonal band
 
@@ -610,6 +614,7 @@ public:
     float countTableScale;
     bool includeAdjacency;
     int adjIteration;
+    int linclustIterations;
     int diagonalMode;
     int align2clustAlignerMode;
     int alignerMode;
@@ -985,6 +990,7 @@ public:
     PARAMETER(PARAM_NUM_COUNTS)
     PARAMETER(PARAM_INCLUDE_ADJACENCY)
     PARAMETER(PARAM_NUM_ADJACENCY)
+    PARAMETER(PARAM_LINCLUST_ITERATIONS)
     PARAMETER(PARAM_DIAGONAL_MODE)
     PARAMETER(PARAM_ALIGN2CLUST_ALIGNER_MODE)
     PARAMETER(PARAM_ALIGNER_MODE)
