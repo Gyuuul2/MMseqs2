@@ -225,78 +225,6 @@ std::string MMseqsNode::gatherRunFiles(const std::string &prefix) {
     return content;
 }
 
-void MMseqsNode::publishLog(FILE *file, const std::string &log, PolledFile &progress, size_t key, size_t size) {
-    if (fflush(file) != 0 || fsync(fileno(file)) != 0) {
-        Debug(Debug::ERROR) << "Cannot flush " << log << "\n";
-        EXIT(EXIT_FAILURE);
-    }
-    progress.publish(SSTR(key) + "\t" + SSTR(size) + "\n");
-}
-
-void MMseqsNode::publishLog(int &fd, const std::string &log, PolledFile &progress, size_t key, const char *data, size_t size, size_t offset) {
-    FileUtil::pwriteSynced(fd, log, O_WRONLY, data, size, offset);
-    progress.publish(SSTR(key) + "\t" + SSTR(offset + size) + "\n");
-}
-
-size_t MMseqsNode::waitForLog(const std::string &log) {
-    PolledFile progress(log + ".progress", true);
-    WaitWarning warning;
-    Timer waited;
-    std::string content;
-    while (progress.read(content) == false) {
-        sleepInWait(waited);
-        warning.check(progress.file);
-    }
-    const char *columns[2];
-    if (Util::getWordsOfLine((char *) content.c_str(), columns, 2) < 2) {
-        Debug(Debug::ERROR) << "Cannot read " << progress.file << "\n";
-        EXIT(EXIT_FAILURE);
-    }
-    return Util::fast_atoi<size_t>(columns[1]);
-}
-
-void MMseqsNode::readLog(const std::string &log, size_t from, size_t to, char *data) {
-    size_t size = to - from;
-    if (size == 0) {
-        return;
-    }
-    // NFS can expose the progress before the log
-    time_t failedSince = 0;
-    unsigned int attempts = 0;
-    for (unsigned int polls = 0; polls < 400;) {
-        int fd = FileUtil::openListedFile(log);
-        int error = (fd < 0) ? errno : 0;
-        bool isRead = false;
-        if (fd >= 0) {
-            int readError;
-            isRead = FileUtil::tryPreadAll(fd, data, size, from, readError) == size;
-            int closeError = (close(fd) != 0) ? errno : 0;
-            error = (readError != 0) ? readError : ((closeError != EINTR) ? closeError : 0);
-            isRead = isRead && closeError == 0;
-        }
-        // poll again for a missing log
-        if (error != 0 && (fd >= 0 || error != ENOENT)) {
-            if (FileUtil::canRetryRead(log, error, failedSince, attempts) == false) {
-                Debug(Debug::ERROR) << "Cannot " << ((fd < 0) ? "open " : "read ") << log << ": " << strerror(error) << "\n";
-                EXIT(EXIT_FAILURE);
-            }
-            continue;
-        }
-        if (isRead) {
-            return;
-        }
-        attempts = 0;
-        FileUtil::sleepBeforePoll(polls++);
-    }
-    Debug(Debug::ERROR) << "Cannot read " << log << " bytes " << from << " to " << to << ", the file is shorter. Run the same command again to redo this step\n";
-    EXIT(EXIT_FAILURE);
-}
-
-void MMseqsNode::removeLog(const std::string &log) {
-    FileUtil::removeSharedFile(log);
-    FileUtil::removeSharedFile(log + ".progress");
-}
-
 static std::string toHex(uint64_t value) {
     char buffer[17];
     snprintf(buffer, sizeof(buffer), "%016llx", static_cast<unsigned long long>(value));
@@ -320,7 +248,16 @@ static uint64_t getChunkHeaderChecksum(const LogChunkHeader &header) {
 void MMseqsNode::appendLog(LogWriter &log, size_t key, const char *data, size_t size) {
     LogChunkHeader header = { getExchangeFileMagic(), ++log.chunks, key, size, XXH64(data, size, 0), 0 };
     header.headerChecksum = getChunkHeaderChecksum(header);
-    FileUtil::pwriteSynced(log.fd, log.file, O_WRONLY | O_CREAT, data, size, log.offset, (const char *) &header, sizeof(header));
+    if (log.isSyncedPerChunk) {
+        FileUtil::pwriteSynced(log.fd, log.file, O_WRONLY | O_CREAT, data, size, log.offset, (const char *) &header, sizeof(header));
+    } else {
+        // no retry, a rewrite cannot restore the earlier unsynced chunks
+        if (log.fd < 0) {
+            log.fd = FileUtil::openSharedFd(log.file, O_WRONLY | O_CREAT);
+        }
+        FileUtil::pwriteAll(log.fd, log.file.c_str(), (const char *) &header, sizeof(header), log.offset);
+        FileUtil::pwriteAll(log.fd, log.file.c_str(), data, size, log.offset + sizeof(header));
+    }
     log.offset += sizeof(header) + size;
 }
 
@@ -437,7 +374,7 @@ MMseqsNode::PolledFile::~PolledFile() {
 
 void MMseqsNode::PolledFile::decideMode() {
     if (isModeKnown == false) {
-        isOpenedPerRead = isRenamedOnPublish || FileUtil::needsDirectoryRefresh(file);
+        isOpenedPerRead = FileUtil::needsDirectoryRefresh(file);
         isModeKnown = true;
     }
 }

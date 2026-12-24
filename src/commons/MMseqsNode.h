@@ -75,9 +75,7 @@ public:
     static void listDirectory(const std::string &directory, std::vector<std::string> &names);
 
     struct PolledFile {
-        PolledFile() : fd(-1), isModeKnown(false), isOpenedPerRead(false), isRenamedOnPublish(false), invalidLineSince(0), invalidLineAttempts(0) {}
-        explicit PolledFile(const std::string &file, bool isRenamedOnPublish = false)
-            : file(file), fd(-1), isModeKnown(false), isOpenedPerRead(false), isRenamedOnPublish(isRenamedOnPublish), invalidLineSince(0), invalidLineAttempts(0) {}
+        PolledFile() : fd(-1), isModeKnown(false), isOpenedPerRead(false), invalidLineSince(0), invalidLineAttempts(0) {}
         PolledFile(const PolledFile &) = delete;
         PolledFile &operator=(const PolledFile &) = delete;
         ~PolledFile();
@@ -90,24 +88,18 @@ public:
         int fd;
         bool isModeKnown;
         bool isOpenedPerRead;
-        bool isRenamedOnPublish;
         std::vector<char> buffer;
         time_t invalidLineSince;
         unsigned int invalidLineAttempts;
     };
 
-    static void publishLog(FILE *file, const std::string &log, PolledFile &progress, size_t key, size_t size);
-    static void publishLog(int &fd, const std::string &log, PolledFile &progress, size_t key, const char *data, size_t size, size_t offset);
-    static size_t waitForLog(const std::string &log);
-    static void readLog(const std::string &log, size_t from, size_t to, char *data);
-    static void removeLog(const std::string &log);
-
     struct LogWriter {
-        explicit LogWriter(const std::string &file) : file(file), fd(-1), chunks(0), offset(0) {}
+        explicit LogWriter(const std::string &file = "") : file(file), fd(-1), chunks(0), offset(0), isSyncedPerChunk(true) {}
         std::string file;
         int fd;
         uint64_t chunks;
         size_t offset;
+        bool isSyncedPerChunk;
     };
     struct LogReader {
         explicit LogReader(const std::string &file = "") : file(file), offset(0), chunks(0), key(0), failedSince(0), failedReads(0) {}

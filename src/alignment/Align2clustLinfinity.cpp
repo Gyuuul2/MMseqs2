@@ -1606,11 +1606,14 @@ struct AcceptedLog {
 };
 
 struct ClusteredLog {
-    FILE *file;
-    size_t bytes;
+    ClusteredLog() : firstBitsWord(0), buffer(NULL), bufferSize(0) { log.isSyncedPerChunk = false; }
+    MMseqsNode::LogWriter log;
     std::vector<uint64_t> bits;
     size_t firstBitsWord;
     char *buffer;
+    size_t bufferSize;
+    // set cover threads append in parallel
+    std::mutex bufferMutex;
 };
 
 struct AcceptedPairClustering {
@@ -1620,9 +1623,9 @@ struct AcceptedPairClustering {
 
     AcceptedPairClustering(int threads, size_t dbSize, size_t memoryLimit, const DBReader<DBKeyType> &seqDbr, const std::vector<unsigned int> &pageAlignNodes, int clusteringMode,
                            size_t paddedDbSize, size_t sizeClassCount, const std::string &accepted, const std::string &assignedKeysLog, const std::string &clusteredLogPrefix,
-                           const std::string &setCoverPrefix, const std::string &sharedPrefix, const std::string &assignedBits, bool hasWriterThread)
-        : idleMicroseconds(10000), isDone(false), threads(threads), dbSize(dbSize), seqDbr(seqDbr), pageAlignNodes(pageAlignNodes), clusteringMode(clusteringMode), paddedDbSize(paddedDbSize),
-          sizeClassCount(sizeClassCount), clusteredLogPrefix(clusteredLogPrefix), assignedBits(assignedBits),
+                           const std::string &setCoverPrefix, const std::string &sharedPrefix, bool hasWriterThread)
+        : idleMicroseconds(10000), isDone(false), threads(threads), seqDbr(seqDbr), pageAlignNodes(pageAlignNodes), clusteringMode(clusteringMode), paddedDbSize(paddedDbSize),
+          sizeClassCount(sizeClassCount),
           hasWriterThread(hasWriterThread), assignedWords((dbSize + 63) / 64), orderKeyEnd((sizeClassCount - 1) * paddedDbSize + dbSize),
           assigned(static_cast<uint64_t *>(mem_align(2 * 1024 * 1024, assignedWords * sizeof(uint64_t)))), threadAssignedKeys(threads),
           nodeClusteredLogs(MMseqsNode::count), nodeAcceptedLogs(MMseqsNode::count), assignedKeysOutput(assignedKeysLog),
@@ -1636,10 +1639,9 @@ struct AcceptedPairClustering {
         Util::adviseHugePages(assigned, assignedWords * sizeof(uint64_t));
         memset(assigned, 0, assignedWords * sizeof(uint64_t));
         for (size_t node = 0; node < MMseqsNode::count; node++) {
-            const ClusteredLog clusteredLog = { FileUtil::openAndDelete((clusteredLogPrefix + "." + SSTR(node)).c_str(), "w"), 0, std::vector<uint64_t>(), 0, new(std::nothrow) char[CLUSTERED_LOG_BUFFER_SIZE] };
-            Util::checkAllocation(clusteredLog.buffer, "Can not allocate clustered log buffer memory in align2clust");
-            setvbuf(clusteredLog.file, clusteredLog.buffer, _IOFBF, CLUSTERED_LOG_BUFFER_SIZE);
-            nodeClusteredLogs[node] = clusteredLog;
+            nodeClusteredLogs[node].log.file = clusteredLogPrefix + "." + SSTR(node);
+            nodeClusteredLogs[node].buffer = new(std::nothrow) char[CLUSTERED_LOG_BUFFER_SIZE];
+            Util::checkAllocation(nodeClusteredLogs[node].buffer, "Can not allocate clustered log buffer memory in align2clust");
             nodeAcceptedLogs[node].log.file = accepted + "." + SSTR(node);
         }
     }
@@ -1918,13 +1920,9 @@ struct AcceptedPairClustering {
                 // write the bits up to the first unclustered word
                 ClusteredLog &nodeFile = nodeClusteredLogs[node];
                 size_t wordCount = nodeAcceptedLogs[node].readSize / sizeof(uint64_t) / 64 - nodeFile.firstBitsWord;
-                if (wordCount > 0 && fwrite(nodeFile.bits.data(), sizeof(uint64_t), wordCount, nodeFile.file) != wordCount) {
-                    Debug(Debug::ERROR) << "Cannot write " << clusteredLogPrefix << "." << node << ". Please check the free disk space\n";
-                    EXIT(EXIT_FAILURE);
-                }
+                appendClusteredLog(nodeFile, (const char *) nodeFile.bits.data(), wordCount * sizeof(uint64_t));
                 nodeFile.bits.erase(nodeFile.bits.begin(), nodeFile.bits.begin() + wordCount);
                 nodeFile.firstBitsWord += wordCount;
-                nodeFile.bytes += wordCount * sizeof(uint64_t);
             }
         }
         MMseqsNode::printProgress(progress, clusteredOrderKey, stepRepOrderKey, orderKeyEnd);
@@ -1941,25 +1939,10 @@ struct AcceptedPairClustering {
         return taskLock.owns_lock() && step() == STEP_WORKED;
     }
 
-    size_t finish() {
+    size_t finish(uint64_t *&assignedKeyBits) {
         if (assignedKeysWriter.joinable()) {
             assignedKeysWriter.join();
         }
-        if (assignedKeyWords.empty() == false) {
-            assignedKeyWords.swap(writtenAssignedKeys);
-            writeAssignedKeys(orderKeyEnd);
-        }
-        // published logs are synced
-        if (assignedKeysOutput.fd >= 0) {
-            close(assignedKeysOutput.fd);
-        }
-        if (assignedBits.empty() == false) {
-            int assignedFd = FileUtil::openSharedFd(assignedBits, O_WRONLY | O_CREAT | O_TRUNC);
-            MMseqsNode::PolledFile assignedBitsProgress(assignedBits + ".progress", true);
-            MMseqsNode::publishLog(assignedFd, assignedBits, assignedBitsProgress, dbSize, (const char *) assigned, assignedWords * sizeof(uint64_t), 0);
-            close(assignedFd);
-        }
-        free(assigned);
         for (size_t file = 0; file < setFiles.size(); file++) {
             if (setFiles[file].fd >= 0) {
                 close(setFiles[file].fd);
@@ -1967,20 +1950,22 @@ struct AcceptedPairClustering {
             }
         }
         for (size_t node = 0; node < MMseqsNode::count; node++) {
-            const std::string clusteredLogFile = clusteredLogPrefix + "." + SSTR(node);
-            const std::vector<uint64_t> &bits = nodeClusteredLogs[node].bits;
-            if (bits.empty() == false && fwrite(bits.data(), sizeof(uint64_t), bits.size(), nodeClusteredLogs[node].file) != bits.size()) {
-                Debug(Debug::ERROR) << "Cannot write " << clusteredLogFile << ". Please check the free disk space\n";
-                EXIT(EXIT_FAILURE);
-            }
-            MMseqsNode::PolledFile clusteredProgress(clusteredLogFile + ".progress", true);
-            MMseqsNode::publishLog(nodeClusteredLogs[node].file, clusteredLogFile, clusteredProgress, dbSize, nodeClusteredLogs[node].bytes + bits.size() * sizeof(uint64_t));
-            if (fclose(nodeClusteredLogs[node].file) != 0) {
-                Debug(Debug::ERROR) << "Cannot close file " << clusteredLogFile << "\n";
-                EXIT(EXIT_FAILURE);
-            }
-            delete[] nodeClusteredLogs[node].buffer;
+            ClusteredLog &clusteredLog = nodeClusteredLogs[node];
+            appendClusteredLog(clusteredLog, (const char *) clusteredLog.bits.data(), clusteredLog.bits.size() * sizeof(uint64_t));
+            MMseqsNode::appendLog(clusteredLog.log, orderKeyEnd, clusteredLog.buffer, clusteredLog.bufferSize);
+            // one sync before close covers the unsynced chunks
+            FileUtil::closeSharedFd(clusteredLog.log.fd, clusteredLog.log.file);
+            delete[] clusteredLog.buffer;
         }
+        // nodes without representative bits read the assigned keys up to this end
+        assignedKeyWords.swap(writtenAssignedKeys);
+        writeAssignedKeys(orderKeyEnd);
+        // published logs are synced
+        if (assignedKeysOutput.fd >= 0) {
+            close(assignedKeysOutput.fd);
+        }
+        // mem_align memory, the caller frees it with free()
+        assignedKeyBits = assigned;
         return memberCount;
     }
 
@@ -2142,6 +2127,24 @@ private:
     void writeAssignedKeys(size_t clusteredKey) {
         MMseqsNode::appendLog(assignedKeysOutput, clusteredKey, (const char *) writtenAssignedKeys.data(), writtenAssignedKeys.size() * sizeof(uint64_t));
         isWritingAssignedKeys = false;
+    }
+
+    // a full buffer is one unsynced chunk of key 0
+    void appendClusteredLog(ClusteredLog &clusteredLog, const char *data, size_t size) {
+        if (size == 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(clusteredLog.bufferMutex);
+        for (size_t done = 0; done < size;) {
+            size_t copySize = std::min(size - done, CLUSTERED_LOG_BUFFER_SIZE - clusteredLog.bufferSize);
+            memcpy(clusteredLog.buffer + clusteredLog.bufferSize, data + done, copySize);
+            clusteredLog.bufferSize += copySize;
+            done += copySize;
+            if (clusteredLog.bufferSize == CLUSTERED_LOG_BUFFER_SIZE) {
+                MMseqsNode::appendLog(clusteredLog.log, 0, clusteredLog.buffer, clusteredLog.bufferSize);
+                clusteredLog.bufferSize = 0;
+            }
+        }
     }
 
     void resetKeyReps(size_t keyCount) {
@@ -2400,11 +2403,7 @@ private:
                     }
                     for (size_t node = 0; node < MMseqsNode::count; node++) {
                         const std::vector<ClusterPair> &pairs = nodePairs[node];
-                        if (pairs.empty() == false && fwrite(pairs.data(), sizeof(ClusterPair), pairs.size(), nodeClusteredLogs[node].file) != pairs.size()) {
-                            Debug(Debug::ERROR) << "Cannot write " << clusteredLogPrefix << "." << node << ". Please check the free disk space\n";
-                            EXIT(EXIT_FAILURE);
-                        }
-                        __sync_fetch_and_add(&nodeClusteredLogs[node].bytes, pairs.size() * sizeof(ClusterPair));
+                        appendClusteredLog(nodeClusteredLogs[node], (const char *) pairs.data(), pairs.size() * sizeof(ClusterPair));
                         __sync_fetch_and_add(&memberCount, pairs.size());
                     }
                 }
@@ -2468,14 +2467,11 @@ private:
     }
 
     const int threads;
-    const size_t dbSize;
     const DBReader<DBKeyType> &seqDbr;
     const std::vector<unsigned int> &pageAlignNodes;
     const int clusteringMode;
     const size_t paddedDbSize;
     const size_t sizeClassCount;
-    const std::string clusteredLogPrefix;
-    const std::string assignedBits;
     const bool hasWriterThread;
     const size_t assignedWords;
     const size_t orderKeyEnd;
@@ -2567,10 +2563,74 @@ struct ServedBlockCopy {
     std::vector<std::string> *copies;
 };
 
+struct AssignedKeyChunk {
+    const uint64_t *codes;
+    size_t codeBytes;
+    size_t firstKey;
+    size_t keyCount;
+    unsigned int keyDiffLowBits;
+};
+
+// the last step of the read gives the clustered key and the clustered size of this node
+static void addAssignedKeyChunks(const std::vector<uint64_t> &assignedKeyWords, std::vector<AssignedKeyChunk> &assignedKeyChunks, size_t &stepClusteredKey, size_t &stepClusteredSize) {
+    size_t headerWords = getAssignedKeysHeaderWords();
+    for (const uint64_t *step = assignedKeyWords.data(); step < assignedKeyWords.data() + assignedKeyWords.size();) {
+        stepClusteredKey = step[0];
+        stepClusteredSize = step[1 + MMseqsNode::rank];
+        size_t keyCount = step[1 + MMseqsNode::count];
+        size_t chunkCount = step[2 + MMseqsNode::count];
+        unsigned int keyDiffLowBits = step[3 + MMseqsNode::count];
+        size_t codeWords = step[4 + MMseqsNode::count];
+        const uint64_t *chunkTable = step + headerWords;
+        for (size_t chunk = 0; chunk < chunkCount; chunk++) {
+            size_t codeEnd = (chunk + 1 < chunkCount) ? chunkTable[2 * chunk + 3] : codeWords - 2 * chunkCount;
+            const AssignedKeyChunk keys = { chunkTable + 2 * chunkCount + chunkTable[2 * chunk + 1], (codeEnd - chunkTable[2 * chunk + 1]) * sizeof(uint64_t),
+                                            chunkTable[2 * chunk], std::min(ASSIGNED_CHUNK_KEYS, keyCount - chunk * ASSIGNED_CHUNK_KEYS), keyDiffLowBits };
+            assignedKeyChunks.push_back(keys);
+        }
+        step += headerWords + codeWords;
+    }
+}
+
+static void decodeAssignedKeyChunk(const AssignedKeyChunk &keys, std::vector<uint64_t *> &assignedPages, const std::string &assignedKeysLog) {
+    KmerCodeReader codeRead = { (char *) keys.codes, 0, 0, 0, -1, assignedKeysLog.c_str(), keys.codeBytes, 0, keys.codeBytes };
+    size_t key = keys.firstKey;
+    size_t batchKeys[PREFETCH_DISTANCE];
+    uint64_t *batchWords[PREFETCH_DISTANCE];
+    // prefetch the pages a few keys ahead
+    for (size_t first = 0; first < keys.keyCount; first += PREFETCH_DISTANCE) {
+        size_t batchCount = std::min(PREFETCH_DISTANCE, keys.keyCount - first);
+        for (size_t i = 0; i < batchCount; i++) {
+            key += (first + i > 0) ? getRice(codeRead, keys.keyDiffLowBits) + 1 : 0;
+            batchKeys[i] = key;
+            __builtin_prefetch(&assignedPages[key / ASSIGNED_PAGE_KEYS]);
+        }
+        for (size_t i = 0; i < batchCount; i++) {
+            uint64_t *page = __atomic_load_n(&assignedPages[batchKeys[i] / ASSIGNED_PAGE_KEYS], __ATOMIC_ACQUIRE);
+            if (page == NULL) {
+                uint64_t *newPage = new(std::nothrow) uint64_t[ASSIGNED_PAGE_KEYS / 64]();
+                Util::checkAllocation(newPage, "Can not allocate assigned page memory in align2clust");
+                // use the page another thread set first
+                if (__atomic_compare_exchange_n(&assignedPages[batchKeys[i] / ASSIGNED_PAGE_KEYS], &page, newPage, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    page = newPage;
+                } else {
+                    delete[] newPage;
+                }
+            }
+            batchWords[i] = &page[batchKeys[i] % ASSIGNED_PAGE_KEYS / 64];
+            __builtin_prefetch(batchWords[i], 1);
+        }
+        for (size_t i = 0; i < batchCount; i++) {
+            __atomic_fetch_or(batchWords[i], 1ULL << (batchKeys[i] % 64), __ATOMIC_RELAXED);
+        }
+    }
+}
+
 static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, TargetSplitReader &prefilterReader,
                             size_t memoryLimit, size_t masterMemoryLimit, size_t servedFileEntrySize, size_t representativeResidues,
                             size_t paddedDbSize, size_t sizeClassCount, const ClusterMemberLookup *memberLookup, ClusterMemberExchange *memberExchange,
-                            size_t memberKeyBudget, DBReader<DBKeyType> *memberDbr, int ioThreadCount, AcceptedPairClustering *clustering, ServedBlockCopy &servedBlockCopy) {
+                            size_t memberKeyBudget, DBReader<DBKeyType> *memberDbr, int ioThreadCount, AcceptedPairClustering *clustering, ServedBlockCopy &servedBlockCopy,
+                            std::vector<uint64_t *> &assignedPages, MMseqsNode::LogReader &assignedKeysInput, size_t assignedKeysReadSize) {
     Timer startTimer;
     unsigned int nodes = MMseqsNode::count;
     unsigned int rank = MMseqsNode::rank;
@@ -2611,7 +2671,6 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     };
     std::thread publishThread;
 
-    std::vector<uint64_t *> assignedPages(isAligningNode ? (dbSize + ASSIGNED_PAGE_KEYS - 1) / ASSIGNED_PAGE_KEYS : 0, NULL);
     const auto isAssigned = [&](size_t orderKey) {
         size_t key = orderKey % paddedDbSize;
         const uint64_t *page = __atomic_load_n(&assignedPages[key / ASSIGNED_PAGE_KEYS], __ATOMIC_ACQUIRE);
@@ -2635,50 +2694,10 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
 
     size_t clusteredOrderKey = 0;
     size_t clusteredAcceptedSize = 0;
-    size_t headerWords = getAssignedKeysHeaderWords();
     std::vector<uint64_t> assignedKeyWords;
-    MMseqsNode::LogReader assignedKeysInput(assignedKeysLog);
-    struct AssignedKeyChunk {
-        const uint64_t *codes;
-        size_t codeBytes;
-        size_t firstKey;
-        size_t keyCount;
-        unsigned int keyDiffLowBits;
-    };
     std::vector<AssignedKeyChunk> assignedKeyChunks;
     const std::function<void(size_t)> decodeAssignedKeys = [&](size_t chunk) {
-        const AssignedKeyChunk &keys = assignedKeyChunks[chunk];
-        KmerCodeReader codeRead = { (char *) keys.codes, 0, 0, 0, -1, assignedKeysLog.c_str(), keys.codeBytes, 0, keys.codeBytes };
-        size_t key = keys.firstKey;
-        size_t batchKeys[PREFETCH_DISTANCE];
-        uint64_t *batchWords[PREFETCH_DISTANCE];
-        // prefetch the pages a few keys ahead
-        for (size_t first = 0; first < keys.keyCount; first += PREFETCH_DISTANCE) {
-            size_t batchCount = std::min(PREFETCH_DISTANCE, keys.keyCount - first);
-            for (size_t i = 0; i < batchCount; i++) {
-                key += (first + i > 0) ? getRice(codeRead, keys.keyDiffLowBits) + 1 : 0;
-                batchKeys[i] = key;
-                __builtin_prefetch(&assignedPages[key / ASSIGNED_PAGE_KEYS]);
-            }
-            for (size_t i = 0; i < batchCount; i++) {
-                uint64_t *page = __atomic_load_n(&assignedPages[batchKeys[i] / ASSIGNED_PAGE_KEYS], __ATOMIC_ACQUIRE);
-                if (page == NULL) {
-                    uint64_t *newPage = new(std::nothrow) uint64_t[ASSIGNED_PAGE_KEYS / 64]();
-                    Util::checkAllocation(newPage, "Can not allocate assigned page memory in align2clust");
-                    // use the page another thread set first
-                    if (__atomic_compare_exchange_n(&assignedPages[batchKeys[i] / ASSIGNED_PAGE_KEYS], &page, newPage, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                        page = newPage;
-                    } else {
-                        delete[] newPage;
-                    }
-                }
-                batchWords[i] = &page[batchKeys[i] % ASSIGNED_PAGE_KEYS / 64];
-                __builtin_prefetch(batchWords[i], 1);
-            }
-            for (size_t i = 0; i < batchCount; i++) {
-                __atomic_fetch_or(batchWords[i], 1ULL << (batchKeys[i] % 64), __ATOMIC_RELAXED);
-            }
-        }
+        decodeAssignedKeyChunk(assignedKeyChunks[chunk], assignedPages, assignedKeysLog);
     };
 
     // buffer n is filled once the fetches use buffer n - 1
@@ -3491,7 +3510,6 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     bool isAligningDone = false;
 
     // the lock holder reads, other threads decode
-    const size_t assignedKeysReadSize = getStepWords(masterMemoryLimit) * sizeof(uint64_t);
     // one bounded read per call, the next call reads on
     const auto readAssignedKeys = [&]() {
         assignedKeyWords.clear();
@@ -3501,22 +3519,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         assignedKeyChunks.clear();
         size_t stepClusteredKey = 0;
         size_t stepClusteredSize = 0;
-        for (const uint64_t *step = assignedKeyWords.data(); step < assignedKeyWords.data() + assignedKeyWords.size();) {
-            stepClusteredKey = step[0];
-            stepClusteredSize = step[1 + MMseqsNode::rank];
-            size_t keyCount = step[1 + MMseqsNode::count];
-            size_t chunkCount = step[2 + MMseqsNode::count];
-            unsigned int keyDiffLowBits = step[3 + MMseqsNode::count];
-            size_t codeWords = step[4 + MMseqsNode::count];
-            const uint64_t *chunkTable = step + headerWords;
-            for (size_t chunk = 0; chunk < chunkCount; chunk++) {
-                size_t codeEnd = (chunk + 1 < chunkCount) ? chunkTable[2 * chunk + 3] : codeWords - 2 * chunkCount;
-                const AssignedKeyChunk keys = { chunkTable + 2 * chunkCount + chunkTable[2 * chunk + 1], (codeEnd - chunkTable[2 * chunk + 1]) * sizeof(uint64_t),
-                                                chunkTable[2 * chunk], std::min(ASSIGNED_CHUNK_KEYS, keyCount - chunk * ASSIGNED_CHUNK_KEYS), keyDiffLowBits };
-                assignedKeyChunks.push_back(keys);
-            }
-            step += headerWords + codeWords;
-        }
+        addAssignedKeyChunks(assignedKeyWords, assignedKeyChunks, stepClusteredKey, stepClusteredSize);
         if (assignedKeyChunks.empty() == false) {
             runSharedLoop(assignedKeyChunks.size(), decodeAssignedKeys);
         }
@@ -5063,9 +5066,6 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     for (size_t i = 0; i < fetchBuffers.size(); i++) {
         delete[] fetchBuffers[i].entries;
     }
-    for (size_t page = 0; page < assignedPages.size(); page++) {
-        delete[] assignedPages[page];
-    }
     for (size_t i = 0; i < blockCopyFds.size(); i++) {
         if (blockCopyFds[i] < 0) {
             continue;
@@ -5080,12 +5080,22 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
     seqDbr.releaseDataPages();
 }
 
-static uint64_t *readSingletonBits(const std::string &assignedBits, size_t firstKey, size_t keyCount) {
+static uint64_t *getSingletonBits(const uint64_t *assignedKeyBits, const std::vector<uint64_t *> &assignedPages, size_t firstKey, size_t keyCount) {
     size_t words = (keyCount + 63) / 64;
     size_t firstWord = firstKey / 64;
-    size_t logWords = (keyCount > 0) ? (firstKey + keyCount - 1) / 64 + 1 - firstWord : 0;
-    std::vector<uint64_t> assignedWords(logWords + 1, 0);
-    MMseqsNode::readLog(assignedBits, firstWord * sizeof(uint64_t), (firstWord + logWords) * sizeof(uint64_t), (char *) assignedWords.data());
+    size_t wordCount = (keyCount > 0) ? (firstKey + keyCount - 1) / 64 + 1 - firstWord : 0;
+    std::vector<uint64_t> assignedWords(wordCount + 1, 0);
+    // the master's array has all keys, its own pages at P=1 miss the last ones
+    if (assignedKeyBits != NULL) {
+        memcpy(assignedWords.data(), assignedKeyBits + firstWord, wordCount * sizeof(uint64_t));
+    } else {
+        for (size_t word = firstWord; word < firstWord + wordCount; word++) {
+            const uint64_t *page = assignedPages[word / (ASSIGNED_PAGE_KEYS / 64)];
+            if (page != NULL) {
+                assignedWords[word - firstWord] = page[word % (ASSIGNED_PAGE_KEYS / 64)];
+            }
+        }
+    }
     uint64_t *bits = new(std::nothrow) uint64_t[words];
     Util::checkAllocation(bits, "Can not allocate singletonBits memory in align2clust");
     size_t shift = firstKey % 64;
@@ -5300,8 +5310,6 @@ int align2clustLinfinity(Parameters &par) {
     const std::string accepted = par.db3 + "_accepted";
     const std::string assignedKeysLog = par.db3 + "_assigned_keys";
     const std::string clusteredLogPrefix = par.db3 + "_clustered";
-    // assigned bits only for singletons of a DB without bits
-    const std::string assignedBits = hasRepresentativeBits ? "" : par.db3 + "_assigned_keys.bits";
     // create the exchange indexes before the memory barrier
     const std::string requests = par.db3 + "_sequence_requests";
     const std::string served = par.db3 + "_served_sequences";
@@ -5332,12 +5340,9 @@ int align2clustLinfinity(Parameters &par) {
     // readers poll these before the first publish
     std::vector<std::string> createdFiles(sequenceIndexes);
     createdFiles.push_back(accepted + "." + SSTR(MMseqsNode::rank));
-    createdFiles.push_back(clusteredLogPrefix + "." + SSTR(MMseqsNode::rank) + ".progress");
+    createdFiles.push_back(clusteredLogPrefix + "." + SSTR(MMseqsNode::rank));
     if (MMseqsNode::isMaster()) {
         createdFiles.push_back(assignedKeysLog);
-        if (assignedBits.empty() == false) {
-            createdFiles.push_back(assignedBits + ".progress");
-        }
     }
     for (size_t i = 0; i < createdFiles.size(); i++) {
         FileUtil::closeSharedFile(FileUtil::openAndDelete(createdFiles[i].c_str(), "w"), createdFiles[i]);
@@ -5417,7 +5422,7 @@ int align2clustLinfinity(Parameters &par) {
     AcceptedPairClustering *clustering = NULL;
     if (MMseqsNode::isMaster() && isMasterAligning) {
         clustering = new AcceptedPairClustering(par.threads, dbSize, masterMemoryLimit, seqDbr, pageAlignNodes, par.clusteringMode, paddedDbSize, sizeClassCount,
-                                                accepted, assignedKeysLog, clusteredLogPrefix, setCoverPrefix, par.db3, assignedBits, false);
+                                                accepted, assignedKeysLog, clusteredLogPrefix, setCoverPrefix, par.db3, false);
     }
     // the master serves members on a thread or while idle
     bool hasMemberServer = memberExchange != NULL && MMseqsNode::count > 1 && MMseqsNode::isMaster() && ioThreadCount > 0;
@@ -5431,24 +5436,38 @@ int align2clustLinfinity(Parameters &par) {
     if (MMseqsNode::isMaster()) {
         Debug(Debug::INFO) << "Aligning the candidate pairs on " << alignNodeCount << " of " << MMseqsNode::count << " nodes and clustering the accepted pairs on node 0\n";
     }
+    // aligning nodes keep the assigned keys for the singletons
+    std::vector<uint64_t *> assignedPages(assignedPageCount, NULL);
+    MMseqsNode::LogReader assignedKeysInput(assignedKeysLog);
+    size_t assignedKeysReadSize = getStepWords(masterMemoryLimit) * sizeof(uint64_t);
     alignRepTargets(par, seqDbr, targetSplitReader, memoryLimit, masterMemoryLimit, servedFileEntrySize, representativeResidues, paddedDbSize, sizeClassCount,
-                    memberLookup, memberExchange, memberKeyBudget, memberDbr, ioThreadCount, clustering, servedBlockCopy);
+                    memberLookup, memberExchange, memberKeyBudget, memberDbr, ioThreadCount, clustering, servedBlockCopy, assignedPages, assignedKeysInput, assignedKeysReadSize);
     if (isAligningNode) {
         MMseqsNode::addPhaseTime(phaseValues, "aligning the candidate pairs", phaseTimer);
     }
     // master of several nodes clusters, writer on a spare thread
     if (MMseqsNode::isMaster() && isMasterAligning == false) {
         clustering = new AcceptedPairClustering(par.threads, dbSize, masterMemoryLimit, seqDbr, pageAlignNodes, par.clusteringMode, paddedDbSize, sizeClassCount,
-                                                accepted, assignedKeysLog, clusteredLogPrefix, setCoverPrefix, par.db3, assignedBits, ioThreadCount - (hasMemberServer ? 1 : 0) > 0);
+                                                accepted, assignedKeysLog, clusteredLogPrefix, setCoverPrefix, par.db3, ioThreadCount - (hasMemberServer ? 1 : 0) > 0);
         for (int step = clustering->step(); step != AcceptedPairClustering::STEP_DONE; step = clustering->step()) {
             if (step == AcceptedPairClustering::STEP_IDLE && (hasMemberServer || memberExchange == NULL || memberExchange->serveRequests() == false)) {
                 usleep(clustering->idleMicroseconds);
             }
         }
     }
+    uint64_t *assignedKeyBits = NULL;
     if (clustering != NULL) {
-        memberCount = clustering->finish();
+        memberCount = clustering->finish(assignedKeyBits);
         delete clustering;
+    }
+    // only the singletons need the assigned keys
+    if (hasRepresentativeBits) {
+        free(assignedKeyBits);
+        assignedKeyBits = NULL;
+        for (size_t page = 0; page < assignedPages.size(); page++) {
+            delete[] assignedPages[page];
+        }
+        assignedPages.clear();
     }
 #ifdef OPENMP
     omp_set_num_threads(par.threads);
@@ -5460,9 +5479,30 @@ int align2clustLinfinity(Parameters &par) {
     delete memberLookup;
     targetSplitReader.close();
 
-    const std::string clusteredLogFile = clusteredLogPrefix + "." + SSTR(MMseqsNode::rank);
-    size_t clusteredSize = MMseqsNode::waitForLog(clusteredLogFile);
-    MMseqsNode::addPhaseTime(phaseValues, MMseqsNode::isMaster() ? "clustering the accepted pairs" : "waiting for the clustering", phaseTimer);
+    // the singletons need every assigned key
+    size_t orderKeyEnd = (sizeClassCount - 1) * paddedDbSize + dbSize;
+    if (MMseqsNode::isMaster() == false && hasRepresentativeBits == false) {
+        std::vector<uint64_t> assignedKeyWords;
+        std::vector<AssignedKeyChunk> assignedKeyChunks;
+        MMseqsNode::WaitWarning assignedKeysWarning;
+        unsigned int polls = 0;
+        while (assignedKeysInput.key != orderKeyEnd) {
+            assignedKeyWords.clear();
+            if (MMseqsNode::readLog(assignedKeysInput, assignedKeyWords, assignedKeysReadSize) == false) {
+                FileUtil::sleepBeforePoll(polls++, 7);
+                assignedKeysWarning.check(assignedKeysLog);
+            } else {
+                assignedKeyChunks.clear();
+                size_t stepClusteredKey = 0;
+                size_t stepClusteredSize = 0;
+                addAssignedKeyChunks(assignedKeyWords, assignedKeyChunks, stepClusteredKey, stepClusteredSize);
+#pragma omp parallel for schedule(dynamic, 1)
+                for (size_t chunk = 0; chunk < assignedKeyChunks.size(); chunk++) {
+                    decodeAssignedKeyChunk(assignedKeyChunks[chunk], assignedPages, assignedKeysLog);
+                }
+            }
+        }
+    }
     if (MMseqsNode::isMaster()) {
         Debug(Debug::INFO) << "Number of clusters: " << representativeCount - memberCount << "\n";
         Debug(Debug::INFO) << "Writing the clusters on all nodes\n";
@@ -5481,22 +5521,39 @@ int align2clustLinfinity(Parameters &par) {
     size_t nodeKeys = nodeKeyOffsets[MMseqsNode::rank + 1] - nodeFirstKey;
     const std::string clusterPairs = par.db3 + "_cluster_pairs";
     std::vector<size_t> balancedKeyOffsets;
-    MMseqsNode::ClusterPairWriter clusterPairWriter(clusterPairs, std::max((size_t) 64, memoryLimit / 16 / sizeof(ClusterPair)), ClusterPair::compareByRep, nodeKeyOffsets,
-                                                    &balancedKeyOffsets);
-    const std::string acceptedFile = accepted + "." + SSTR(MMseqsNode::rank);
-    if (par.clusteringMode == Parameters::SET_COVER) {
-        for (size_t from = 0; from < clusteredSize;) {
-            size_t to = std::min(clusteredSize, from + clusterPairWriter.pairCapacity * sizeof(ClusterPair));
-            MMseqsNode::readLog(clusteredLogFile, from, to, (char *) clusterPairWriter.reservePairs((to - from) / sizeof(ClusterPair)));
-            from = to;
+    // the memory limit of a master that does not align leaves out its assigned keys
+    size_t keptAssignedSize = (assignedKeyBits != NULL && isMasterAligning == false) ? (dbSize + 63) / 64 * sizeof(uint64_t) : 0;
+    MMseqsNode::ClusterPairWriter clusterPairWriter(clusterPairs, std::max((size_t) 64, (memoryLimit - std::min(memoryLimit, keptAssignedSize)) / 16 / sizeof(ClusterPair)),
+                                                    ClusterPair::compareByRep, nodeKeyOffsets, &balancedKeyOffsets);
+    // set cover streams its pairs to the writer, greedy keeps all bits
+    const std::string clusteredLogFile = clusteredLogPrefix + "." + SSTR(MMseqsNode::rank);
+    MMseqsNode::LogReader clusteredInput(clusteredLogFile);
+    std::vector<uint64_t> clusteredLogWords;
+    size_t clusteredReadSize = (par.clusteringMode == Parameters::SET_COVER) ? CLUSTERED_LOG_BUFFER_SIZE : SIZE_MAX;
+    MMseqsNode::WaitWarning clusteredWarning;
+    // the master appends to this log while it clusters
+    unsigned int polls = 0;
+    while (clusteredInput.key != orderKeyEnd) {
+        if (MMseqsNode::readLog(clusteredInput, clusteredLogWords, clusteredReadSize) == false) {
+            FileUtil::sleepBeforePoll(polls++, 7);
+            clusteredWarning.check(clusteredLogFile);
+        } else if (par.clusteringMode == Parameters::SET_COVER) {
+            const ClusterPair *clusteredPairs = (const ClusterPair *) clusteredLogWords.data();
+            size_t clusteredPairCount = clusteredLogWords.size() * sizeof(uint64_t) / sizeof(ClusterPair);
+            for (size_t from = 0; from < clusteredPairCount;) {
+                size_t to = std::min(clusteredPairCount, from + clusterPairWriter.pairCapacity);
+                memcpy(clusterPairWriter.reservePairs(to - from), clusteredPairs + from, (to - from) * sizeof(ClusterPair));
+                from = to;
+            }
+            clusteredLogWords.clear();
         }
-    } else {
-        std::vector<uint64_t> clusteredBits(clusteredSize / sizeof(uint64_t));
-        MMseqsNode::readLog(clusteredLogFile, 0, clusteredBits.size() * sizeof(uint64_t), (char *) clusteredBits.data());
+    }
+    MMseqsNode::addPhaseTime(phaseValues, MMseqsNode::isMaster() ? "clustering the accepted pairs" : "waiting for the clustering", phaseTimer);
+    const std::string acceptedFile = accepted + "." + SSTR(MMseqsNode::rank);
+    if (par.clusteringMode != Parameters::SET_COVER) {
         // read takes whole words of clustered bits
-        size_t readWordCount = std::min(clusterPairWriter.pairCapacity, std::max((size_t) 1, clusteredBits.size()) * 64) / 64 * 64;
+        size_t readWordCount = std::min(clusterPairWriter.pairCapacity, std::max((size_t) 1, clusteredLogWords.size()) * 64) / 64 * 64;
         MMseqsNode::LogReader acceptedInput(acceptedFile);
-        size_t orderKeyEnd = (sizeClassCount - 1) * paddedDbSize + dbSize;
         MMseqsNode::WaitWarning waitWarning;
         std::vector<uint64_t> acceptedWords;
         std::vector<std::vector<size_t> > threadRepWordPos(par.threads);
@@ -5516,7 +5573,7 @@ int align2clustLinfinity(Parameters &par) {
             }
             size_t wordCount = std::min(readWordCount, acceptedWords.size());
             size_t clusteredWordCount = (wordCount + 63) / 64;
-            const uint64_t *clusteredWords = clusteredBits.data() + firstWord;
+            const uint64_t *clusteredWords = clusteredLogWords.data() + firstWord;
             size_t clusteredCount = 0;
 #pragma omp parallel
             {
@@ -5564,16 +5621,16 @@ int align2clustLinfinity(Parameters &par) {
             }
         }
     }
-    MMseqsNode::removeLog(clusteredLogFile);
     FileUtil::removeSharedFile(acceptedFile);
 
     // write the clusters and, without bits, the singletons
     uint64_t *singletonBits = NULL;
-    if (assignedBits.empty() == false) {
-        MMseqsNode::waitForLog(assignedBits);
-        singletonBits = readSingletonBits(assignedBits, nodeFirstKey, nodeKeys);
+    if (hasRepresentativeBits == false) {
+        singletonBits = getSingletonBits(assignedKeyBits, assignedPages, nodeFirstKey, nodeKeys);
     }
     const std::string clusterPairsIndex = clusterPairWriter.close(singletonBits, nodeFirstKey, nodeKeys);
+    // the master closed the clustered logs before it published the cluster pair bins
+    FileUtil::removeSharedFile(clusteredLogFile);
     // every node has read what this node requested and sent
     for (size_t i = 0; i < sequenceIndexes.size(); i++) {
         FileUtil::removeSharedFile(sequenceIndexes[i]);
@@ -5592,9 +5649,13 @@ int align2clustLinfinity(Parameters &par) {
     // write the clusters of this node's keys and their singletons
     size_t repFirstKey = balancedKeyOffsets[MMseqsNode::rank];
     size_t repKeyCount = balancedKeyOffsets[MMseqsNode::rank + 1] - repFirstKey;
-    if (assignedBits.empty() == false) {
+    if (hasRepresentativeBits == false) {
         delete[] singletonBits;
-        singletonBits = readSingletonBits(assignedBits, repFirstKey, repKeyCount);
+        singletonBits = getSingletonBits(assignedKeyBits, assignedPages, repFirstKey, repKeyCount);
+    }
+    free(assignedKeyBits);
+    for (size_t page = 0; page < assignedPages.size(); page++) {
+        delete[] assignedPages[page];
     }
     MMseqsNode::writeClusterPairs(clusterPairsIndex, clusterPairs, par.db3, singletonBits, repFirstKey, repKeyCount);
     delete[] singletonBits;
@@ -5602,12 +5663,9 @@ int align2clustLinfinity(Parameters &par) {
     MMseqsNode::removeExchanges(par.db3, clusterPairs, std::vector<std::string>(1, clusterPairs), phaseValues);
     MMseqsNode::writeNodeLog(par.db3);
     if (MMseqsNode::isMaster()) {
-        // every node is done with both logs
+        // every node is done with the assigned keys
         FileUtil::removeSharedFile(assignedKeysLog);
         FileUtil::removeSharedFile(par.db3 + ".memory");
-        if (assignedBits.empty() == false) {
-            MMseqsNode::removeLog(assignedBits);
-        }
         DBWriter::writeDbtypeFile(par.db3.c_str(), DBReader<DBKeyType>::setExtendedDbtype(Parameters::DBTYPE_CLUSTER_RES, Parameters::DBTYPE_EXTENDED_LINFINITY), false);
     }
     return EXIT_SUCCESS;
