@@ -409,6 +409,32 @@ void Util::adviseHugePages(void* addr, size_t len) {
 #endif
 }
 
+void Util::releasePages(void *memory, size_t size) {
+#ifdef MADV_DONTNEED
+    if (memory == NULL) {
+        return;
+    }
+    size_t pageSize = getPageSize();
+    size_t begin = ((size_t) memory + pageSize - 1) / pageSize;
+    size_t end = ((size_t) memory + size) / pageSize;
+    size_t pages = (end > begin) ? end - begin : 0;
+    int threads = 1;
+#ifdef OPENMP
+    threads = (omp_in_parallel() == 0) ? omp_get_max_threads() : 1;
+#endif
+#pragma omp parallel for schedule(static) num_threads(threads)
+    for (int thread = 0; thread < threads; thread++) {
+        size_t from = begin + pages * thread / threads;
+        size_t to = begin + pages * (thread + 1) / threads;
+        if (from < to) {
+            madvise((void *) (from * pageSize), (to - from) * pageSize, MADV_DONTNEED);
+        }
+    }
+#else
+    (void) memory; (void) size;
+#endif
+}
+
 char Util::touchMemory(const char *memory, size_t size) {
     Util::madviseLogged((void*)memory, size, POSIX_MADV_WILLNEED, "touchMemory");
     if(size > Util::getTotalSystemMemory()){
