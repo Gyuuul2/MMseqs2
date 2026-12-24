@@ -20,21 +20,4 @@
 # define SORT_PARALLEL std::sort
 # define SORT_SERIAL std::sort
 #endif
-
-// merge path split, ties from first as in std::merge
-template <typename Pair, typename Compare>
-size_t getMergeRank(const Pair *first, size_t firstCount, const Pair *second, size_t secondCount, size_t rank, Compare compare) {
-    size_t low = rank - std::min(rank, secondCount);
-    size_t high = std::min(rank, firstCount);
-    while (low < high) {
-        size_t mid = low + (high - low) / 2;
-        if (compare(second[rank - mid - 1], first[mid])) {
-            high = mid;
-        } else {
-            low = mid + 1;
-        }
-    }
-    return low;
-}
-
 #endif

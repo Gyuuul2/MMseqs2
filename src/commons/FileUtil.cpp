@@ -885,6 +885,22 @@ void FileUtil::fixRlimitNoFile() {
     }
 }
 
+void FileUtil::raiseRlimitNoFile() {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_NOFILE, &limit) != 0) {
+        int error = errno;
+        Debug(Debug::WARNING) << "Could not increase maximum number of open files (getrlimit " << error << "). Use ulimit manually\n";
+        return;
+    }
+    if (limit.rlim_cur < limit.rlim_max) {
+        limit.rlim_cur = limit.rlim_max;
+        if (setrlimit(RLIMIT_NOFILE, &limit) != 0) {
+            int error = errno;
+            Debug(Debug::WARNING) << "Could not increase maximum number of open files (setrlimit " << error << "). Use ulimit manually\n";
+        }
+    }
+}
+
 std::string FileUtil::sanitizeFilename(std::string name){
     static const std::vector<std::pair<char, char>> symbolTable =
             {{'\\', '@'},

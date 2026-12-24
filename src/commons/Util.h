@@ -417,6 +417,22 @@ public:
         return h;
     }
 
+    // merge path split, ties from first as in std::merge
+    template <typename Pair, typename Compare>
+    static size_t getMergePathSplit(const Pair *first, size_t firstCount, const Pair *second, size_t secondCount, size_t mergedCount, Compare compare) {
+        size_t low = mergedCount - std::min(mergedCount, secondCount);
+        size_t high = std::min(mergedCount, firstCount);
+        while (low < high) {
+            size_t mid = low + (high - low) / 2;
+            if (compare(second[mergedCount - mid - 1], first[mid])) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        return low;
+    }
+
     static int omp_thread_count();
 
     static std::string removeWhiteSpace(std::string in);

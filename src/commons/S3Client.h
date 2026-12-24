@@ -31,7 +31,6 @@ public:
     static void removeObjects(const std::vector<std::string> &objectKeys);
     static void removeFiles(const std::string &fileNamePrefix);
 
-
 private:
     static bool enabled;
 };

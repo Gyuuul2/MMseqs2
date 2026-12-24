@@ -27,7 +27,6 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
-#include <sys/resource.h>
 
 #ifdef OPENMP
 #include <omp.h>
@@ -75,11 +74,7 @@ void MMseqsNode::init() {
     if (isMaster() == false) {
         Debug::setDebugLevel(Debug::ERROR);
     }
-    struct rlimit limit;
-    if (getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur < limit.rlim_max) {
-        limit.rlim_cur = limit.rlim_max;
-        setrlimit(RLIMIT_NOFILE, &limit);
-    }
+    FileUtil::raiseRlimitNoFile();
 }
 
 // poll on an empty file, NFS caches missing names
@@ -2090,9 +2085,9 @@ void MMseqsNode::writeClustering(const std::string &index, const std::string &pr
                 char buffer[32];
                 size_t begin = writeCount * thread / par.threads;
                 size_t end = writeCount * (thread + 1) / par.threads;
-                size_t singleton = getMergeRank(singletons.data(), singletonCount, pairs, pairCount, begin, ClusterPair::compareByRep);
+                size_t singleton = Util::getMergePathSplit(singletons.data(), singletonCount, pairs, pairCount, begin, ClusterPair::compareByRep);
                 size_t pair = begin - singleton;
-                size_t endSingleton = getMergeRank(singletons.data(), singletonCount, pairs, pairCount, end, ClusterPair::compareByRep);
+                size_t endSingleton = Util::getMergePathSplit(singletons.data(), singletonCount, pairs, pairCount, end, ClusterPair::compareByRep);
                 size_t endPair = end - endSingleton;
                 DBKeyType repKey = (begin > 0) ? getLastRepKey(pairs, singletons.data(), pair, singleton) : previousRepKey;
                 while (pair < endPair || singleton < endSingleton) {

@@ -3025,8 +3025,8 @@ static void sortCollectedPairs(Pair *&pairs, Pair *&spare, size_t sortedEnd, siz
     for (size_t part = 0; part < threads; part++) {
         size_t begin = pairEnd * part / threads;
         size_t end = pairEnd * (part + 1) / threads;
-        size_t sortedBegin = getMergeRank(pairs, sortedEnd, collected, collectedCount, begin, compare);
-        size_t sortedPartEnd = getMergeRank(pairs, sortedEnd, collected, collectedCount, end, compare);
+        size_t sortedBegin = Util::getMergePathSplit(pairs, sortedEnd, collected, collectedCount, begin, compare);
+        size_t sortedPartEnd = Util::getMergePathSplit(pairs, sortedEnd, collected, collectedCount, end, compare);
         std::merge(pairs + sortedBegin, pairs + sortedPartEnd, collected + (begin - sortedBegin), collected + (end - sortedPartEnd), spare + begin, compare);
     }
     std::swap(pairs, spare);

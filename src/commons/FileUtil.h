@@ -116,6 +116,7 @@ public:
     static std::string createTemporaryDirectory(const std::string& basePath, const std::string& subDirectory);
 
     static void fixRlimitNoFile();
+    static void raiseRlimitNoFile();
 
     // remove forbidden symbols in from filenames
     static std::string sanitizeFilename(std::string name);
