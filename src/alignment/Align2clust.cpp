@@ -527,6 +527,8 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
     size_t db_maxseqlen = (cluSeqDbr != nullptr)
         ? std::max(seqDbr->getMaxSeqLen(), cluSeqDbr->getMaxSeqLen())
         : seqDbr->getMaxSeqLen();
+    const SwipeAligner::BiasTable biasTable = SwipeAligner::createBiasTable(subMat, par.compBiasCorrectionScale);
+    const size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
 #pragma omp parallel
     {
         unsigned int threadIdx = 0;
@@ -540,9 +542,9 @@ int doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> &
         Sequence query(db_maxseqlen, Parameters::DBTYPE_AMINO_ACIDS, subMat, 0, false, par.compBiasCorrection);
         Sequence target(db_maxseqlen, Parameters::DBTYPE_AMINO_ACIDS, subMat, 0, false, par.compBiasCorrection);
         Sequence element(db_maxseqlen, Parameters::DBTYPE_AMINO_ACIDS, subMat, 0, false, par.compBiasCorrection);
-        BlockAligner blockAligner(Parameters::DBTYPE_AMINO_ACIDS, db_maxseqlen, subMat, &fastMatrix, 
-                                 &evaluer, par.compBiasCorrection, par.compBiasCorrectionScale, 
-                                 -par.gapOpen.values.aminoacid(), -par.gapExtend.values.aminoacid());
+        BlockAligner blockAligner(Parameters::DBTYPE_AMINO_ACIDS, subMat, &fastMatrix, &biasTable,
+                                  &evaluer, par.compBiasCorrection,
+                                  -par.gapOpen.values.aminoacid(), -par.gapExtend.values.aminoacid(), memoryLimit, par.threads);
         std::vector<std::pair<DBKeyType, unsigned short>> targetsWithDiagonal;
         targetsWithDiagonal.reserve(1000);
 
