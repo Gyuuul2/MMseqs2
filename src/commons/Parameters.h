@@ -299,6 +299,7 @@ public:
     static const int SEQUENCE_SPLIT_MODE_HARD = 0;
     static const int SEQUENCE_SPLIT_MODE_SOFT = 1;
     static const int SEQUENCE_SPLIT_MODE_GPU = 2;
+    static const int SEQUENCE_SPLIT_MODE_LENGTH_DESCENDING = 4;
 
     // aligner mode
     static const int ALIGNER_MODE_FARRAR = 0;
@@ -628,6 +629,7 @@ public:
     // convert2fasta
     bool useHeaderFile;
     int writeLookup;
+    int parallelRead;
 
     // result2flat
     bool useHeader;
@@ -1026,6 +1028,7 @@ public:
     PARAMETER(PARAM_CREATEDB_MODE)
     PARAMETER(PARAM_SHUFFLE)
     PARAMETER(PARAM_WRITE_LOOKUP)
+    PARAMETER(PARAM_PARALLEL_READ)
 
     // convert2fasta
     PARAMETER(PARAM_USE_HEADER_FILE)
