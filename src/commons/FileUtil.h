@@ -1,12 +1,16 @@
 #ifndef MMSEQS_FILEUTIL_H
 #define MMSEQS_FILEUTIL_H
 
+#include <cerrno>
 #include <cstdio>
+#include <ctime>
 #include <list>
 #include <string>
 #include <vector>
 #include <cstddef>
 #include <utility>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include "Parameters.h"
 
 class FileUtil {
@@ -34,8 +38,30 @@ public:
 
     static void writeFile(const std::string &pathToFile, const unsigned char *sh, size_t len);
 
+    static void sleepBeforePoll(unsigned int polls, unsigned int maxShift = 4);
+    static bool hasFailedTooLong(time_t &failedSince, unsigned int &attempts, time_t maxSeconds = 300);
+    static bool waitBeforeRetry(const char *file, const char *error, time_t &failedSince, unsigned int &attempts);
+    static bool waitBeforeReadRetry(const std::string &file, int error, time_t &failedSince, unsigned int &attempts);
+    static int openFd(const std::string &file, int flags = O_RDONLY);
+    static int openListedFd(const std::string &file, int flags = O_RDONLY);
+    static int openSharedFd(const std::string &file, int flags, size_t *size = NULL);
+    static FILE *openSharedFile(const std::string &file, const char *mode);
+    static void refreshDirectory(const std::string &file);
+    static bool statSharedFile(const std::string &file, struct stat *sb = NULL);
+
+    // stale NFS handles and lost connections
+    static bool isTransientError(int error) {
+        return error == EIO || error == ESTALE || error == ESHUTDOWN || error == ENOTCONN || error == ETIMEDOUT;
+    }
+    static size_t tryPreadAll(int fd, char *data, size_t size, size_t offset, int &readError);
+    static size_t tryPwriteAll(int fd, const char *data, size_t size, size_t offset, int &writeError);
+    static bool waitBeforeReadRetry(int fd, const char *fileName, int readError, const char *reason, time_t &failedSince, unsigned int &attempts);
+    static void preadAll(int fd, const char *fileName, char *data, size_t size, size_t offset);
+    static void pwriteAll(int fd, const char *fileName, const char *data, size_t size, size_t offset);
+
     static std::string dirName(const std::string &file);
 
+    static bool needsDirectoryRefresh(const std::string &file);
     static std::string baseName(const std::string &file);
 
     static size_t getFreeSpace(const char *dir);
@@ -58,6 +84,7 @@ public:
 
     static std::vector<std::string> findDatafiles(const char * datafiles);
 
+    // ignore ENOENT of a retransmitted NFS REMOVE
     static void remove(const char * file);
 
     static void move(const char * src, const char * dst);

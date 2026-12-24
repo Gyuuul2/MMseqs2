@@ -4,9 +4,9 @@
 #include "DownloadDatabase.h"
 
 #ifdef MMSEQS_INT64_IDS
-const char* MMSEQS_CURRENT_INDEX_VERSION = "16-64";
+const char* MMSEQS_CURRENT_INDEX_VERSION = "17-64";
 #else
-const char* MMSEQS_CURRENT_INDEX_VERSION = "16";
+const char* MMSEQS_CURRENT_INDEX_VERSION = "17";
 #endif
 
 Parameters& par = Parameters::getInstance();
@@ -791,7 +791,7 @@ std::vector<Command> baseCommands = {
                 "<i:sequenceDB> <o:alignmentDB>",
                 CITATION_MMSEQS2, {{"sequenceDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, &DbValidator::sequenceDb },
                                                           {"alignmentDB", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::alignmentDb }}},
-        {"mergeclusters",        mergeclusters,        &par.threadsandcompression,COMMAND_CLUSTER,
+        {"mergeclusters",        mergeclusters,        &par.mergeclusters,        COMMAND_CLUSTER,
                 "Merge multiple cascaded clustering steps",
                 NULL,
                 "Maria Hauser & Martin Steinegger <martin.steinegger@snu.ac.kr>",

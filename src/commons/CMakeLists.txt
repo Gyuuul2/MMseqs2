@@ -2,6 +2,7 @@ set(commons_header_files
         commons/A3MReader.h
         commons/AminoAcidLookupTables.h
         commons/BacktraceTranslator.h
+        commons/BatchReader.h
         commons/ByteParser.h
         commons/CSProfile.h
         commons/CSProfile.cpp
@@ -53,6 +54,7 @@ set(commons_source_files
         commons/A3MReader.cpp
         commons/Application.cpp
         commons/BaseMatrix.cpp
+        commons/BatchReader.cpp
         commons/Command.cpp
         commons/CommandCaller.cpp
         commons/DBConcat.cpp
