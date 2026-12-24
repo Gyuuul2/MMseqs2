@@ -1,4 +1,5 @@
 set(alignment_header_files
+        alignment/Align2clust.h
         alignment/Alignment.h
         alignment/CompressedA3M.h
         alignment/EvalueComputation.h

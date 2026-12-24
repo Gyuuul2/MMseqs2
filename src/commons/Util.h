@@ -396,6 +396,10 @@ public:
 
     static bool hasCoverage(float covThr, int covMode, float queryCov, float targetCov);
 
+    static float computeMinOverlap(float covThr, int covMode, float queryLength, float targetLength);
+
+    static bool canBeCoveredOnDiagonal(float covThr, int covMode, int queryLength, int targetLength, int diagonal);
+
     static int swapCoverageMode(int covMode);
 
     static float computeSeqId(int seqIdMode, int aaIds, int qLen, int tLen, int alnLen);
@@ -406,6 +410,7 @@ public:
         return alnLen >= alnLenThr;
     }
 
+    static std::string formatBytes(size_t bytes);
     static size_t computeMemory(size_t limit);
 
     static void reserveMemory(size_t bytes, size_t memoryLimit);
