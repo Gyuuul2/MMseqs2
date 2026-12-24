@@ -9,9 +9,9 @@
 #include <thread>
 #include <vector>
 
-enum StorageKind { STORAGE_LOCAL_FLASH, STORAGE_LOCAL_DISK, STORAGE_MEMORY, STORAGE_PARALLEL_FS, STORAGE_NFS, STORAGE_S3, STORAGE_UNKNOWN };
-StorageKind getStorageKind(int fd);
-const char *getStorageName(StorageKind storage);
+enum StorageType { STORAGE_LOCAL_FLASH, STORAGE_LOCAL_DISK, STORAGE_MEMORY, STORAGE_PARALLEL_FS, STORAGE_NFS, STORAGE_S3, STORAGE_UNKNOWN };
+StorageType getStorageType(int fd);
+const char *getStorageName(StorageType storage);
 
 class BatchReader {
 public:
@@ -33,7 +33,7 @@ public:
     ~BatchReader();
 
     void readAsync(const std::vector<ReadRequest> &requests);
-    void waitAsyncRead();
+    void waitForReads();
     void readSync(const std::vector<ReadRequest> &requests);
     static bool preadRequest(const ReadRequest &request, size_t pageSize, int &error);
 
@@ -42,7 +42,7 @@ private:
     void readWithPread();
     bool retryRead(const ReadRequest &request, int &error);
 
-    StorageKind storage;
+    StorageType storage;
     int maxInflightRequests;
     std::vector<ReadRequest> splitReadRequests;
     size_t nextSplitReadRequest;
@@ -61,8 +61,8 @@ public:
     // O_DIRECT on local devices
     void setDirectFile(int fd, const std::string &fileName);
     // no caller may be in write
-    void waitWrites();
-    size_t getWrittenBytes();
+    void waitForWrites();
+    size_t getWrittenSize();
 
 private:
     static const size_t BUFFER_SIZE = 64 * 1024 * 1024;
@@ -101,7 +101,7 @@ private:
     std::condition_variable freeCondition;
     std::condition_variable fullCondition;
     std::vector<std::thread> writeThreads;
-    size_t writtenBytes;
+    size_t writtenSize;
     int bufferedFd;
     int directFd;
 };

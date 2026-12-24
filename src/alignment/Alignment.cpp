@@ -313,13 +313,13 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
             const bool isSwipeEnabled = (alignerMode == Parameters::ALIGNER_MODE_SWIPE && wrappedScoring == false && gapOpen >= gapExtend
                                          && Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS)
                                          && Parameters::isEqualDbtype(targetSeqType, Parameters::DBTYPE_AMINO_ACIDS));
-            SwipeAligner *swipe = isSwipeEnabled ? new SwipeAligner(m, &biasTable, maxMatcherSeqLen, compBiasCorrection, gapOpen, gapExtend) : NULL;
+            SwipeAligner *swipeAligner = isSwipeEnabled ? new SwipeAligner(m, &biasTable, maxMatcherSeqLen, compBiasCorrection, gapOpen, gapExtend) : NULL;
             std::vector<unsigned char> swipeSequences;
             std::vector<size_t> swipeOffsets;
             std::vector<const unsigned char *> swipeTargets;
             std::vector<int> swipeLengths;
-            std::vector<s_align> swipeAligns;
-            std::vector<size_t> swipeEntry;
+            std::vector<s_align> swipeAlignments;
+            std::vector<size_t> hitSwipeIndices;
             std::vector<size_t> swipeIds;
 
             const char* words[10];
@@ -353,12 +353,12 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
 
                     qSeq.mapSequence(qId, queryDbKey, querySeqData, queryLen);
                     matcher.initQuery(&qSeq);
-                    if (swipe != NULL) {
+                    if (swipeAligner != NULL) {
                         // collect the hits that can be covered
                         swipeSequences.clear();
                         swipeOffsets.clear();
                         swipeLengths.clear();
-                        swipeEntry.clear();
+                        hitSwipeIndices.clear();
                         swipeIds.clear();
                         for (char *hitData = data; *hitData != '\0'; hitData = Util::skipLine(hitData)) {
                             Util::parseKey(hitData, buffer);
@@ -369,16 +369,16 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                                 EXIT(EXIT_FAILURE);
                             }
                             const bool isIdentity = (queryDbKey == dbKey && (includeIdentity || sameQTDB));
-                            swipeEntry.push_back(SIZE_MAX);
+                            hitSwipeIndices.push_back(SIZE_MAX);
                             if (isIdentity == false && Util::canBeCovered(canCovThr, covMode, static_cast<float>(origQueryLen), static_cast<float>(tdbr->getSeqLen(dbId)))) {
-                                swipeEntry.back() = swipeIds.size();
+                                hitSwipeIndices.back() = swipeIds.size();
                                 swipeIds.push_back(dbId);
                             }
                         }
                         // the last partial batch aligns one pair at a time
                         const size_t lanes = VECSIZE_INT * 2;
                         const size_t count = swipeIds.size() / lanes * lanes;
-                        swipeAligns.resize(count);
+                        swipeAlignments.resize(count);
                         for (size_t i = 0; i < count; i++) {
                             dbSeq.mapSequence(swipeIds[i], tdbr->getDbKey(swipeIds[i]), tdbr->getData(swipeIds[i], thread_idx), tdbr->getSeqLen(swipeIds[i]));
                             swipeOffsets.push_back(swipeSequences.size());
@@ -386,13 +386,13 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                             swipeLengths.push_back(dbSeq.L);
                         }
                         if (count > 0) {
-                            swipe->initQuery(&qSeq);
+                            swipeAligner->initQuery(&qSeq);
                             swipeTargets.resize(count);
                             for (size_t i = 0; i < count; i++) {
                                 swipeTargets[i] = swipeSequences.data() + swipeOffsets[i];
-                                swipeAligns[i].word = 0;
+                                swipeAlignments[i].word = 0;
                             }
-                            swipe->alignForward(count, swipeTargets.data(), swipeLengths.data(), swipeAligns.data());
+                            swipeAligner->alignForward(count, swipeTargets.data(), swipeLengths.data(), swipeAlignments.data());
                         }
                     }
                 }
@@ -403,8 +403,8 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                 size_t hitIdx = 0;
                 while (*data != '\0' && passedNum < maxAccept && rejected < maxReject) {
                     const s_align *forward = NULL;
-                    if (swipe != NULL && swipeEntry[hitIdx] < swipeAligns.size() && swipeAligns[swipeEntry[hitIdx]].word < 2) {
-                        forward = &swipeAligns[swipeEntry[hitIdx]];
+                    if (swipeAligner != NULL && hitSwipeIndices[hitIdx] < swipeAlignments.size() && swipeAlignments[hitSwipeIndices[hitIdx]].word < 2) {
+                        forward = &swipeAlignments[hitSwipeIndices[hitIdx]];
                     }
                     hitIdx++;
                     Util::parseKey(data, buffer);
@@ -576,7 +576,7 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                 swResults.clear();
                 swRealignResults.clear();
             }
-            delete swipe;
+            delete swipeAligner;
             if (realigner != NULL && realigner != &matcher) {
                 delete realigner;
             }

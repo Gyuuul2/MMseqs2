@@ -193,7 +193,7 @@ void BlockAligner::initQuery(Sequence* query){
         blockNoTrace = block_new_aa_xdrop(0, 0, range.max);
         cigar = block_new_cigar(0, 0);
     }
-    setQuery(query);
+    initUngappedQuery(query);
     computeQueryCompBias();
     // only the first queryLength positions are read
     std::reverse_copy(queryNumSeq, queryNumSeq + queryLength, queryRevNumSeq);
@@ -201,7 +201,7 @@ void BlockAligner::initQuery(Sequence* query){
 }
 
 // initQuery without the reverse copies, enough for ungappedAlign
-void BlockAligner::setQuery(Sequence* query){
+void BlockAligner::initUngappedQuery(Sequence* query){
     resizeQuery(query->L);
     currentQuery = query;
     querySeq = query->getSeqData();
@@ -398,7 +398,7 @@ static void computeDiagonalMaxScores(const T* queryProfile, const unsigned char*
 }
 
 // computeDiagonalMaxScores<int8_t> of two adjacent groups in one pass
-static void computeDiagonalMaxScoresTwoGroups(const int8_t* queryProfile, const unsigned char* dbSequence, size_t profileStride, int j, int dbEndSecond, int dbEnd, int8_t* maxScores) {
+static void computeDiagonalMaxScoresTwoGroups(const int8_t* queryProfile, const unsigned char* dbSequence, size_t profileStride, int j, int secondDbEnd, int dbEnd, int8_t* maxScores) {
     const int vectorSize = VECSIZE_INT * 4;
     const int vectorCount = (2 * DIAG_GROUP + vectorSize - 1) / vectorSize;
     simd_int vScore[vectorCount], vMaxScore[vectorCount];
@@ -411,8 +411,8 @@ static void computeDiagonalMaxScoresTwoGroups(const int8_t* queryProfile, const 
         secondGroupBytes[lane] = (lane >= DIAG_GROUP % vectorSize) ? -1 : 0;
     }
     simd_int secondGroupMask = simdi_loadu((const simd_int*) secondGroupBytes);
-    int lastBlockEndSecond = j + std::max(0, dbEndSecond - j) / DIAG_MAX_STEP * DIAG_MAX_STEP;
-    for (; j + DIAG_MAX_STEP <= lastBlockEndSecond; j += DIAG_MAX_STEP) {
+    int secondLastBlockEnd = j + std::max(0, secondDbEnd - j) / DIAG_MAX_STEP * DIAG_MAX_STEP;
+    for (; j + DIAG_MAX_STEP <= secondLastBlockEnd; j += DIAG_MAX_STEP) {
         for (int k = 0; k < DIAG_MAX_STEP; k++) {
             const int8_t* profileRow = queryProfile + dbSequence[j + k] * profileStride + j + k;
             for (int c = 0; c < vectorCount; c++) {
@@ -499,11 +499,11 @@ int BlockAligner::computeBestDiagonal(Sequence* currentTarget, int minDiag, int 
         // lane k scores query position d0 + j + k against dbSequence[j]
         int dbStart = std::max(0, -(d0 + DIAG_GROUP - 1));
         int dbEnd = std::min(dbLength, queryLength - d0);
-        int dbStartSecond = std::max(0, -(d0 + 2 * DIAG_GROUP - 1));
-        bool twoGroups = (d0 + DIAG_GROUP < endDiag) && ((dbStart - dbStartSecond) % DIAG_MAX_STEP == 0);
+        int secondDbStart = std::max(0, -(d0 + 2 * DIAG_GROUP - 1));
+        bool twoGroups = (d0 + DIAG_GROUP < endDiag) && ((dbStart - secondDbStart) % DIAG_MAX_STEP == 0);
         if (twoGroups) {
-            int dbEndSecond = std::min(dbLength, queryLength - d0 - DIAG_GROUP);
-            computeDiagonalMaxScoresTwoGroups(diagProfileByte + 2 * DIAG_GROUP + d0, dbSequence, diagProfileStride, dbStartSecond, dbEndSecond, dbEnd, maxScoresByte);
+            int secondDbEnd = std::min(dbLength, queryLength - d0 - DIAG_GROUP);
+            computeDiagonalMaxScoresTwoGroups(diagProfileByte + 2 * DIAG_GROUP + d0, dbSequence, diagProfileStride, secondDbStart, secondDbEnd, dbEnd, maxScoresByte);
         } else {
             computeDiagonalMaxScores<int8_t>(diagProfileByte + 2 * DIAG_GROUP + d0, dbSequence, diagProfileStride, dbStart, dbEnd, maxScoresByte);
         }

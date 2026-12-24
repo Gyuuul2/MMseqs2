@@ -65,7 +65,7 @@ void setLinclust2SecondIterationParameters(Parameters &par) {
         par.kmerScoreMode = 1;
     }
     if (par.seqIdThr <= 0.5f && par.PARAM_SEED_MEMBER_PER_REP.wasSet == false) {
-        par.seedMemberPerRep = (par.seqIdThr < 0.5f) ? 4 : 3;
+        par.seedMembersPerRep = (par.seqIdThr < 0.5f) ? 4 : 3;
     }
 }
 

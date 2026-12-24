@@ -42,10 +42,10 @@ public:
     static void sleepBeforePoll(unsigned int polls, unsigned int maxShift = 4);
     static bool hasFailedTooLong(time_t &failedSince, unsigned int &attempts, time_t maxSeconds = 300);
     static bool waitBeforeRetry(const char *file, const char *error, time_t &failedSince, unsigned int &attempts);
-    static bool canRetryRead(const std::string &file, int error, time_t &failedSince, unsigned int &attempts);
-    static bool canRetryWrite(const std::string &file, int error, time_t &failedSince, unsigned int &attempts);
-    static int openFile(const std::string &file, int flags = O_RDONLY);
-    static int openListedFile(const std::string &file, int flags = O_RDONLY);
+    static bool waitBeforeReadRetry(const std::string &file, int error, time_t &failedSince, unsigned int &attempts);
+    static bool waitBeforeWriteRetry(const std::string &file, int error, time_t &failedSince, unsigned int &attempts);
+    static int openFd(const std::string &file, int flags = O_RDONLY);
+    static int openListedFd(const std::string &file, int flags = O_RDONLY);
     static int openSharedFd(const std::string &file, int flags, size_t *size = NULL);
     static FILE *openSharedFile(const std::string &file, const char *mode);
     static bool statSharedFile(const std::string &file, struct stat *sb = NULL);
@@ -60,7 +60,7 @@ public:
     static bool waitBeforeReadRetry(int fd, const char *fileName, int readError, const char *reason, time_t &failedSince, unsigned int &attempts);
     static void preadAll(int fd, const char *fileName, char *data, size_t size, size_t offset);
     static void pwriteAll(int fd, const char *fileName, const char *data, size_t size, size_t offset);
-    static void pwriteSynced(int &fd, const std::string &file, int flags, const char *data, size_t size, size_t offset, const char *head = NULL, size_t headSize = 0);
+    static void pwriteSynced(int &fd, const std::string &file, int flags, const char *data, size_t size, size_t offset, const char *header = NULL, size_t headerSize = 0);
     // fd open for writing
     static void punchHole(int fd, const std::string &fileName, size_t offset, size_t size);
     static const size_t PUNCH_HOLE_ALIGNMENT = 1024 * 1024;

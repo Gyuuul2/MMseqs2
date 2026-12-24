@@ -22,26 +22,26 @@ int mergeclusters(int argc, const char **argv, const Command &command) {
     if (isLinfinity) {
         DBReader<DBKeyType> headerReader(par.hdr1.c_str(), (par.db1 + ".file_keys").c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_LINFINITY);
         headerReader.open(DBReader<DBKeyType>::NOSORT);
-        std::vector<size_t> nodeKeyOffsets = headerReader.getEvenNodeKeyOffsets(MMseqsNode::count);
+        std::vector<size_t> nodeKeyOffsets = headerReader.getEvenNodeKeyOffsets(MMseqsNode::nodeCount);
         bool hasSecondClu = par.filenames.size() > 3;
         // clusthashfast keeps its singletons in representative bits
         std::string representativeDb = par.filenames[2] + "_redundancy";
-        bool hasRepBits = FileUtil::statSharedFile(representativeDb + ".dbtype");
+        bool hasRepresentativeBits = FileUtil::statSharedFile(representativeDb + ".dbtype");
         std::vector<size_t> firstCluKeyOffsets;
-        if (hasSecondClu || hasRepBits) {
-            std::string firstKeyFile = hasRepBits ? representativeDb + ".bits." + SSTR(MMseqsNode::rank) : "";
+        if (hasSecondClu || hasRepresentativeBits) {
+            std::string firstKeyFile = hasRepresentativeBits ? representativeDb + ".bits." + SSTR(MMseqsNode::rank) : "";
             firstCluKeyOffsets = MMseqsNode::getClusterKeyOffsets(par.db2 + ".cluster_key_offsets", par.filenames[2], headerReader.getSize(), firstKeyFile);
         }
         headerReader.close();
 
         // an earlier mergeclusters output keeps its node files
-        bool keepCluFiles = hasSecondClu && hasRepBits == false;
+        bool keepCluFiles = hasSecondClu && hasRepresentativeBits == false;
         const std::vector<size_t> &workKeyOffsets = keepCluFiles ? firstCluKeyOffsets : nodeKeyOffsets;
         size_t firstKey = workKeyOffsets[MMseqsNode::rank];
         size_t keyCount = workKeyOffsets[MMseqsNode::rank + 1] - firstKey;
-        uint64_t *repBits = NULL;
-        if (hasRepBits) {
-            repBits = MMseqsNode::readRepresentativeBits(representativeDb, firstCluKeyOffsets, firstKey, keyCount);
+        uint64_t *representativeBits = NULL;
+        if (hasRepresentativeBits) {
+            representativeBits = MMseqsNode::readRepresentativeBits(representativeDb, firstCluKeyOffsets, firstKey, keyCount);
         }
         std::string phaseValues;
         Timer timer;
@@ -56,9 +56,9 @@ int mergeclusters(int argc, const char **argv, const Command &command) {
         std::vector<size_t> repKeyOffsets = workKeyOffsets;
         Debug(Debug::INFO) << "Sending the pairs of " << FileUtil::baseName(par.filenames[2]) << " to the nodes of their " << (hasSecondClu ? "final " : "") << "representatives\n";
         std::string sortedByRepIndex = MMseqsNode::sendClusterPairs(par.filenames[2], true, ClusterPair::compareByRep, workKeyOffsets, sortedByRep,
-                                                                    sortedByMemberIndex, hasSecondClu ? sortedByMember : "", repBits,
+                                                                    sortedByMemberIndex, hasSecondClu ? sortedByMember : "", representativeBits,
                                                                     firstCluKeyOffsets, firstKey, keyCount, keepCluFiles ? NULL : &repKeyOffsets);
-        delete[] repBits;
+        delete[] representativeBits;
         MMseqsNode::addPhaseTime(phaseValues, "sending cluster pairs", timer);
         if (hasSecondClu) {
             FileUtil::remove((sortedByMember + "." + SSTR(MMseqsNode::rank)).c_str());
@@ -68,10 +68,10 @@ int mergeclusters(int argc, const char **argv, const Command &command) {
         size_t repKeyCount = repKeyOffsets[MMseqsNode::rank + 1] - repFirstKey;
         Debug(Debug::INFO) << "Write merged clustering\n";
         uint64_t *singletonBits = NULL;
-        if (hasRepBits) {
+        if (hasRepresentativeBits) {
             singletonBits = MMseqsNode::readRepresentativeBits(sortedByRep, nodeKeyOffsets, repFirstKey, repKeyCount);
         }
-        MMseqsNode::writeClusterPairs(sortedByRepIndex, sortedByRep, par.db2, singletonBits, repFirstKey, repKeyCount);
+        MMseqsNode::writeClustering(sortedByRepIndex, sortedByRep, par.db2, singletonBits, repFirstKey, repKeyCount);
         delete[] singletonBits;
         MMseqsNode::addPhaseTime(phaseValues, "writing clusters", timer);
 
@@ -81,7 +81,7 @@ int mergeclusters(int argc, const char **argv, const Command &command) {
         }
         MMseqsNode::removeExchanges(par.db2, sortedByRep, exchanges, phaseValues);
         MMseqsNode::writeNodeLog(par.db2);
-        if (hasRepBits) {
+        if (hasRepresentativeBits) {
             FileUtil::remove((sortedByRep + ".bits." + SSTR(MMseqsNode::rank)).c_str());
         }
         if (MMseqsNode::isMaster()) {
@@ -105,25 +105,25 @@ int mergeclusters(int argc, const char **argv, const Command &command) {
     // the memory of the list merge below
     const size_t indexEntrySize = sizeof(DBReader<DBKeyType>::Index);
     const size_t listSize = (indexEntrySize + sizeof(std::list<size_t>)) * sourceSize;
-    const size_t listNodeSize = (2 * sizeof(void *) + sizeof(size_t)) * sourceSize;
+    const size_t listElementSize = (2 * sizeof(void *) + sizeof(size_t)) * sourceSize;
     const size_t cluIndexSize = indexEntrySize + 2 * sizeof(DBLocalId);
     const size_t cluOpenSize = indexEntrySize + sizeof(std::pair<size_t, size_t>) + 2 * sizeof(DBLocalId);
-    size_t memoryNeeded = listSize + std::max(cluOpenSize * cluSizes[0], cluIndexSize * cluSizes[0] + listNodeSize);
+    size_t memoryNeeded = listSize + std::max(cluOpenSize * cluSizes[0], cluIndexSize * cluSizes[0] + listElementSize);
     for (size_t i = 1; i < cluSizes.size(); i++) {
-        memoryNeeded = std::max(memoryNeeded, listSize + listNodeSize + cluOpenSize * cluSizes[i]);
+        memoryNeeded = std::max(memoryNeeded, listSize + listElementSize + cluOpenSize * cluSizes[i]);
     }
     // then the result strings of the threads or the index sort of dbw.close()
-    memoryNeeded = std::max(memoryNeeded, listSize + listNodeSize + std::max(static_cast<size_t>(par.threads) * 1024 * 1024, (indexEntrySize + sizeof(DBLocalId)) * cluSizes[0]));
+    memoryNeeded = std::max(memoryNeeded, listSize + listElementSize + std::max(static_cast<size_t>(par.threads) * 1024 * 1024, (indexEntrySize + sizeof(DBLocalId)) * cluSizes[0]));
     size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
     if (memoryNeeded > memoryLimit && isCompressed) {
         Debug(Debug::WARNING) << "The clusterings are compressed and are merged in memory, which needs " << memoryNeeded << " bytes and might not fit into the memory limit " << memoryLimit << "\n";
     }
 
     if (memoryNeeded > memoryLimit && isCompressed == false) {
-        DBReader<DBKeyType> sourceCount(par.db1.c_str(), par.db1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_LAZY_INDEX);
-        sourceCount.open(DBReader<DBKeyType>::NOSORT);
-        size_t keyCount = static_cast<size_t>(sourceCount.getLastKey()) + 1;
-        sourceCount.close();
+        DBReader<DBKeyType> sourceDbr(par.db1.c_str(), par.db1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_LAZY_INDEX);
+        sourceDbr.open(DBReader<DBKeyType>::NOSORT);
+        size_t keyCount = static_cast<size_t>(sourceDbr.getLastKey()) + 1;
+        sourceDbr.close();
         size_t *clusterOffsets = new(std::nothrow) size_t[keyCount + 1];
         Util::checkAllocation(clusterOffsets, "Can not allocate clusterOffsets memory in mergeclusters");
         size_t *memberOffsets = new(std::nothrow) size_t[keyCount + 1];

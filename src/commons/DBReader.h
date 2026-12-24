@@ -301,10 +301,10 @@ public:
     void remapData();
 
     // linfinity, or standard after openBatchReader
-    void loadData(size_t keyBegin, size_t keyEnd);
-    void prefetchData(size_t keyBegin, size_t keyEnd);
-    void loadData(const std::vector<DBKeyType> &keys, size_t freeKeyEnd = SIZE_MAX, size_t keepKeyEnd = SIZE_MAX);
-    void prefetchData(const std::vector<DBKeyType> &keys);
+    void loadData(size_t idBegin, size_t idEnd);
+    void prefetchData(size_t idBegin, size_t idEnd);
+    void loadData(const std::vector<DBKeyType> &ids, size_t freeIdEnd = SIZE_MAX, size_t keepIdEnd = SIZE_MAX);
+    void prefetchData(const std::vector<DBKeyType> &ids);
     void openBatchReader();
     // load only the marked entries of a standard database
     void openMarkedEntries(int indexFd = -1, const std::string &indexFile = "");
@@ -323,18 +323,18 @@ public:
     // read buffer of each thread in loadMarkedEntries
     static const size_t MARKED_READ_SIZE = 1024 * 1024;
     // linfinity
-    void startLoadData(size_t keyBegin, size_t keyEnd, size_t readSize);
+    void startLoadData(size_t idBegin, size_t idEnd, size_t readSize);
     size_t waitForLoadedData();
-    size_t getPrefetchBufferSize(size_t keyBegin, size_t keyEnd);
+    size_t getPrefetchBufferSize(size_t idBegin, size_t idEnd);
     void setBlockCacheSize(size_t cacheSize);
-    size_t getKeyBlock(size_t key) const;
-    const std::vector<size_t> &getBlockKeyOffsets() const { return blockKeyOffsets; }
+    size_t getIdBlock(size_t id) const;
+    const std::vector<size_t> &getBlockIdOffsets() const { return blockIdOffsets; }
     // linfinity local copy
     void setLocalBlocks(const std::string &localDataFileName, const std::vector<char> &blocks);
     // not while a loaded buffer is read
     void setLocalBlock(size_t block);
     void setLocalBlockCacheSize(size_t cacheSize) { localBlockCacheSize = cacheSize; }
-    size_t getLoadBufferSize(size_t keyBegin, size_t keyEnd);
+    size_t getLoadBufferSize(size_t idBegin, size_t idEnd);
     // the names outlive the reads
     void setLocalCopyFiles(const std::vector<int> &fds, const std::vector<std::string> *names) { localCopyFds = fds; localCopyNames = names; }
     int writeLoadedData(const std::vector<int> &fds);
@@ -342,7 +342,7 @@ public:
     bool isCachedBlock(size_t block) const { return cachedBlocks.find(block) != cachedBlocks.end(); }
 
     // linfinity headers
-    size_t getNamesSize(size_t keyBegin, size_t keyEnd);
+    size_t getHeadersSize(size_t idBegin, size_t idEnd);
 
     // linfinity cluster databases
     size_t findEntryByOffset(size_t offset) {
@@ -627,7 +627,7 @@ public:
     std::vector<size_t> getFileKeyOffsets(size_t fileCount);
     std::vector<size_t> getEvenNodeKeyOffsets(size_t nodeCount);
     // splits of at most splitSize bytes, a longer entry alone
-    std::vector<size_t> getSplitKeyOffsets(size_t keyBegin, size_t keyEnd, size_t splitSize, size_t keySize);
+    std::vector<size_t> getSplitKeyOffsets(size_t idBegin, size_t idEnd, size_t splitSize, size_t keySize);
     size_t findIdRange(size_t id);
     size_t getRangeEndId(size_t range);
     // range SIZE_MAX searches from the start
@@ -655,13 +655,13 @@ private:
     }
     size_t findEntryInDataFile(const Index &entry, size_t &fileOffset, size_t &readLength);
     size_t findEntryByIndexColumn(size_t column, size_t value);
-    size_t planReadRequests(size_t keyBegin, size_t keyEnd, bool isReadingOffsets, std::vector<BatchReader::ReadRequest> &readRequests,
+    size_t planReadRequests(size_t idBegin, size_t idEnd, bool isReadingOffsets, std::vector<BatchReader::ReadRequest> &readRequests,
                             std::vector<size_t> &entryOffsets, std::vector<size_t> &keys,
-                            std::vector<BatchReader::ReadRequest> &compressedReadRequests, std::vector<size_t> &requestFirstKeys);
-    size_t planKeyReadRequests(const std::vector<DBKeyType> &keys, std::vector<BatchReader::ReadRequest> &readRequests, std::vector<size_t> &requestFirstKeys);
-    void loadKeys(size_t keyBegin, size_t keyEnd, const std::vector<DBKeyType> *keys, size_t freeKeyEnd = SIZE_MAX, size_t keepKeyEnd = SIZE_MAX);
+                            std::vector<BatchReader::ReadRequest> &compressedReadRequests, std::vector<size_t> &requestFirstIds);
+    size_t planIdReadRequests(const std::vector<DBKeyType> &ids, std::vector<BatchReader::ReadRequest> &readRequests, std::vector<size_t> &requestFirstIds);
+    void loadIds(size_t idBegin, size_t idEnd, const std::vector<DBKeyType> *ids, size_t freeIdEnd = SIZE_MAX, size_t keepIdEnd = SIZE_MAX);
     void decompressLoadedBuffer();
-    size_t getKeyOffset(size_t range, size_t key);
+    size_t getIdOffset(size_t range, size_t id);
     char *allocateReadBuffer(size_t bytes);
     void readMarkedEntries(bool isReadingIndex);
 
@@ -738,14 +738,14 @@ private:
     struct EntryReadBuffer {
         char *buffer;
         size_t allocatedSize;
-        size_t keyBegin;
-        size_t keyEnd;
+        size_t idBegin;
+        size_t idEnd;
         std::vector<BatchReader::ReadRequest> readRequests;
         std::vector<size_t> entryOffsets;
         std::vector<size_t> keys;
         std::vector<BatchReader::ReadRequest> compressedReadRequests;
-        std::vector<size_t> requestFirstKeys;
-        bool isKeyLoad;
+        std::vector<size_t> requestFirstIds;
+        bool isIdLoad;
         bool isPrefetched;
         // blocks of the last read requests
         std::vector<size_t> blocks;
@@ -769,23 +769,23 @@ private:
 
     // block cache
     void cacheBlocks(EntryReadBuffer &buffer);
-    void freeBlocks(size_t keyEnd, size_t neededSize, bool isLocal = false, size_t loadKey = 0, size_t keepKeyEnd = SIZE_MAX);
+    void freeBlocks(size_t idEnd, size_t neededSize, bool isLocal = false, size_t loadId = 0, size_t keepIdEnd = SIZE_MAX);
     std::map<size_t, BatchReader::ReadRequest>::iterator freeCachedBlock(std::map<size_t, BatchReader::ReadRequest>::iterator cached);
     size_t getCacheRoom(bool isLocal) const;
     bool isLocalBlock(size_t block) const { return localBlocks.empty() == false && localBlocks[block]; }
-    std::vector<size_t> blockKeyOffsets;
+    std::vector<size_t> blockIdOffsets;
     std::vector<size_t> blockMissSizes;
     std::map<size_t, BatchReader::ReadRequest> cachedBlocks;
     size_t blockCacheSize;
-    size_t cachedBlockSize;
+    size_t blockCacheUsedSize;
     std::vector<char> localBlocks;
     std::vector<int> localDataFds;
     std::vector<int> localBufferedFds;
     size_t localBlockCacheSize;
-    size_t cachedLocalBlockSize;
+    size_t localBlockCacheUsedSize;
     std::vector<int> localCopyFds;
     const std::vector<std::string> *localCopyNames;
-    bool prepareBufferToLoad(EntryReadBuffer &buffer, size_t keyBegin, size_t keyEnd, const std::vector<DBKeyType> *keys, size_t freeKeyEnd = SIZE_MAX, size_t keepKeyEnd = SIZE_MAX);
+    bool prepareBufferToLoad(EntryReadBuffer &buffer, size_t idBegin, size_t idEnd, const std::vector<DBKeyType> *ids, size_t freeIdEnd = SIZE_MAX, size_t keepIdEnd = SIZE_MAX);
 
     bool dataMapped;
     int accessType;

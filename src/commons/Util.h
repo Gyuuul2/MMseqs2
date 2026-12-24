@@ -449,8 +449,8 @@ public:
 
     // evenly spaced seed members go to the front
     template <typename T, typename Compare>
-    static size_t pickSeedMembers(std::vector<T> &members, size_t membersPerCluster, Compare compare) {
-        size_t memberCount = std::min(members.size(), membersPerCluster);
+    static size_t pickSeedMembers(std::vector<T> &members, size_t seedMembersPerRep, Compare compare) {
+        size_t memberCount = std::min(members.size(), seedMembersPerRep);
         typename std::vector<T>::iterator unranked = members.begin();
         for (size_t m = 0; m < memberCount; m++) {
             typename std::vector<T>::iterator rank = members.begin() + (m + 1) * members.size() / (memberCount + 1);

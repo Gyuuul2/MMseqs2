@@ -131,12 +131,12 @@ bool FileUtil::waitBeforeRetry(const char *file, const char *error, time_t &fail
     return true;
 }
 
-bool FileUtil::canRetryRead(const std::string &file, int error, time_t &failedSince, unsigned int &attempts) {
+bool FileUtil::waitBeforeReadRetry(const std::string &file, int error, time_t &failedSince, unsigned int &attempts) {
     bool isCachedMissing = error == ENOENT && FileUtil::needsDirectoryRefresh(file);
     return (FileUtil::isTransientError(error) || isCachedMissing) && FileUtil::waitBeforeRetry(file.c_str(), strerror(error), failedSince, attempts);
 }
 
-bool FileUtil::canRetryWrite(const std::string &file, int error, time_t &failedSince, unsigned int &attempts) {
+bool FileUtil::waitBeforeWriteRetry(const std::string &file, int error, time_t &failedSince, unsigned int &attempts) {
     return (error == EAGAIN || FileUtil::isTransientError(error)) && FileUtil::waitBeforeRetry(file.c_str(), strerror(error), failedSince, attempts);
 }
 
@@ -164,7 +164,7 @@ static bool isListed(const std::string &file) {
     return isFound;
 }
 
-int FileUtil::openFile(const std::string &file, int flags) {
+int FileUtil::openFd(const std::string &file, int flags) {
     int fd;
     do {
         fd = open(file.c_str(), flags, 0666);
@@ -172,11 +172,11 @@ int FileUtil::openFile(const std::string &file, int flags) {
     return fd;
 }
 
-int FileUtil::openListedFile(const std::string &file, int flags) {
-    int fd = openFile(file, flags);
+int FileUtil::openListedFd(const std::string &file, int flags) {
+    int fd = openFd(file, flags);
     int openError = errno;
     if (fd < 0 && openError == ENOENT && isListed(file)) {
-        return openFile(file, flags);
+        return openFd(file, flags);
     }
     errno = openError;
     return fd;
@@ -186,7 +186,7 @@ int FileUtil::openSharedFd(const std::string &file, int flags, size_t *size) {
     time_t failedSince = 0;
     unsigned int attempts = 0;
     for (;;) {
-        int fd = openListedFile(file, flags | O_CLOEXEC);
+        int fd = openListedFd(file, flags | O_CLOEXEC);
         struct stat sb;
         if (fd >= 0 && (size == NULL || fstat(fd, &sb) == 0)) {
             if (size != NULL) {
@@ -198,7 +198,7 @@ int FileUtil::openSharedFd(const std::string &file, int flags, size_t *size) {
         if (fd >= 0) {
             close(fd);
         }
-        if (canRetryRead(file, openError, failedSince, attempts) == false) {
+        if (waitBeforeReadRetry(file, openError, failedSince, attempts) == false) {
             Debug(Debug::ERROR) << "Cannot " << ((fd < 0) ? "open " : "read ") << file << ": " << strerror(openError) << "\n";
             EXIT(EXIT_FAILURE);
         }
@@ -228,7 +228,7 @@ bool FileUtil::statSharedFile(const std::string &file, struct stat *sb) {
         if (statError == ENOENT || statError == ENOTDIR) {
             return false;
         }
-        if (canRetryRead(file, statError, failedSince, attempts) == false) {
+        if (waitBeforeReadRetry(file, statError, failedSince, attempts) == false) {
             Debug(Debug::ERROR) << "Cannot stat " << file << ": " << strerror(statError) << "\n";
             EXIT(EXIT_FAILURE);
         }
@@ -315,7 +315,7 @@ size_t FileUtil::tryPwriteAll(int fd, const char *data, size_t size, size_t offs
     return size;
 }
 
-void FileUtil::pwriteSynced(int &fd, const std::string &file, int flags, const char *data, size_t size, size_t offset, const char *head, size_t headSize) {
+void FileUtil::pwriteSynced(int &fd, const std::string &file, int flags, const char *data, size_t size, size_t offset, const char *header, size_t headerSize) {
     time_t failedSince = 0;
     unsigned int attempts = 0;
     for (;;) {
@@ -323,8 +323,8 @@ void FileUtil::pwriteSynced(int &fd, const std::string &file, int flags, const c
             fd = openSharedFd(file, flags);
         }
         int error;
-        if (tryPwriteAll(fd, head, headSize, offset, error) == headSize) {
-            tryPwriteAll(fd, data, size, offset + headSize, error);
+        if (tryPwriteAll(fd, header, headerSize, offset, error) == headerSize) {
+            tryPwriteAll(fd, data, size, offset + headerSize, error);
         }
         if (error == 0) {
             error = (fsync(fd) != 0) ? errno : 0;
@@ -334,7 +334,7 @@ void FileUtil::pwriteSynced(int &fd, const std::string &file, int flags, const c
         }
         close(fd);
         fd = -1;
-        if (canRetryWrite(file, error, failedSince, attempts) == false) {
+        if (waitBeforeWriteRetry(file, error, failedSince, attempts) == false) {
             Debug(Debug::ERROR) << "Cannot write " << file << ": " << strerror(error) << "\n";
             EXIT(EXIT_FAILURE);
         }
@@ -433,29 +433,29 @@ void FileUtil::publishFile(const std::string &file, const std::string &content) 
         if (error == 0) {
             return;
         }
-        if (canRetryWrite(file, error, failedSince, attempts) == false) {
+        if (waitBeforeWriteRetry(file, error, failedSince, attempts) == false) {
             Debug(Debug::ERROR) << "Cannot write " << file << ": " << strerror(error) << "\n";
             EXIT(EXIT_FAILURE);
         }
     }
 }
 
-static StorageKind getDirectoryStorageKind(const std::string &file) {
+static StorageType getDirectoryStorageKind(const std::string &file) {
     static std::mutex directoriesMutex;
-    static std::map<std::string, StorageKind> directories;
+    static std::map<std::string, StorageType> directories;
     std::string directory = FileUtil::dirName(file);
     std::lock_guard<std::mutex> lock(directoriesMutex);
-    std::map<std::string, StorageKind>::const_iterator it = directories.find(directory);
+    std::map<std::string, StorageType>::const_iterator it = directories.find(directory);
     if (it != directories.end()) {
         return it->second;
     }
-    StorageKind storage = STORAGE_UNKNOWN;
+    StorageType storage = STORAGE_UNKNOWN;
 #ifdef __linux__
     int fd = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) {
         return STORAGE_UNKNOWN;
     }
-    storage = getStorageKind(fd);
+    storage = getStorageType(fd);
     close(fd);
 #endif
     directories[directory] = storage;
@@ -464,13 +464,13 @@ static StorageKind getDirectoryStorageKind(const std::string &file) {
 
 // NFS caches missing names, unknown storage counts as NFS
 bool FileUtil::needsDirectoryRefresh(const std::string &file) {
-    StorageKind storage = getDirectoryStorageKind(file);
+    StorageType storage = getDirectoryStorageKind(file);
     return storage == STORAGE_NFS || storage == STORAGE_UNKNOWN;
 }
 
 // Lustre and GPFS drop the unsynced pages of evicted nodes
 static bool needsSyncBeforeClose(const std::string &file) {
-    StorageKind storage = getDirectoryStorageKind(file);
+    StorageType storage = getDirectoryStorageKind(file);
     return storage == STORAGE_PARALLEL_FS || storage == STORAGE_UNKNOWN;
 }
 
@@ -775,7 +775,7 @@ void FileUtil::removeSharedFile(const std::string &file) {
     unsigned int attempts = 0;
     while (std::remove(file.c_str()) != 0 && errno != ENOENT) {
         int removeError = errno;
-        if (canRetryRead(file, removeError, failedSince, attempts) == false) {
+        if (waitBeforeReadRetry(file, removeError, failedSince, attempts) == false) {
             Debug(Debug::ERROR) << "Could not delete " << file << "!\n";
             EXIT(EXIT_FAILURE);
         }
@@ -903,7 +903,7 @@ std::string FileUtil::sanitizeFilename(std::string name){
     return name;
 }
 
-static const size_t LOCAL_COPY_IO_BYTES = 64 * 1024 * 1024;
+static const size_t LOCAL_COPY_IO_SIZE = 64 * 1024 * 1024;
 
 int FileUtil::copyRange(int sourceFd, const char *sourceName, int copyFd, char *buffer, size_t bytes, size_t offset) {
     preadAll(sourceFd, sourceName, buffer, bytes, offset);
@@ -929,16 +929,16 @@ std::string FileUtil::copyToLocalDir(const std::string &db, const std::string &l
     if (fileExists((localDb + ".dbtype").c_str())) {
         remove((localDb + ".dbtype").c_str());
     }
-    std::vector<size_t> fileBytes(dataFiles.size());
+    std::vector<size_t> fileSizes(dataFiles.size());
     std::vector<std::pair<size_t, size_t> > chunks;
     std::vector<size_t> chunkBytes;
     for (size_t i = 0; i < dataFiles.size(); i++) {
-        fileBytes[i] = getFileSize(dataFiles[i]);
+        fileSizes[i] = getFileSize(dataFiles[i]);
         const std::vector<std::pair<size_t, size_t> > &ranges = fileRanges[i];
         for (size_t range = 0; range < ranges.size(); range++) {
-            for (size_t offset = ranges[range].first; offset < ranges[range].second; offset += LOCAL_COPY_IO_BYTES) {
+            for (size_t offset = ranges[range].first; offset < ranges[range].second; offset += LOCAL_COPY_IO_SIZE) {
                 chunks.emplace_back(i, offset);
-                chunkBytes.push_back(std::min(LOCAL_COPY_IO_BYTES, ranges[range].second - offset));
+                chunkBytes.push_back(std::min(LOCAL_COPY_IO_SIZE, ranges[range].second - offset));
             }
         }
     }
@@ -950,7 +950,7 @@ std::string FileUtil::copyToLocalDir(const std::string &db, const std::string &l
         copies.push_back(localDb + dataFiles[i].substr(db.size()));
         sourceFds[i] = ::open(dataFiles[i].c_str(), O_RDONLY | O_CLOEXEC);
         copyFds[i] = ::open(copies.back().c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (sourceFds[i] < 0 || copyFds[i] < 0 || ftruncate(copyFds[i], fileBytes[i]) != 0) {
+        if (sourceFds[i] < 0 || copyFds[i] < 0 || ftruncate(copyFds[i], fileSizes[i]) != 0) {
             Debug(Debug::ERROR) << "Cannot copy " << dataFiles[i] << " to " << copies.back() << "\n";
             EXIT(EXIT_FAILURE);
         }
@@ -990,7 +990,7 @@ std::string FileUtil::copyToLocalDir(const std::string &db, const std::string &l
     int copyThreads = std::max(1, std::min(std::min(threads, 64), (int) chunks.size()));
 #pragma omp parallel num_threads(copyThreads)
     {
-        std::vector<char> buffer(chunks.empty() ? 0 : LOCAL_COPY_IO_BYTES);
+        std::vector<char> buffer(chunks.empty() ? 0 : LOCAL_COPY_IO_SIZE);
 #pragma omp for schedule(dynamic, 1)
         for (size_t i = 0; i < chunks.size(); i++) {
             if (i > __atomic_load_n(&failedChunk, __ATOMIC_RELAXED)) {
@@ -1016,7 +1016,7 @@ std::string FileUtil::copyToLocalDir(const std::string &db, const std::string &l
         }
         for (size_t file = chunks[failedChunk].first; file < dataFiles.size(); file++) {
             size_t keptBytes = (file == chunks[failedChunk].first) ? chunks[failedChunk].second : 0;
-            if (ftruncate(copyFds[file], keptBytes) != 0 || ftruncate(copyFds[file], fileBytes[file]) != 0) {
+            if (ftruncate(copyFds[file], keptBytes) != 0 || ftruncate(copyFds[file], fileSizes[file]) != 0) {
                 Debug(Debug::ERROR) << "Cannot truncate " << copies[firstCopy + file] << "\n";
                 EXIT(EXIT_FAILURE);
             }

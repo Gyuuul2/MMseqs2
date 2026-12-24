@@ -30,20 +30,20 @@ public:
     static void computeQueryBias(BaseMatrix *subMat, const Sequence *q, bool aaBiasCorrection, const BiasTable &biasTable, std::vector<int8_t> &bias);
 
     // word 0 starts in 8 bit lanes, 1 in 16 bit, 2 if 16 bit saturates
-    void alignForward(size_t count, const unsigned char *const *targets, const int *targetLengths, s_align *aligns);
+    void alignForward(size_t count, const unsigned char *const *targets, const int *targetLengths, s_align *alignments);
 
     void alignBanded(size_t count, const unsigned char *const *targets, const int *targetLengths, const int *diagonals,
-                     s_align *aligns, std::string *backtraces, const int *columnEnds, const int *minScores);
+                     s_align *alignments, std::string *backtraces, const int *columnEnds, const int *minScores);
 
     void release();
 
     // narrowest band fits in the trace buffer
     static bool canTraceBack(int queryLength) {
-        return static_cast<size_t>(queryLength + 1) * (2 * MIN_BAND_WIDTH + 1) <= MAX_TRACE_CELLS;
+        return static_cast<size_t>(queryLength + 1) * (2 * MIN_BAND_HALF_WIDTH + 1) <= MAX_TRACE_CELLS;
     }
 
 private:
-    static const int MIN_BAND_WIDTH = 16;
+    static const int MIN_BAND_HALF_WIDTH = 16;
     static const size_t MAX_TRACE_CELLS = 1024 * 1024;
 
     struct BandJob {
@@ -56,14 +56,14 @@ private:
     };
 
     template <typename T>
-    void alignFull(const std::vector<size_t> &jobs, const unsigned char *const *targets, const int *targetLengths, s_align *aligns);
+    void alignFull(const std::vector<size_t> &jobs, const unsigned char *const *targets, const int *targetLengths, s_align *alignments);
 
     template <typename T>
     void fillRing(const BandJob *jobs, size_t jobCount, const unsigned char *const *targets, int ringSize, int m);
 
     template <typename T>
     void alignBand(const BandJob *jobs, size_t jobCount, const unsigned char *const *targets, const int *targetLengths,
-                   s_align *aligns, std::string *backtraces);
+                   s_align *alignments, std::string *backtraces);
 
     BaseMatrix *subMat;
     const BiasTable *biasTable;
@@ -122,8 +122,8 @@ public:
     void clearQueries();
     void release();
 
-    void extendBanded(size_t count, const size_t *queryIds, const unsigned char *const *targets, const int *targetLengths, const int *seedQueries,
-                      const int *seedTargets, bool backward, int xDrop, int bandSide, s_align *aligns, std::string &backtraceData,
+    void extendBanded(size_t count, const size_t *queryIds, const unsigned char *const *targets, const int *targetLengths, const int *seedQueryPositions,
+                      const int *seedTargetPositions, bool backward, int xDrop, int bandHalfWidth, s_align *alignments, std::string &backtraceData,
                       Backtrace *backtraces);
 
     int getCellScore(size_t queryId, int queryPos, unsigned char targetLetter) const {
@@ -134,7 +134,7 @@ public:
 private:
     struct ExtendJob {
         size_t id;
-        size_t query;
+        size_t queryId;
         int seedRow;
         int seedColumn;
         int left;
@@ -144,7 +144,7 @@ private:
 
     template <typename T>
     void extendBand(const ExtendJob *jobs, size_t jobCount, bool backward, int xDrop, const unsigned char *const *targets, const int *targetLengths,
-                    s_align *aligns, std::string &backtraceData, Backtrace *backtraces);
+                    s_align *alignments, std::string &backtraceData, Backtrace *backtraces);
 
     int gapOpen;
     int gapExtend;
@@ -179,7 +179,7 @@ private:
     std::vector<std::vector<ptrdiff_t>> laneTraceStarts;
 
     std::vector<ExtendJob> extendJobs;
-    std::vector<ExtendJob> extendPending;
+    std::vector<ExtendJob> pendingExtendJobs;
 };
 
 #endif

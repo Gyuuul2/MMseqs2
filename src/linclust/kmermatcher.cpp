@@ -46,7 +46,7 @@ unsigned int PackedKmerPosition::seqLenShift = 0;
 unsigned int PackedKmerPosition::idShift = 0;
 unsigned int PackedKmerPosition::strandBits = 0;
 unsigned int PackedKmerPosition::kmerLowBits = 0;
-size_t PackedKmerPosition::unknownPos = 0;
+size_t PackedKmerPosition::posMask = 0;
 size_t PackedKmerPosition::maxSeqLen = 0;
 unsigned int PackedDiagonalKmerPosition::posShift = 0;
 unsigned int PackedDiagonalKmerPosition::idShift = 0;
@@ -68,7 +68,7 @@ static std::vector<size_t> splitReadChunkOffsets;
 static const size_t HASH_DIST_SIZE = 2 * (USHRT_MAX + 1);
 
 // --kmer-score-mode 1: higher self score first, hash breaks ties
-static inline unsigned short kmerScore(unsigned short hash, const std::vector<int> &selfScore, int maxSelfScore, int levelBits,
+static inline unsigned short computeKmerScore(unsigned short hash, const std::vector<int> &selfScore, int maxSelfScore, int levelBits,
                                        const unsigned char *window, const unsigned char *patternPos, int kmerSize) {
     if (selfScore.empty()) {
         return hash;
@@ -80,7 +80,7 @@ static inline unsigned short kmerScore(unsigned short hash, const std::vector<in
     return static_cast<unsigned short>(((maxSelfScore - sum) << (16 - levelBits)) | (hash >> levelBits));
 }
 
-static inline unsigned char adjacentResidue(const Sequence &seq, const char *seqData, size_t pos,
+static inline unsigned char getAdjacentResidue(const Sequence &seq, const char *seqData, size_t pos,
                                             unsigned char maskedIndex, unsigned char xIndex) {
     return (seq.numSequence[pos] == maskedIndex)
            ? xIndex : adjSubMat->aa2num[static_cast<unsigned char>(seqData[pos])];
@@ -427,7 +427,7 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                         kmerIdx = (kmers + pos)->kmer;
                         (kmers + seqKmerCount)->kmer = kmerIdx;
                         (kmers + seqKmerCount)->pos = pos;
-                        unsigned short score = kmerScore(hashUInt64(kmerIdx, par.hashShift), selfScore, maxSelfScore, levelBits,
+                        unsigned short score = computeKmerScore(hashUInt64(kmerIdx, par.hashShift), selfScore, maxSelfScore, levelBits,
                                                          numSequence + pos, seq.getAAPosInSpacedPattern(), par.kmerSize);
                         (kmers + seqKmerCount)->score = score;
                         scoreDist[score]++;
@@ -467,7 +467,7 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                         }
                         (kmers + seqKmerCount)->kmer = kmerIdx;
                         (kmers + seqKmerCount)->pos = pos;
-                        unsigned short score = kmerScore(hashUInt64(kmerIdx, par.hashShift), selfScore, maxSelfScore, levelBits,
+                        unsigned short score = computeKmerScore(hashUInt64(kmerIdx, par.hashShift), selfScore, maxSelfScore, levelBits,
                                                          numSequence + pos, seq.getAAPosInSpacedPattern(), par.kmerSize);
                         (kmers + seqKmerCount)->score = score;
                         scoreDist[score]++;
@@ -546,7 +546,7 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                         size_t kmerIdx = idxer.int2index(kmer, 0, par.kmerSize);
                         (kmers + seqKmerCount)->kmer = kmerIdx;
                         (kmers + seqKmerCount)->pos = seq.getCurrentPosition();
-                        const unsigned short score = kmerScore(hashUInt64(kmerIdx, par.hashShift), selfScore, maxSelfScore, levelBits,
+                        const unsigned short score = computeKmerScore(hashUInt64(kmerIdx, par.hashShift), selfScore, maxSelfScore, levelBits,
                                                                seq.numSequence + seq.getCurrentPosition(), seq.getAAPosInSpacedPattern(), par.kmerSize);
                         (kmers + seqKmerCount)->score = score;
                         scoreDist[score]++;
@@ -687,12 +687,12 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                                     const int before = static_cast<int>(startPos) - 3 + o;
                                     if (before >= 0) {
                                         threadKmerBuffer[bufferPos].setAdjacentSeq(o, isReverse ? adjacent[before]
-                                            : adjacentResidue(seq, seqData, before, maskedIndex, xIndex));
+                                            : getAdjacentResidue(seq, seqData, before, maskedIndex, xIndex));
                                     }
                                     const unsigned int after = endPos + 1 + o;
                                     if (after <= static_cast<unsigned int>(seq.L) - 1) {
                                         threadKmerBuffer[bufferPos].setAdjacentSeq(3 + o, isReverse ? adjacent[after]
-                                            : adjacentResidue(seq, seqData, after, maskedIndex, xIndex));
+                                            : getAdjacentResidue(seq, seqData, after, maskedIndex, xIndex));
                                     }
                                 }
                             }
@@ -833,7 +833,7 @@ size_t assignGroup(KmerPositionType *hashSeqPair, SeqPairType *writeSeqPair,
                     bool includeOnlyExtendable, int covMode, float covThr,
                     SequenceWeights *sequenceWeights, float weightThr, int threads,
                     std::vector<size_t> &threadOffsets,
-                    AssignGroupMask assignGroupMask, unsigned char *countTable, size_t repSeqCount, size_t countRepSeqCount) {
+                    AssignGroupMask assignGroupMask, unsigned char *countTable, size_t repSeqCount, size_t countTableRepSeqCount) {
 
     // Current assign group mode based on assignGroupMask
     const bool useAdjacentSeq = (includeAdjacency && hasFeature(assignGroupMask, AssignGroupFeature::AdjacentSeq));
@@ -907,7 +907,7 @@ size_t assignGroup(KmerPositionType *hashSeqPair, SeqPairType *writeSeqPair,
                 }
                 size_t groupRepSeqCount = repSeqCount;
                 if (useCountTable) {
-                    groupRepSeqCount = repPositions.size() + countRepSeqCount;
+                    groupRepSeqCount = repPositions.size() + countTableRepSeqCount;
                     while (repPositions.size() < groupRepSeqCount) {
                         size_t bestPos = SIZE_T_MAX;
                         int maxCount = -1;
@@ -1044,14 +1044,14 @@ size_t assignGroup(KmerPositionType *hashSeqPair, SeqPairType *writeSeqPair,
     return writePos;
 }
 
-template size_t assignGroup<0, short, false, short>(KmerPosition<short, false, short> *kmers, KmerPosition<short, false, short> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, unsigned char *countTable, size_t repSeqCount, size_t countRepSeqCount);
-template size_t assignGroup<0, int, false, int>(KmerPosition<int, false, int> *kmers, KmerPosition<int, false, int> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, unsigned char *countTable, size_t repSeqCount, size_t countRepSeqCount);
-template size_t assignGroup<1, short, false, short>(KmerPosition<short, false, short> *kmers, KmerPosition<short, false, short> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, unsigned char *countTable, size_t repSeqCount, size_t countRepSeqCount);
-template size_t assignGroup<1, int, false, int>(KmerPosition<int, false, int> *kmers, KmerPosition<int, false, int> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, unsigned char *countTable, size_t repSeqCount, size_t countRepSeqCount);
-template size_t assignGroup<0, short, true, short>(KmerPosition<short, true, short> *kmers, KmerPosition<short, false, short> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, unsigned char *countTable, size_t repSeqCount, size_t countRepSeqCount);
-template size_t assignGroup<0, int, true, int>(KmerPosition<int, true, int> *kmers, KmerPosition<int, false, int> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, unsigned char *countTable, size_t repSeqCount, size_t countRepSeqCount);
-template size_t assignGroup<1, short, true, short>(KmerPosition<short, true, short> *kmers, KmerPosition<short, false, short> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, unsigned char *countTable, size_t repSeqCount, size_t countRepSeqCount);
-template size_t assignGroup<1, int, true, int>(KmerPosition<int, true, int> *kmers, KmerPosition<int, false, int> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, unsigned char *countTable, size_t repSeqCount, size_t countRepSeqCount);
+template size_t assignGroup<0, short, false, short>(KmerPosition<short, false, short> *kmers, KmerPosition<short, false, short> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, unsigned char *countTable, size_t repSeqCount, size_t countTableRepSeqCount);
+template size_t assignGroup<0, int, false, int>(KmerPosition<int, false, int> *kmers, KmerPosition<int, false, int> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, unsigned char *countTable, size_t repSeqCount, size_t countTableRepSeqCount);
+template size_t assignGroup<1, short, false, short>(KmerPosition<short, false, short> *kmers, KmerPosition<short, false, short> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, unsigned char *countTable, size_t repSeqCount, size_t countTableRepSeqCount);
+template size_t assignGroup<1, int, false, int>(KmerPosition<int, false, int> *kmers, KmerPosition<int, false, int> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, unsigned char *countTable, size_t repSeqCount, size_t countTableRepSeqCount);
+template size_t assignGroup<0, short, true, short>(KmerPosition<short, true, short> *kmers, KmerPosition<short, false, short> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, unsigned char *countTable, size_t repSeqCount, size_t countTableRepSeqCount);
+template size_t assignGroup<0, int, true, int>(KmerPosition<int, true, int> *kmers, KmerPosition<int, false, int> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, unsigned char *countTable, size_t repSeqCount, size_t countTableRepSeqCount);
+template size_t assignGroup<1, short, true, short>(KmerPosition<short, true, short> *kmers, KmerPosition<short, false, short> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, unsigned char *countTable, size_t repSeqCount, size_t countTableRepSeqCount);
+template size_t assignGroup<1, int, true, int>(KmerPosition<int, true, int> *kmers, KmerPosition<int, false, int> *writeSeqPair, bool includeOnlyExtendable, int covMode, float covThr, SequenceWeights *sequenceWeights, float weightThr, int threads, std::vector<size_t>& threadOffsets, AssignGroupMask assignGroupMask, unsigned char *countTable, size_t repSeqCount, size_t countTableRepSeqCount);
 
 template <typename T, typename L>
 static void sortSeqPairsByRepSequence(KmerPosition<T, false, L> *writeSeqPair, size_t pairCount, bool isNucleotide) {
@@ -1103,21 +1103,21 @@ static void runIteration(
     const size_t maxRepSeqCount = 1 + (includeAdjacency ? par.adjIteration : 0);
     const bool isCountTableRound = hasFeature(mask, AssignGroupFeature::CountTable);
     const size_t repSeqCount = isCountTableRound ? maxRepSeqCount : iteration + 1;
-    const size_t countRepSeqCount = isCountTableRound ? iteration + 1 - maxRepSeqCount : 0;
+    const size_t countTableRepSeqCount = isCountTableRound ? iteration + 1 - maxRepSeqCount : 0;
     if (Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)) {
         writePos = assignGroup<Parameters::DBTYPE_NUCLEOTIDES, T, includeAdjacency, L>(
             hashSeqPair, writeSeqPair,
             par.includeOnlyExtendable, par.covMode, par.covThr,
             sequenceWeights, par.weightThr,
             par.threads, threadOffsets,
-            mask, countTable, repSeqCount, countRepSeqCount);
+            mask, countTable, repSeqCount, countTableRepSeqCount);
     } else {
         writePos = assignGroup<Parameters::DBTYPE_AMINO_ACIDS, T, includeAdjacency, L>(
             hashSeqPair, writeSeqPair,
             par.includeOnlyExtendable, par.covMode, par.covThr,
             sequenceWeights, par.weightThr,
             par.threads, threadOffsets,
-            mask, countTable, repSeqCount, countRepSeqCount);
+            mask, countTable, repSeqCount, countTableRepSeqCount);
     }
     Debug(Debug::INFO) << "Time for assign: " << timer.lap() << "\n";
 
@@ -1385,7 +1385,7 @@ struct __attribute__((__packed__)) KmerGroupRepSeq {
 
 template <typename KmerPositionType>
 static size_t assignGroupWithoutDiagonal(KmerPositionType *hashSeqPair, int maxRepSeqCount, int threads, std::vector<size_t> &threadOffsets,
-                                         KmerGroupRepSeq *groupRepSeqs, const unsigned char *countTable, int countRepSeqCount) {
+                                         KmerGroupRepSeq *groupRepSeqs, const unsigned char *countTable, int countTableRepSeqCount) {
     std::vector<size_t> localWritePos(threads);
 
 #pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
@@ -1407,7 +1407,7 @@ static size_t assignGroupWithoutDiagonal(KmerPositionType *hashSeqPair, int maxR
             repPositions.clear();
             // whole sequence records have no adjacent residues
             int groupMaxRepSeqCount = hashSeqPair[groupStart].isWholeSequence() ? 1 : maxRepSeqCount;
-            int groupCountRepSeqCount = (countTable == NULL || hashSeqPair[groupStart].isWholeSequence()) ? 0 : countRepSeqCount;
+            int groupCountTableRepSeqCount = (countTable == NULL || hashSeqPair[groupStart].isWholeSequence()) ? 0 : countTableRepSeqCount;
             auto isBefore = [&](size_t first, size_t second) {
                 return hashSeqPair[first].getSeqLen() > hashSeqPair[second].getSeqLen()
                        || (hashSeqPair[first].getSeqLen() == hashSeqPair[second].getSeqLen() && hashSeqPair[first].getId() < hashSeqPair[second].getId());
@@ -1421,7 +1421,7 @@ static size_t assignGroupWithoutDiagonal(KmerPositionType *hashSeqPair, int maxR
                                },
                                isBefore);
             // members in the most k-mer groups are reps too
-            for (int iter = 0; iter < groupCountRepSeqCount; iter++) {
+            for (int iter = 0; iter < groupCountTableRepSeqCount; iter++) {
                 size_t bestPos = SIZE_T_MAX;
                 int maxCount = -1;
                 for (size_t i = groupStart; i < groupEnd; i++) {
@@ -1793,13 +1793,13 @@ static size_t *fillHashDistribution(Parameters &par, BaseMatrix *subMat, DBReade
     return hashDist;
 }
 
-// isStrandMask: nucleotide hits without k-mer diagonals
+// hasStrandMask: nucleotide hits without k-mer diagonals
 template <typename KmerEntryType, typename KmerEntryRevType, typename T, bool includeAdjacency>
 static void mergeKmerSplitFiles(Parameters &par, DBReader<DBKeyType> &seqDbr, DBWriter &dbw, const std::vector<std::string> &splitFiles, std::vector<char> &repSequence, int maxIter,
-                                bool isStrandMask) {
+                                bool hasStrandMask) {
     seqDbr.unmapData();
     if (Parameters::isEqualDbtype(seqDbr.getDbtype(), Parameters::DBTYPE_NUCLEOTIDES)) {
-        mergeKmerFilesAndOutput<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRevType, T, includeAdjacency>(dbw, splitFiles, repSequence, par.threads, maxIter, isStrandMask);
+        mergeKmerFilesAndOutput<Parameters::DBTYPE_NUCLEOTIDES, KmerEntryRevType, T, includeAdjacency>(dbw, splitFiles, repSequence, par.threads, maxIter, hasStrandMask);
     } else {
         mergeKmerFilesAndOutput<Parameters::DBTYPE_AMINO_ACIDS, KmerEntryType, T, includeAdjacency>(dbw, splitFiles, repSequence, par.threads, maxIter);
     }
@@ -2439,14 +2439,14 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
 
     // seed members have no k-mer positions
     if (par.filterCluDBFile.empty() == false && withoutDiagonal && isLinfinity == false) {
-        DBReader<DBKeyType> memberDbr(par.filterSeqDBFile.c_str(), (par.filterSeqDBFile + ".index").c_str(), par.threads,
+        DBReader<DBKeyType> cluSeqDbr(par.filterSeqDBFile.c_str(), (par.filterSeqDBFile + ".index").c_str(), par.threads,
                                       DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
-        memberDbr.open(DBReader<DBKeyType>::NOSORT);
+        cluSeqDbr.open(DBReader<DBKeyType>::NOSORT);
         DBReader<DBKeyType> cluDbr(par.filterCluDBFile.c_str(), (par.filterCluDBFile + ".index").c_str(), par.threads,
                                    DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
         cluDbr.open(DBReader<DBKeyType>::NOSORT);
-        const size_t membersPerCluster = static_cast<size_t>(par.seedMemberPerRep);
-        seedMembers.resize(cluDbr.getSize() * membersPerCluster);
+        const size_t seedMembersPerRep = static_cast<size_t>(par.seedMembersPerRep);
+        seedMembers.resize(cluDbr.getSize() * seedMembersPerRep);
 #pragma omp parallel num_threads(par.threads)
         {
             unsigned int thread_idx = 0;
@@ -2463,17 +2463,17 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
                     Util::parseKey(data, buffer);
                     DBKeyType key = Util::fast_atoi<DBKeyType>(buffer);
                     if (key != repKey) {
-                        size_t id = memberDbr.getId(key);
-                        members.emplace_back(memberDbr.getSeqLen(id), id);
+                        size_t id = cluSeqDbr.getId(key);
+                        members.emplace_back(cluSeqDbr.getSeqLen(id), id);
                     }
                 }
-                size_t repLen = memberDbr.getSeqLen(memberDbr.getId(repKey));
+                size_t repLen = cluSeqDbr.getSeqLen(cluSeqDbr.getId(repKey));
                 // longest first, then smaller id
-                size_t memberCount = Util::pickSeedMembers(members, membersPerCluster, [](const std::pair<size_t, size_t> &first, const std::pair<size_t, size_t> &second) {
+                size_t memberCount = Util::pickSeedMembers(members, seedMembersPerRep, [](const std::pair<size_t, size_t> &first, const std::pair<size_t, size_t> &second) {
                     return first.first > second.first || (first.first == second.first && first.second < second.second);
                 });
-                for (size_t m = 0; m < membersPerCluster; m++) {
-                    SeedMember &seedMember = seedMembers[i * membersPerCluster + m];
+                for (size_t m = 0; m < seedMembersPerRep; m++) {
+                    SeedMember &seedMember = seedMembers[i * seedMembersPerRep + m];
                     seedMember.repKey = repKey;
                     seedMember.repLen = repLen;
                     seedMember.memberId = SIZE_T_MAX;
@@ -2517,8 +2517,8 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
             seedMembers[i].seqData = seqData;
             seqData += seedMembers[i].seqLen;
         }
-        if (memberDbr.hasPlainEntries()) {
-            memberDbr.openBatchReader();
+        if (cluSeqDbr.hasPlainEntries()) {
+            cluSeqDbr.openBatchReader();
         }
         std::vector<DBKeyType> memberIds;
         for (size_t windowBegin = 0, windowEnd = 0; windowBegin < seedMemberCount; windowBegin = windowEnd) {
@@ -2528,7 +2528,7 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
                 // page alignment adds up to two pages per entry
                 windowSize += seedMembers[windowEnd].seqLen + 2 + 2 * Util::getPageSize();
             }
-            memberDbr.loadData(memberIds);
+            cluSeqDbr.loadData(memberIds);
 #pragma omp parallel num_threads(par.threads)
             {
                 unsigned int thread_idx = 0;
@@ -2537,11 +2537,11 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
 #endif
 #pragma omp for schedule(static)
                 for (size_t i = windowBegin; i < windowEnd; i++) {
-                    memcpy((char *) seedMembers[i].seqData, memberDbr.getData(seedMembers[i].memberId, thread_idx), seedMembers[i].seqLen);
+                    memcpy((char *) seedMembers[i].seqData, cluSeqDbr.getData(seedMembers[i].memberId, thread_idx), seedMembers[i].seqLen);
                 }
             }
         }
-        memberDbr.close();
+        cluSeqDbr.close();
         Debug(Debug::INFO) << "Number of seed members: " << seedMemberCount << "\n";
     }
 
@@ -2756,7 +2756,7 @@ template <int TYPE, typename T, typename posType, bool includeAdjacency>
 void mergeKmerFilesAndOutput(DBWriter &dbw,
                              std::vector<std::string> tmpFiles,
                              std::vector<char> &repSequence,
-                             int numThreads, int maxIter, bool isStrandMask) {
+                             int numThreads, int maxIter, bool hasStrandMask) {
     Debug(Debug::INFO) << "Merge splits ... ";
     Timer timer;
 
@@ -2854,7 +2854,7 @@ void mergeKmerFilesAndOutput(DBWriter &dbw,
             hit_t h;
             h.seqId = hitEntries[0].id;
             h.diagonal = bestDiagonal;
-            appendStrandHits(prefResultsOutString, h, topScore, isStrandMask ? strandMask : (bestIsReverse ? REVERSE_STRAND : FORWARD_STRAND));
+            appendStrandHits(prefResultsOutString, h, topScore, hasStrandMask ? strandMask : (bestIsReverse ? REVERSE_STRAND : FORWARD_STRAND));
             hitEntries.clear();
         };
 

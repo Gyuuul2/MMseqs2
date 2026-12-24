@@ -291,10 +291,10 @@ static inline void setLaneResult(s_align &a, int best, int column, int row, int 
 }
 
 template <typename T>
-void SwipeAligner::alignFull(const std::vector<size_t> &jobs, const unsigned char *const *targets, const int *targetLengths, s_align *aligns) {
+void SwipeAligner::alignFull(const std::vector<size_t> &jobs, const unsigned char *const *targets, const int *targetLengths, s_align *alignments) {
     typedef SwipeLanes<T> V;
     int lanes = V::COUNT;
-    int Lq = queryLength;
+    int qLen = queryLength;
     const unsigned char *rowLetters = query.data();
     const simd_int *rowBias = (sizeof(T) == 1) ? rowBias8 : rowBias16;
     const simd_int *scoreLo = (sizeof(T) == 1) ? scoreLo8 : scoreLo16;
@@ -302,7 +302,7 @@ void SwipeAligner::alignFull(const std::vector<size_t> &jobs, const unsigned cha
     simd_int vZero = simdi_setzero();
     // 16 bit lanes subtract up to 192 from a saturated score
     int saturated = (sizeof(T) == 2) ? V::MAX - 255 : V::MAX - byteBias;
-    for (int i = 0; i < Lq; i++) {
+    for (int i = 0; i < qLen; i++) {
         hColumn[i] = vZero;
         eColumn[i] = vZero;
         rowIndex[i] = V::set(i);
@@ -336,7 +336,7 @@ void SwipeAligner::alignFull(const std::vector<size_t> &jobs, const unsigned cha
             while (laneJob[l] < 0 && next < jobs.size()) {
                 size_t id = jobs[next++];
                 if (targetLengths[id] <= 0) {
-                    setLaneResult<T>(aligns[id], 0, 0, Lq - 1, saturated);
+                    setLaneResult<T>(alignments[id], 0, 0, qLen - 1, saturated);
                     continue;
                 }
                 laneJob[l] = static_cast<long>(id);
@@ -344,9 +344,9 @@ void SwipeAligner::alignFull(const std::vector<size_t> &jobs, const unsigned cha
                 laneColumns[l] = targetLengths[id];
                 laneBest[l] = 0;
                 laneBestColumn[l] = 0;
-                laneBestRow[l] = Lq - 1;
+                laneBestRow[l] = qLen - 1;
                 active++;
-                for (int i = 0; i < Lq; i++) {
+                for (int i = 0; i < qLen; i++) {
                     setLaneValue<T>(hColumn + i, l, 0);
                     setLaneValue<T>(eColumn + i, l, 0);
                 }
@@ -376,18 +376,17 @@ void SwipeAligner::alignFull(const std::vector<size_t> &jobs, const unsigned cha
         simd_int vColPos[2] = {vZero, vZero};
         simd_int vColPosHigh[2] = {vZero, vZero};
         if (sizeof(T) == 2) {
-            const simd_int *W0 = columnScores;
             const simd_int *W1 = columnScores + alphabetSize;
             simd_int vHd0 = vZero;
             simd_int vHd1 = vZero;
             simd_int vF0 = vZero;
             simd_int vF1 = vZero;
-            for (int i = 0; i < Lq; i++) {
+            for (int i = 0; i < qLen; i++) {
                 simd_int rs = rowSub[i];
                 simd_int e = eColumn[i];
                 simd_int hl = hColumn[i];
                 // next F from H before F
-                simd_int hp0 = simdi16_max(simdui16_subs(simdi16_adds(vHd0, W0[rowLetters[i]]), rs), e);
+                simd_int hp0 = simdi16_max(simdui16_subs(simdi16_adds(vHd0, columnScores[rowLetters[i]]), rs), e);
                 simd_int h0 = simdi16_max(hp0, vF0);
                 simd_int e1 = simdi16_max(simdui16_subs(e, vGapExtend), simdui16_subs(h0, vGapOpen));
                 vF0 = simdi16_max(simdui16_subs(vF0, vGapExtend), simdui16_subs(hp0, vGapOpen));
@@ -404,7 +403,7 @@ void SwipeAligner::alignFull(const std::vector<size_t> &jobs, const unsigned cha
                 vColMax[0] = V::max(vColMax[0], h0);
                 vColPos[1] = simdi8_blend(vColPos[1], rowIndex[i], gt1);
                 vColMax[1] = V::max(vColMax[1], h1);
-                if (Lq > 65536) {
+                if (qLen > 65536) {
                     simd_int high = V::set(i >> 16);
                     vColPosHigh[0] = simdi8_blend(vColPosHigh[0], high, gt0);
                     vColPosHigh[1] = simdi8_blend(vColPosHigh[1], high, gt1);
@@ -415,7 +414,7 @@ void SwipeAligner::alignFull(const std::vector<size_t> &jobs, const unsigned cha
             simd_int vBias = V::set(byteBias);
             simd_int vHd = vZero;
             simd_int vF = vZero;
-            for (int i = 0; i < Lq; i++) {
+            for (int i = 0; i < qLen; i++) {
                 simd_int s = V::adds(W[rowLetters[i]], rowBias[i]);
                 simd_int e = eColumn[i];
                 // next F from H before F
@@ -433,7 +432,7 @@ void SwipeAligner::alignFull(const std::vector<size_t> &jobs, const unsigned cha
         for (int c = 0; c < columnCount; c++) {
             simdi_storeu((simd_int *) colMax[c], vColMax[c]);
             simdi_storeu((simd_int *) colPos[c], vColPos[c]);
-            if (sizeof(T) == 2 && Lq > 65536) {
+            if (sizeof(T) == 2 && qLen > 65536) {
                 simdi_storeu((simd_int *) colPosHigh[c], vColPosHigh[c]);
             }
         }
@@ -451,10 +450,10 @@ void SwipeAligner::alignFull(const std::vector<size_t> &jobs, const unsigned cha
                     laneBestColumn[l] = laneColumn[l];
                     if (sizeof(T) == 2) {
                         laneBestRow[l] = static_cast<int>(static_cast<uint16_t>(colPos[c][l])
-                            | (Lq > 65536 ? (static_cast<uint32_t>(static_cast<uint16_t>(colPosHigh[c][l])) << 16) : 0));
+                            | (qLen > 65536 ? (static_cast<uint32_t>(static_cast<uint16_t>(colPosHigh[c][l])) << 16) : 0));
                     } else {
                         int row = static_cast<uint8_t>(colPos[c][l]);
-                        while (row < Lq && getLaneValue<T>(hColumn + row, l) != colMax[c][l]) {
+                        while (row < qLen && getLaneValue<T>(hColumn + row, l) != colMax[c][l]) {
                             row += 256;
                         }
                         laneBestRow[l] = row;
@@ -462,7 +461,7 @@ void SwipeAligner::alignFull(const std::vector<size_t> &jobs, const unsigned cha
                 }
                 laneColumn[l]++;
                 if (laneColumn[l] == laneColumns[l] || laneBest[l] >= saturated) {
-                    setLaneResult<T>(aligns[laneJob[l]], laneBest[l], laneBestColumn[l], laneBestRow[l], saturated);
+                    setLaneResult<T>(alignments[laneJob[l]], laneBest[l], laneBestColumn[l], laneBestRow[l], saturated);
                     laneJob[l] = -1;
                     active--;
                     finished[l] = true;
@@ -482,16 +481,16 @@ static void clearSwipeAlign(s_align &a) {
     a.identicalAACnt = 0;
 }
 
-void SwipeAligner::alignForward(size_t count, const unsigned char *const *targets, const int *targetLengths, s_align *aligns) {
+void SwipeAligner::alignForward(size_t count, const unsigned char *const *targets, const int *targetLengths, s_align *alignments) {
     for (size_t i = 0; i < count; i++) {
-        aligns[i].score1 = 0;
-        clearSwipeAlign(aligns[i]);
+        alignments[i].score1 = 0;
+        clearSwipeAlign(alignments[i]);
     }
     // 8 bit first, then 16 bit, longest targets first
     for (int word = 0; word < 2; word++) {
         jobBuffer.clear();
         for (size_t i = 0; i < count; i++) {
-            if (aligns[i].word == word) {
+            if (alignments[i].word == word) {
                 jobBuffer.push_back(i);
             }
         }
@@ -502,9 +501,9 @@ void SwipeAligner::alignForward(size_t count, const unsigned char *const *target
             return (targetLengths[a] != targetLengths[b]) ? targetLengths[a] > targetLengths[b] : a < b;
         });
         if (word == 0) {
-            alignFull<uint8_t>(jobBuffer, targets, targetLengths, aligns);
+            alignFull<uint8_t>(jobBuffer, targets, targetLengths, alignments);
         } else {
-            alignFull<int16_t>(jobBuffer, targets, targetLengths, aligns);
+            alignFull<int16_t>(jobBuffer, targets, targetLengths, alignments);
         }
     }
 }
@@ -540,7 +539,7 @@ static inline int getTraceCode(const simd_int *trace, int traceWidth, int lane, 
 
 template <typename T>
 void SwipeAligner::alignBand(const BandJob *jobs, size_t jobCount, const unsigned char *const *targets, const int *targetLengths,
-                             s_align *aligns, std::string *backtraces) {
+                             s_align *alignments, std::string *backtraces) {
     typedef SwipeLanes<T> V;
     int width = jobs[0].width;
     int ringSize = 1;
@@ -571,7 +570,7 @@ void SwipeAligner::alignBand(const BandJob *jobs, size_t jobCount, const unsigne
         rowLo = std::min(rowLo, jobs[l].rowBegin);
         rowHi = std::max(rowHi, jobs[l].rowEnd);
         bests[l] = 0;
-        aligns[jobs[l].id].score1 = 0;
+        alignments[jobs[l].id].score1 = 0;
     }
     if (rowLo >= rowHi) {
         return;
@@ -664,7 +663,7 @@ void SwipeAligner::alignBand(const BandJob *jobs, size_t jobCount, const unsigne
     }
 
     for (size_t l = 0; l < jobCount; l++) {
-        s_align &a = aligns[jobs[l].id];
+        s_align &a = alignments[jobs[l].id];
         std::string &backtrace = backtraces[jobs[l].id];
         backtrace.clear();
         a.score1 = bests[l];
@@ -716,11 +715,11 @@ void SwipeAligner::alignBand(const BandJob *jobs, size_t jobCount, const unsigne
 }
 
 void SwipeAligner::alignBanded(size_t count, const unsigned char *const *targets, const int *targetLengths, const int *diagonals,
-                               s_align *aligns, std::string *backtraces, const int *columnEnds, const int *minScores) {
-    int Lq = queryLength;
+                               s_align *alignments, std::string *backtraces, const int *columnEnds, const int *minScores) {
+    int qLen = queryLength;
     bandJobs.clear();
     for (size_t i = 0; i < count; i++) {
-        s_align &a = aligns[i];
+        s_align &a = alignments[i];
         if (a.word >= 2) {
             continue;
         }
@@ -728,18 +727,18 @@ void SwipeAligner::alignBanded(size_t count, const unsigned char *const *targets
         clearSwipeAlign(a);
         BandJob job;
         job.id = i;
-        job.width = 2 * MIN_BAND_WIDTH + 1;
-        job.offset = diagonals[i] - MIN_BAND_WIDTH;
+        job.width = 2 * MIN_BAND_HALF_WIDTH + 1;
+        job.offset = diagonals[i] - MIN_BAND_HALF_WIDTH;
         job.columnEnd = columnEnds[i];
         job.rowBegin = std::max(0, -job.offset - (job.width - 1));
-        job.rowEnd = std::min(Lq, job.columnEnd - job.offset);
+        job.rowEnd = std::min(qLen, job.columnEnd - job.offset);
         bandJobs.push_back(job);
     }
-    std::vector<BandJob> pending;
+    std::vector<BandJob> pendingBandJobs;
     while (bandJobs.empty() == false) {
-        SORT_SERIAL(bandJobs.begin(), bandJobs.end(), [aligns](const BandJob &a, const BandJob &b) {
-            int wordA = aligns[a.id].word;
-            int wordB = aligns[b.id].word;
+        SORT_SERIAL(bandJobs.begin(), bandJobs.end(), [alignments](const BandJob &a, const BandJob &b) {
+            int wordA = alignments[a.id].word;
+            int wordB = alignments[b.id].word;
             if (wordA != wordB) {
                 return wordA < wordB;
             }
@@ -751,44 +750,44 @@ void SwipeAligner::alignBanded(size_t count, const unsigned char *const *targets
             }
             return a.id < b.id;
         });
-        pending.clear();
+        pendingBandJobs.clear();
         size_t start = 0;
         while (start < bandJobs.size()) {
-            int word = aligns[bandJobs[start].id].word;
+            int word = alignments[bandJobs[start].id].word;
             int lanes = (word == 0) ? SwipeLanes<uint8_t>::COUNT : SwipeLanes<int16_t>::COUNT;
             size_t end = start + 1;
             while (end < bandJobs.size() && end - start < static_cast<size_t>(lanes) && bandJobs[end].width == bandJobs[start].width
-                   && aligns[bandJobs[end].id].word == word) {
+                   && alignments[bandJobs[end].id].word == word) {
                 end++;
             }
-            size_t traceCells = static_cast<size_t>(Lq + 1) * bandJobs[start].width;
+            size_t traceCells = static_cast<size_t>(qLen + 1) * bandJobs[start].width;
             if (traceCells > MAX_TRACE_CELLS) {
                 for (size_t l = start; l < end; l++) {
-                    aligns[bandJobs[l].id].word = 2;
+                    alignments[bandJobs[l].id].word = 2;
                 }
                 start = end;
                 continue;
             }
             if (word == 0) {
-                alignBand<uint8_t>(&bandJobs[start], end - start, targets, targetLengths, aligns, backtraces);
+                alignBand<uint8_t>(&bandJobs[start], end - start, targets, targetLengths, alignments, backtraces);
             } else {
-                alignBand<int16_t>(&bandJobs[start], end - start, targets, targetLengths, aligns, backtraces);
+                alignBand<int16_t>(&bandJobs[start], end - start, targets, targetLengths, alignments, backtraces);
             }
             for (size_t l = start; l < end; l++) {
                 const BandJob &job = bandJobs[l];
-                s_align &a = aligns[job.id];
+                s_align &a = alignments[job.id];
                 int best = a.score1;
                 int maxScore = (word == 0) ? SwipeLanes<uint8_t>::MAX - byteBias : SwipeLanes<int16_t>::MAX;
                 if (best >= maxScore) {
                     a.word = word + 1;
                     if (a.word == 1) {
-                        pending.push_back(job);
+                        pendingBandJobs.push_back(job);
                     }
                     continue;
                 }
                 int w = (job.width - 1) / 2;
                 int center = job.offset + w;
-                bool fullBand = (center - w <= -(Lq - 1)) && (center + w >= job.columnEnd - 1);
+                bool fullBand = (center - w <= -(qLen - 1)) && (center + w >= job.columnEnd - 1);
                 bool grow = best < minScores[job.id];
                 if (grow && fullBand == false) {
                     BandJob wider = job;
@@ -796,13 +795,13 @@ void SwipeAligner::alignBanded(size_t count, const unsigned char *const *targets
                     wider.offset = center - w2;
                     wider.width = 2 * w2 + 1;
                     wider.rowBegin = std::max(0, -wider.offset - (wider.width - 1));
-                    wider.rowEnd = std::min(Lq, job.columnEnd - wider.offset);
-                    pending.push_back(wider);
+                    wider.rowEnd = std::min(qLen, job.columnEnd - wider.offset);
+                    pendingBandJobs.push_back(wider);
                 }
             }
             start = end;
         }
-        bandJobs.swap(pending);
+        bandJobs.swap(pendingBandJobs);
     }
 }
 
@@ -1073,13 +1072,13 @@ void SwipeExtender::release() {
     }
     std::vector<unsigned char>().swap(zeroLetters);
     std::vector<ExtendJob>().swap(extendJobs);
-    std::vector<ExtendJob>().swap(extendPending);
+    std::vector<ExtendJob>().swap(pendingExtendJobs);
 }
 
 // scores are relative to a floor below the lane best
 template <typename T>
 void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool backward, int xDrop, const unsigned char *const *targets,
-                               const int *targetLengths, s_align *aligns, std::string &backtraceData, Backtrace *backtraces) {
+                               const int *targetLengths, s_align *alignments, std::string &backtraceData, Backtrace *backtraces) {
     typedef SwipeLanes<T> V;
     int lanes = V::COUNT;
     int block = (sizeof(T) == 1) ? 16 : lanes;
@@ -1097,7 +1096,7 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
     // reserve memory beyond the thread share
     size_t laneBytes = 0;
     for (size_t j = 0; j < jobCount; j++) {
-        size_t rows = queryLengths[jobs[j].query] - jobs[j].seedRow;
+        size_t rows = queryLengths[jobs[j].queryId] - jobs[j].seedRow;
         size_t spilledRows = (rows > traceSteps) ? rows - traceSteps : 0;
         laneBytes += 2 * spilledRows * (traceWidth * sizeof(T) + sizeof(ptrdiff_t)) + jobs[j].left + targetLengths[jobs[j].id] + paddedWidth;
     }
@@ -1164,16 +1163,16 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
             wider.isWordAlignment = job.isWordAlignment || wider.left + wider.right + 1 > UINT8_MAX;
             // bands grow up to 4096 columns
             if (wider.left + wider.right + 1 <= 4096) {
-                extendPending.push_back(wider);
+                pendingExtendJobs.push_back(wider);
                 return;
             }
         }
-        s_align &a = aligns[job.id];
+        s_align &a = alignments[job.id];
         int row = bestRows[l];
         int column = row + laneOffsets[l] + bestColumns[l];
         a.score1 = std::max(0, laneBests[l] + floors[l]);
         if (backward) {
-            a.qStartPos1 = queryLengths[job.query] - 1 - row;
+            a.qStartPos1 = queryLengths[job.queryId] - 1 - row;
             a.dbStartPos1 = targetLengths[job.id] - 1 - column;
         } else {
             a.qEndPos1 = row;
@@ -1285,13 +1284,13 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
                         } else {
                             std::copy(target, target + targetLength, laneTarget.begin() + job.left);
                         }
-                        size_t pos = queryOffsets[job.query] + (backward ? queryLengths[job.query] : 0);
+                        size_t pos = queryOffsets[job.queryId] + (backward ? queryLengths[job.queryId] : 0);
                         laneJobs[l] = &job;
                         laneOffsets[l] = job.seedColumn - job.seedRow - job.left;
                         laneRows[l] = job.seedRow;
                         columnBeginRows[l] = job.seedRow + job.left;
                         columnEndRows[l] = targetLength - laneOffsets[l];
-                        laneEnds[l] = std::min(queryLengths[job.query], columnEndRows[l]);
+                        laneEnds[l] = std::min(queryLengths[job.queryId], columnEndRows[l]);
                         laneQueries[l] = queries.data() + pos;
                         laneBiases[l] = biases.data() + pos;
                         laneLetters[l] = laneTarget.data() + job.seedColumn;
@@ -1531,7 +1530,7 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
                 if (overflows[l] != 0) {
                     ExtendJob rerun = *laneJobs[l];
                     rerun.isWordAlignment = true;
-                    extendPending.push_back(rerun);
+                    pendingExtendJobs.push_back(rerun);
                     laneJobs[l] = NULL;
                     fullStep = step + 1;
                 } else if (laneFlags[l] != 0) {
@@ -1559,21 +1558,21 @@ void SwipeExtender::extendBand(const ExtendJob *jobs, size_t jobCount, bool back
     }
 }
 
-void SwipeExtender::extendBanded(size_t count, const size_t *queryIds, const unsigned char *const *targets, const int *targetLengths, const int *seedQueries,
-                                 const int *seedTargets, bool backward, int xDrop, int bandSide, s_align *aligns, std::string &backtraceData,
+void SwipeExtender::extendBanded(size_t count, const size_t *queryIds, const unsigned char *const *targets, const int *targetLengths, const int *seedQueryPositions,
+                                 const int *seedTargetPositions, bool backward, int xDrop, int bandHalfWidth, s_align *alignments, std::string &backtraceData,
                                  Backtrace *backtraces) {
     extendJobs.clear();
     for (size_t i = 0; i < count; i++) {
         int queryLength = queryLengths[queryIds[i]];
         ExtendJob job;
         job.id = i;
-        job.query = queryIds[i];
-        job.seedRow = backward ? queryLength - 1 - seedQueries[i] : seedQueries[i];
-        job.seedColumn = backward ? targetLengths[i] - 1 - seedTargets[i] : seedTargets[i];
-        job.left = bandSide;
-        job.right = bandSide;
+        job.queryId = queryIds[i];
+        job.seedRow = backward ? queryLength - 1 - seedQueryPositions[i] : seedQueryPositions[i];
+        job.seedColumn = backward ? targetLengths[i] - 1 - seedTargetPositions[i] : seedTargetPositions[i];
+        job.left = bandHalfWidth;
+        job.right = bandHalfWidth;
         // the seed score floorDistance has to fit 8 bit lanes
-        job.isWordAlignment = 2 * bandSide + 1 > UINT8_MAX || floorDistance > UINT8_MAX;
+        job.isWordAlignment = 2 * bandHalfWidth + 1 > UINT8_MAX || floorDistance > UINT8_MAX;
         extendJobs.push_back(job);
     }
     while (extendJobs.empty() == false) {
@@ -1585,14 +1584,14 @@ void SwipeExtender::extendBanded(size_t count, const size_t *queryIds, const uns
             if (a.isWordAlignment != b.isWordAlignment) {
                 return b.isWordAlignment;
             }
-            int rowsA = std::min(queryLengths[a.query] - a.seedRow, targetLengths[a.id] - a.seedColumn + a.left);
-            int rowsB = std::min(queryLengths[b.query] - b.seedRow, targetLengths[b.id] - b.seedColumn + b.left);
+            int rowsA = std::min(queryLengths[a.queryId] - a.seedRow, targetLengths[a.id] - a.seedColumn + a.left);
+            int rowsB = std::min(queryLengths[b.queryId] - b.seedRow, targetLengths[b.id] - b.seedColumn + b.left);
             if (rowsA != rowsB) {
                 return rowsA > rowsB;
             }
             return a.id < b.id;
         });
-        extendPending.clear();
+        pendingExtendJobs.clear();
         for (size_t start = 0; start < extendJobs.size(); ) {
             int width = extendJobs[start].left + extendJobs[start].right;
             bool isWordAlignment = extendJobs[start].isWordAlignment;
@@ -1601,12 +1600,12 @@ void SwipeExtender::extendBanded(size_t count, const size_t *queryIds, const uns
                 end++;
             }
             if (isWordAlignment) {
-                extendBand<uint16_t>(&extendJobs[start], end - start, backward, xDrop, targets, targetLengths, aligns, backtraceData, backtraces);
+                extendBand<uint16_t>(&extendJobs[start], end - start, backward, xDrop, targets, targetLengths, alignments, backtraceData, backtraces);
             } else {
-                extendBand<uint8_t>(&extendJobs[start], end - start, backward, xDrop, targets, targetLengths, aligns, backtraceData, backtraces);
+                extendBand<uint8_t>(&extendJobs[start], end - start, backward, xDrop, targets, targetLengths, alignments, backtraceData, backtraces);
             }
             start = end;
         }
-        extendJobs.swap(extendPending);
+        extendJobs.swap(pendingExtendJobs);
     }
 }

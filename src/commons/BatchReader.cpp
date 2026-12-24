@@ -19,7 +19,7 @@
 #include <sys/vfs.h>
 #endif
 
-StorageKind getStorageKind(int fd) {
+StorageType getStorageType(int fd) {
     if (fd == S3Client::OBJECT_FD || S3Client::isUpload(fd)) {
         return STORAGE_S3;
     }
@@ -59,7 +59,7 @@ StorageKind getStorageKind(int fd) {
     return STORAGE_LOCAL_FLASH;
 }
 
-const char *getStorageName(StorageKind storage) {
+const char *getStorageName(StorageType storage) {
     switch (storage) {
         case STORAGE_LOCAL_FLASH: return "local flash";
         case STORAGE_LOCAL_DISK: return "a local disk";
@@ -71,7 +71,7 @@ const char *getStorageName(StorageKind storage) {
     }
 }
 
-static int getStorageMaxInflightRequests(StorageKind storage, int maxIoThreads) {
+static int getStorageMaxInflightRequests(StorageType storage, int maxIoThreads) {
     switch (storage) {
         case STORAGE_PARALLEL_FS: return 128;
         case STORAGE_NFS: return 16;
@@ -82,12 +82,12 @@ static int getStorageMaxInflightRequests(StorageKind storage, int maxIoThreads) 
 }
 
 BatchReader::BatchReader(int maxIoThreads, int fdToDetectStorage) : nextSplitReadRequest(0), readError(0), readErrorFileName(NULL) {
-    storage = getStorageKind(fdToDetectStorage);
+    storage = getStorageType(fdToDetectStorage);
     maxInflightRequests = std::max(1, std::min(getStorageMaxInflightRequests(storage, maxIoThreads), maxIoThreads));
 }
 
 BatchReader::~BatchReader() {
-    waitAsyncRead();
+    waitForReads();
 }
 
 void BatchReader::readAsync(const std::vector<ReadRequest> &requests) {
@@ -96,10 +96,10 @@ void BatchReader::readAsync(const std::vector<ReadRequest> &requests) {
 
 void BatchReader::readSync(const std::vector<ReadRequest> &requests) {
     startRead(requests, true);
-    waitAsyncRead();
+    waitForReads();
 }
 
-void BatchReader::waitAsyncRead() {
+void BatchReader::waitForReads() {
     readWithPread();
     for (size_t i = 0; i < preadThreads.size(); i++) {
         preadThreads[i].join();
@@ -112,7 +112,7 @@ void BatchReader::waitAsyncRead() {
 }
 
 void BatchReader::startRead(const std::vector<ReadRequest> &requests, bool callingThreadReads) {
-    waitAsyncRead();
+    waitForReads();
     splitReadRequests.clear();
     nextSplitReadRequest = 0;
     for (size_t i = 0; i < requests.size(); i++) {
@@ -195,9 +195,9 @@ const size_t BatchWriter::STRIPE_SIZE;
 
 BatchWriter::BatchWriter(size_t memorySize, int maxIoThreads, int fdToDetectStorage)
     : bufferSize(std::min(BUFFER_SIZE, std::max(Util::getPageSize(), memorySize / 3 / Util::getPageSize() * Util::getPageSize()))), currentBuffer(NULL), busyBufferCount(0),
-      isClosing(false), writtenBytes(0), bufferedFd(-1), directFd(-1) {
+      isClosing(false), writtenSize(0), bufferedFd(-1), directFd(-1) {
     // each thread has a join buffer, threads take at most half
-    size_t threads = std::max((size_t) 1, std::min((size_t) std::min(getStorageMaxInflightRequests(getStorageKind(fdToDetectStorage), maxIoThreads), maxIoThreads), memorySize / bufferSize / 2));
+    size_t threads = std::max((size_t) 1, std::min((size_t) std::min(getStorageMaxInflightRequests(getStorageType(fdToDetectStorage), maxIoThreads), maxIoThreads), memorySize / bufferSize / 2));
     size_t bufferCount = std::max((size_t) 2, memorySize / bufferSize - std::min(memorySize / bufferSize, threads));
     // a page more for O_DIRECT alignment
     size_t joinSize = bufferSize + Util::getPageSize();
@@ -216,7 +216,7 @@ BatchWriter::BatchWriter(size_t memorySize, int maxIoThreads, int fdToDetectStor
 }
 
 BatchWriter::~BatchWriter() {
-    waitWrites();
+    waitForWrites();
     {
         std::lock_guard<std::mutex> lock(bufferMutex);
         isClosing = true;
@@ -283,7 +283,7 @@ void BatchWriter::write(int fd, const char *fileName, const char *data, size_t s
     }
 }
 
-void BatchWriter::waitWrites() {
+void BatchWriter::waitForWrites() {
     std::unique_lock<std::mutex> lock(bufferMutex);
     if (currentBuffer != NULL) {
         Buffer *buffer = currentBuffer;
@@ -299,7 +299,7 @@ void BatchWriter::setDirectFile(int fd, const std::string &fileName) {
     // O_DIRECT only on local devices
     int newDirectFd = -1;
 #ifdef O_DIRECT
-    StorageKind storage = getStorageKind(fd);
+    StorageType storage = getStorageType(fd);
     if (storage == STORAGE_LOCAL_FLASH || storage == STORAGE_LOCAL_DISK) {
         newDirectFd = ::open(fileName.c_str(), O_WRONLY | O_CLOEXEC | O_DIRECT);
     }
@@ -311,9 +311,9 @@ void BatchWriter::setDirectFile(int fd, const std::string &fileName) {
     directFd = newDirectFd;
 }
 
-size_t BatchWriter::getWrittenBytes() {
+size_t BatchWriter::getWrittenSize() {
     std::lock_guard<std::mutex> lock(bufferMutex);
-    return writtenBytes;
+    return writtenSize;
 }
 
 void BatchWriter::writeBuffers(char *joinedWrites) {
@@ -372,7 +372,7 @@ void BatchWriter::writeBuffers(char *joinedWrites) {
         }
         writeRequests.clear();
         lock.lock();
-        writtenBytes += buffer->size;
+        writtenSize += buffer->size;
         buffer->size = 0;
         freeBuffers.push_back(buffer);
         busyBufferCount--;

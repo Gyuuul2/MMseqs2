@@ -26,9 +26,9 @@ public:
     static void finishUpload(FILE *file);
 
     static void read(const std::string &fileName, char *destination, size_t offset, size_t size);
-    static void addSegmentKeys(std::vector<std::string> &keys, const std::string &fileName, size_t offset, size_t size, size_t fileSize);
+    static void addSegmentObjectKeys(std::vector<std::string> &objectKeys, const std::string &fileName, size_t offset, size_t size, size_t fileSize);
     // a failure leaves objects behind and only warns
-    static void removeObjects(const std::vector<std::string> &keys);
+    static void removeObjects(const std::vector<std::string> &objectKeys);
     static void removeFiles(const std::string &fileNamePrefix);
 
 

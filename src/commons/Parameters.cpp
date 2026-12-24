@@ -182,7 +182,7 @@ Parameters::Parameters():
         PARAM_USE_PARALLELISM(PARAM_USE_PARALLELISM_ID, "--use-parallelism", "Use parallelism", "Enable or disable parallel execution for group assignment and related k-mer processing steps", typeid(bool), (void *) &useParallelism, "^[0-1]{1}$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_NEED_WRITEBUFFER(PARAM_NEED_WRITEBUFFER_ID, "--need-write-buffer", "Use write buffer", "Enable or disable allocation of an auxiliary write buffer for intermediate per-thread or per-iteration output and merge steps", typeid(bool), (void *) &needWriteBuffer, "^[0-1]{1}$", MMseqsParameter::COMMAND_HIDDEN),
         PARAM_KMER_SCORE_MODE(PARAM_KMER_SCORE_MODE_ID, "--kmer-score-mode", "K-mer score mode", "K-mer selection order (1 in linclust2 round 2 up to --min-seq-id 0.5)\n0: lowest hash\n1: highest self score, then lowest hash", typeid(int), (void *) &kmerScoreMode, "^[0-1]{1}$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
-        PARAM_SEED_MEMBER_PER_REP(PARAM_SEED_MEMBER_PER_REP_ID, "--seed-member-per-rep", "Seed members per representative", "Cluster members, evenly spaced by length, that add their k-mers to the representative (linclust2 round 2: 4 below --min-seq-id 0.5, 3 at 0.5)", typeid(int), (void *) &seedMemberPerRep, "^[1-9][0-9]*$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_SEED_MEMBER_PER_REP(PARAM_SEED_MEMBER_PER_REP_ID, "--seed-member-per-rep", "Seed members per representative", "Cluster members, evenly spaced by length, that add their k-mers to the representative (linclust2 round 2: 4 below --min-seq-id 0.5, 3 at 0.5)", typeid(int), (void *) &seedMembersPerRep, "^[1-9][0-9]*$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_CLUST_HASH(PARAM_CLUST_HASH_ID, "--clust-hash", "Cluster hash", "Use clusthash before kmermatcher in linclust", typeid(bool), (void *) &clustHash, "^[0-1]{0}$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_LINCLUST_VERSION(PARAM_LINCLUST_VERSION_ID, "--linclust-version", "Linclust version", "Linclust version: 1: Linclust1, 2: Linclust2", typeid(int), (void *) &linclustVersion, "^[1-2]$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
         PARAM_CLUSTER_VERSION(PARAM_CLUSTER_VERSION_ID, "--cluster-version", "Cluster version", "Cluster version: 1: Cluster1, 2: Cluster2", typeid(int), (void *) &clusterVersion, "^[1-2]$", MMseqsParameter::COMMAND_CLUSTLINEAR | MMseqsParameter::COMMAND_EXPERT),
@@ -2408,7 +2408,7 @@ void Parameters::checkIfDatabaseIsValid(const Command& command, int argc, const 
                     return filenames[fileIdx] != "stdin" && FileUtil::fileExists((filenames[fileIdx]).c_str()) == false && FileUtil::fileExists((filenames[fileIdx] + ".dbtype").c_str()) == false;
                 };
                 // wait for inputs written by another node
-                for (int second = 0; MMseqsNode::count > 1 && second < 120 && isMissing(); second++) {
+                for (int second = 0; MMseqsNode::nodeCount > 1 && second < 120 && isMissing(); second++) {
                     sleep(1);
                 }
                 if (isMissing()) {
@@ -2897,7 +2897,7 @@ void Parameters::setDefaults() {
     alignerMode = ALIGNER_MODE_FARRAR;
     kmerPosFilter = true;
     kmerScoreMode = 0;
-    seedMemberPerRep = 1;
+    seedMembersPerRep = 1;
     clustHash = false;
     linclustVersion = LINCLUST_VERSION2;
     clusterVersion = CLUSTER_VERSION1;

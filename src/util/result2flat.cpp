@@ -45,11 +45,11 @@ int result2flat(int argc, const char **argv, const Command &command) {
     std::vector<size_t> cluKeyOffsets;
     if (isLinfinity) {
         cluKeyOffsets = MMseqsNode::getClusterKeyOffsets(par.db3 + "_fasta.cluster_key_offsets", par.db3, seqDbr.getSize());
-        std::vector<size_t> fileKeyOffsets = seqDbr.getFileKeyOffsets(MMseqsNode::count);
+        std::vector<size_t> fileKeyOffsets = seqDbr.getFileKeyOffsets(MMseqsNode::nodeCount);
         size_t fileFirstKey = fileKeyOffsets[MMseqsNode::rank];
         size_t fileEndKey = fileKeyOffsets[MMseqsNode::rank + 1];
         // name, offset and representative key
-        size_t keySize = querydb_header.getNamesSize(fileFirstKey, fileEndKey) / std::max((size_t) 1, fileEndKey - fileFirstKey) + 2 * sizeof(uint64_t);
+        size_t keySize = querydb_header.getHeadersSize(fileFirstKey, fileEndKey) / std::max((size_t) 1, fileEndKey - fileFirstKey) + 2 * sizeof(uint64_t);
         size_t splitSize = std::max((size_t) 1, Util::computeMemory(par.splitMemoryLimit) / 8);
         std::vector<size_t> sequenceKeyOffsets = seqDbr.getSplitKeyOffsets(fileFirstKey, fileEndKey, splitSize, keySize);
         // halve splits whose names do not fit
@@ -58,7 +58,7 @@ int result2flat(int argc, const char **argv, const Command &command) {
             while (splitKeyOffsets.back() < sequenceKeyOffsets[split]) {
                 size_t keyBegin = splitKeyOffsets.back();
                 size_t keyEnd = sequenceKeyOffsets[split];
-                while (keyEnd - keyBegin > 1 && querydb_header.getNamesSize(keyBegin, keyEnd) + (keyEnd - keyBegin) * 2 * sizeof(uint64_t) > splitSize) {
+                while (keyEnd - keyBegin > 1 && querydb_header.getHeadersSize(keyBegin, keyEnd) + (keyEnd - keyBegin) * 2 * sizeof(uint64_t) > splitSize) {
                     keyEnd = keyBegin + (keyEnd - keyBegin) / 2;
                 }
                 splitKeyOffsets.push_back(keyEnd);

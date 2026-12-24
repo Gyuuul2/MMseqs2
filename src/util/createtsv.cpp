@@ -30,16 +30,16 @@ struct MemberAccession {
     }
 };
 
-static const size_t MEMBER_ACCESSION_HEADER_BYTES = 2 * sizeof(DBKeyType) + sizeof(unsigned int);
+static const size_t MEMBER_ACCESSION_HEADER_SIZE = 2 * sizeof(DBKeyType) + sizeof(unsigned int);
 
 // 0 if the record is incomplete
 static size_t getMemberAccessionBytes(const char *record, size_t bytes) {
-    if (bytes < MEMBER_ACCESSION_HEADER_BYTES) {
+    if (bytes < MEMBER_ACCESSION_HEADER_SIZE) {
         return 0;
     }
     unsigned int accessionLength;
     memcpy(&accessionLength, record + 2 * sizeof(DBKeyType), sizeof(unsigned int));
-    return (bytes >= MEMBER_ACCESSION_HEADER_BYTES + accessionLength) ? MEMBER_ACCESSION_HEADER_BYTES + accessionLength : 0;
+    return (bytes >= MEMBER_ACCESSION_HEADER_SIZE + accessionLength) ? MEMBER_ACCESSION_HEADER_SIZE + accessionLength : 0;
 }
 
 // no zero-fill, the threads touch new elements first
@@ -53,11 +53,11 @@ static void growBuffer(T *&buffer, size_t &capacity, size_t size) {
 }
 
 static size_t writeMemberAccessions(MemberAccession *memberAccessions, size_t accessionCount, const char *accessions, const std::vector<size_t> &repKeyOffsets,
-                                    FILE *file, const std::string &fileName, std::vector<size_t> &indexData, size_t &writtenBytes, const std::string &ownExchange, size_t ownBytesLimit,
+                                    FILE *file, const std::string &fileName, std::vector<size_t> &indexData, size_t &writtenSize, const std::string &ownExchange, size_t ownBytesLimit,
                                     char *&writeBuffer, size_t &writeBufferCapacity, int threads) {
     SORT_PARALLEL(memberAccessions, memberAccessions + accessionCount, MemberAccession::compareByRep);
-    std::vector<size_t> nodeAccessionOffsets(MMseqsNode::count + 1, accessionCount);
-    for (size_t node = 0; node < MMseqsNode::count; node++) {
+    std::vector<size_t> nodeAccessionOffsets(MMseqsNode::nodeCount + 1, accessionCount);
+    for (size_t node = 0; node < MMseqsNode::nodeCount; node++) {
         MemberAccession nodeFirst = { static_cast<DBKeyType>(repKeyOffsets[node]), static_cast<DBKeyType>(repKeyOffsets[node]), 0, 0 };
         nodeAccessionOffsets[node] = std::lower_bound(memberAccessions, memberAccessions + accessionCount, nodeFirst, MemberAccession::compareByRep) - memberAccessions;
     }
@@ -66,7 +66,7 @@ static size_t writeMemberAccessions(MemberAccession *memberAccessions, size_t ac
 #pragma omp parallel for schedule(static)
     for (int thread = 0; thread < threads; thread++) {
         for (size_t i = accessionCount * thread / threads; i < accessionCount * (thread + 1) / threads; i++) {
-            threadOffsets[thread + 1] += MEMBER_ACCESSION_HEADER_BYTES + memberAccessions[i].accessionLength;
+            threadOffsets[thread + 1] += MEMBER_ACCESSION_HEADER_SIZE + memberAccessions[i].accessionLength;
         }
     }
     for (int thread = 0; thread < threads; thread++) {
@@ -75,22 +75,22 @@ static size_t writeMemberAccessions(MemberAccession *memberAccessions, size_t ac
 
     size_t writeBufferSize = threadOffsets[threads];
     growBuffer(writeBuffer, writeBufferCapacity, writeBufferSize);
-    std::vector<size_t> nodeOffsets(MMseqsNode::count + 1, writeBufferSize);
+    std::vector<size_t> nodeOffsets(MMseqsNode::nodeCount + 1, writeBufferSize);
 #pragma omp parallel for schedule(static)
     for (int thread = 0; thread < threads; thread++) {
         size_t begin = accessionCount * thread / threads;
         size_t node = std::lower_bound(nodeAccessionOffsets.begin(), nodeAccessionOffsets.end(), begin) - nodeAccessionOffsets.begin();
         size_t bufferPos = threadOffsets[thread];
         for (size_t i = begin; i < accessionCount * (thread + 1) / threads; i++) {
-            for (; node <= MMseqsNode::count && nodeAccessionOffsets[node] == i; node++) {
+            for (; node <= MMseqsNode::nodeCount && nodeAccessionOffsets[node] == i; node++) {
                 nodeOffsets[node] = bufferPos;
             }
             const MemberAccession &memberAccession = memberAccessions[i];
             memcpy(writeBuffer + bufferPos, &memberAccession.repKey, sizeof(DBKeyType));
             memcpy(writeBuffer + bufferPos + sizeof(DBKeyType), &memberAccession.memberKey, sizeof(DBKeyType));
             memcpy(writeBuffer + bufferPos + 2 * sizeof(DBKeyType), &memberAccession.accessionLength, sizeof(unsigned int));
-            memcpy(writeBuffer + bufferPos + MEMBER_ACCESSION_HEADER_BYTES, accessions + memberAccession.accessionOffset, memberAccession.accessionLength);
-            bufferPos += MEMBER_ACCESSION_HEADER_BYTES + memberAccession.accessionLength;
+            memcpy(writeBuffer + bufferPos + MEMBER_ACCESSION_HEADER_SIZE, accessions + memberAccession.accessionOffset, memberAccession.accessionLength);
+            bufferPos += MEMBER_ACCESSION_HEADER_SIZE + memberAccession.accessionLength;
         }
     }
 
@@ -98,13 +98,13 @@ static size_t writeMemberAccessions(MemberAccession *memberAccessions, size_t ac
     size_t ownEnd = (nodeOffsets[MMseqsNode::rank + 1] - ownBegin <= ownBytesLimit) ? nodeOffsets[MMseqsNode::rank + 1] : ownBegin;
 
     // one index line per thread group
-    int indexLines = std::max(1, threads / static_cast<int>(MMseqsNode::count));
-    std::vector<char *> ownRecords(indexLines, NULL);
-    std::vector<size_t> ownRecordSizes(indexLines, 0);
+    int indexLineCount = std::max(1, threads / static_cast<int>(MMseqsNode::nodeCount));
+    std::vector<char *> ownRecords(indexLineCount, NULL);
+    std::vector<size_t> ownRecordSizes(indexLineCount, 0);
 #pragma omp parallel for schedule(dynamic, 1)
-    for (int indexLine = 0; indexLine < indexLines; indexLine++) {
-        size_t indexLineBegin = std::max(ownBegin, threadOffsets[threads * indexLine / indexLines]);
-        size_t indexLineEnd = std::min(ownEnd, threadOffsets[threads * (indexLine + 1) / indexLines]);
+    for (int indexLine = 0; indexLine < indexLineCount; indexLine++) {
+        size_t indexLineBegin = std::max(ownBegin, threadOffsets[threads * indexLine / indexLineCount]);
+        size_t indexLineEnd = std::min(ownEnd, threadOffsets[threads * (indexLine + 1) / indexLineCount]);
         if (indexLineBegin < indexLineEnd) {
             ownRecordSizes[indexLine] = indexLineEnd - indexLineBegin;
             ownRecords[indexLine] = static_cast<char *>(malloc(ownRecordSizes[indexLine]));
@@ -112,7 +112,7 @@ static size_t writeMemberAccessions(MemberAccession *memberAccessions, size_t ac
             memcpy(ownRecords[indexLine], writeBuffer + indexLineBegin, ownRecordSizes[indexLine]);
         }
     }
-    for (int indexLine = 0; indexLine < indexLines; indexLine++) {
+    for (int indexLine = 0; indexLine < indexLineCount; indexLine++) {
         if (ownRecordSizes[indexLine] > 0) {
             MMseqsNode::keepOwnExchangeRecords(ownExchange, ownRecords[indexLine], ownRecordSizes[indexLine]);
         }
@@ -122,16 +122,16 @@ static size_t writeMemberAccessions(MemberAccession *memberAccessions, size_t ac
     MMseqsNode::encodeExchangeRecords(writeBuffer, threadOffsets, nodeOffsets, ownBegin, ownEnd, false, ClusterPair::compareByRep, threadRecords);
 #pragma omp parallel for schedule(static)
     for (int thread = 0; thread < threads; thread++) {
-        FileUtil::pwriteAll(fileno(file), fileName.c_str(), threadRecords[thread].data(), threadRecords[thread].size(), writtenBytes + threadOffsets[thread]);
+        FileUtil::pwriteAll(fileno(file), fileName.c_str(), threadRecords[thread].data(), threadRecords[thread].size(), writtenSize + threadOffsets[thread]);
     }
 
-    for (int indexLine = 0; indexLine < indexLines; indexLine++) {
-        MMseqsNode::addExchangeFlush(indexData, writtenBytes, nodeOffsets, threadOffsets[threads * indexLine / indexLines], threadOffsets[threads * (indexLine + 1) / indexLines]);
+    for (int indexLine = 0; indexLine < indexLineCount; indexLine++) {
+        MMseqsNode::addExchangeFlush(indexData, writtenSize, nodeOffsets, threadOffsets[threads * indexLine / indexLineCount], threadOffsets[threads * (indexLine + 1) / indexLineCount]);
     }
     return ownEnd - ownBegin;
 }
 
-static std::string readMemberAccessions(const std::string &sortedByMemberIndex, const std::string &sortedByMember, DBReader<DBKeyType> &headers, const std::vector<size_t> &nodeKeyOffsets,
+static std::string sendMemberAccessions(const std::string &sortedByMemberIndex, const std::string &sortedByMember, DBReader<DBKeyType> &headers, const std::vector<size_t> &nodeKeyOffsets,
                                         const std::vector<size_t> &tsvKeyOffsets, size_t memoryLimit, int threads, const std::string &sortedByRep) {
     std::vector<MMseqsNode::ExchangeReader> memberReaders;
     std::vector<FILE *> memberFiles;
@@ -140,14 +140,14 @@ static std::string readMemberAccessions(const std::string &sortedByMemberIndex, 
     size_t localFirstKey = nodeKeyOffsets[MMseqsNode::rank];
     size_t localEndKey = nodeKeyOffsets[MMseqsNode::rank + 1];
     // name, buffer offset and split offset
-    size_t keySize = headers.getNamesSize(localFirstKey, localEndKey) / std::max((size_t) 1, localEndKey - localFirstKey) + sizeof(uint64_t) + sizeof(size_t);
+    size_t keySize = headers.getHeadersSize(localFirstKey, localEndKey) / std::max((size_t) 1, localEndKey - localFirstKey) + sizeof(uint64_t) + sizeof(size_t);
     size_t splitKeys = std::max((size_t) 1, memoryLimit / 8 / keySize);
     // halve splits whose names do not fit
     std::vector<size_t> splitKeyOffsets(1, localFirstKey);
     while (splitKeyOffsets.back() < localEndKey) {
         size_t keyBegin = splitKeyOffsets.back();
         size_t keyEnd = keyBegin + std::min(splitKeys, localEndKey - keyBegin);
-        while (keyEnd - keyBegin > 1 && headers.getNamesSize(keyBegin, keyEnd) + (keyEnd - keyBegin) * (sizeof(uint64_t) + sizeof(size_t)) > memoryLimit / 8) {
+        while (keyEnd - keyBegin > 1 && headers.getHeadersSize(keyBegin, keyEnd) + (keyEnd - keyBegin) * (sizeof(uint64_t) + sizeof(size_t)) > memoryLimit / 8) {
             keyEnd = keyBegin + (keyEnd - keyBegin) / 2;
         }
         splitKeyOffsets.push_back(keyEnd);
@@ -156,7 +156,7 @@ static std::string readMemberAccessions(const std::string &sortedByMemberIndex, 
     std::string repFile = sortedByRep + "." + SSTR(MMseqsNode::rank);
     FILE *repHandle = FileUtil::openAndDelete(repFile.c_str(), "w");
     std::vector<size_t> repIndexData;
-    size_t writtenBytes = 0;
+    size_t writtenSize = 0;
     MemberAccession *memberAccessions = NULL;
     size_t accessionCount = 0;
     size_t memberAccessionCapacity = 0;
@@ -221,7 +221,7 @@ static std::string readMemberAccessions(const std::string &sortedByMemberIndex, 
                 }
             }
             if (accessionsSize + accessionCount * sizeof(MemberAccession) >= memoryLimit / 8) {
-                keptOwnSize += writeMemberAccessions(memberAccessions, accessionCount, accessions, tsvKeyOffsets, repHandle, repFile, repIndexData, writtenBytes,
+                keptOwnSize += writeMemberAccessions(memberAccessions, accessionCount, accessions, tsvKeyOffsets, repHandle, repFile, repIndexData, writtenSize,
                                                      sortedByRep, memoryLimit / 4 - std::min(memoryLimit / 4, keptOwnSize), writeBuffer, writeBufferCapacity, threads);
                 accessionCount = 0;
                 accessionsSize = 0;
@@ -234,7 +234,7 @@ static std::string readMemberAccessions(const std::string &sortedByMemberIndex, 
         Debug(Debug::ERROR) << "Key " << reinterpret_cast<ClusterPair *>(receivedPairs.data())->memberKey << " of the clustering is not in the sequence database\n";
         EXIT(EXIT_FAILURE);
     }
-    writeMemberAccessions(memberAccessions, accessionCount, accessions, tsvKeyOffsets, repHandle, repFile, repIndexData, writtenBytes,
+    writeMemberAccessions(memberAccessions, accessionCount, accessions, tsvKeyOffsets, repHandle, repFile, repIndexData, writtenSize,
                           sortedByRep, SIZE_MAX, writeBuffer, writeBufferCapacity, threads);
     Util::releasePages(memberAccessions, memberAccessionCapacity * sizeof(MemberAccession));
     free(memberAccessions);
@@ -279,7 +279,7 @@ static void writeClusterTsvLines(const std::string &sortedByRepIndex, const std:
             memcpy(&memberAccession.repKey, record, sizeof(DBKeyType));
             memcpy(&memberAccession.memberKey, record + sizeof(DBKeyType), sizeof(DBKeyType));
             memcpy(&memberAccession.accessionLength, record + 2 * sizeof(DBKeyType), sizeof(unsigned int));
-            memberAccession.accessionOffset = recordOffsets[i] + MEMBER_ACCESSION_HEADER_BYTES;
+            memberAccession.accessionOffset = recordOffsets[i] + MEMBER_ACCESSION_HEADER_SIZE;
         }
         SORT_PARALLEL(memberAccessions, memberAccessions + recordCount, MemberAccession::compareByRep);
         // count bytes first, long representative names grow the TSV
@@ -346,7 +346,7 @@ static void writeClusterTsvLines(const std::string &sortedByRepIndex, const std:
 
     Util::releasePages(memberAccessions, memberAccessionCapacity * sizeof(MemberAccession));
     free(memberAccessions);
-    batchWriter.waitWrites();
+    batchWriter.waitForWrites();
     FileUtil::closeSharedFile(tsvHandle, tsvFile);
     MMseqsNode::closeExchangeFiles(repFiles, sortedByRep);
 }
@@ -369,7 +369,7 @@ int createtsv(int argc, const char **argv, const Command &command) {
 
         DBReader<DBKeyType> headers(par.hdr1.c_str(), (par.db1 + ".file_keys").c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX|DBReader<DBKeyType>::USE_DATA|DBReader<DBKeyType>::USE_LINFINITY);
         headers.open(DBReader<DBKeyType>::NOSORT);
-        std::vector<size_t> nodeKeyOffsets = headers.getEvenNodeKeyOffsets(MMseqsNode::count);
+        std::vector<size_t> nodeKeyOffsets = headers.getEvenNodeKeyOffsets(MMseqsNode::nodeCount);
         std::string phaseValues;
         Timer timer;
 
@@ -382,7 +382,7 @@ int createtsv(int argc, const char **argv, const Command &command) {
         std::string sortedByRep = cluDb + "_tsv_by_rep";
         std::vector<size_t> tsvKeyOffsets = MMseqsNode::getBalancedClusterKeyOffsets(cluDb + "_tsv.cluster_key_offsets", cluDb, headers.getSize());
         Debug(Debug::INFO) << "Sending the member names to the nodes of their representatives\n";
-        std::string sortedByRepIndex = readMemberAccessions(sortedByMemberIndex, sortedByMember, headers, nodeKeyOffsets, tsvKeyOffsets,
+        std::string sortedByRepIndex = sendMemberAccessions(sortedByMemberIndex, sortedByMember, headers, nodeKeyOffsets, tsvKeyOffsets,
                                                             Util::computeMemory(par.splitMemoryLimit), par.threads, sortedByRep);
         headers.close();
         MMseqsNode::addPhaseTime(phaseValues, "sending member names", timer);

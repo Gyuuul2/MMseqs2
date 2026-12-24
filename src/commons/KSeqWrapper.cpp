@@ -249,12 +249,12 @@ namespace KSEQZSTD {
     KSEQ_INIT(KSeqZstd::ZstdFile*, zstdread)
 
     // find the first pzstd frame in [pos, limit)
-    static size_t findFrame(int fd, const char *fileName, size_t fileBytes, size_t pos, size_t limit) {
-        limit = std::min(limit, fileBytes);
+    static size_t findFrame(int fd, const char *fileName, size_t fileSize, size_t pos, size_t limit) {
+        limit = std::min(limit, fileSize);
         size_t scanBytes = 1024 * 1024;
         std::vector<char> buffer(scanBytes + 4 * sizeof(uint32_t));
         for (; pos < limit; pos += scanBytes) {
-            size_t bytes = std::min(buffer.size(), fileBytes - pos);
+            size_t bytes = std::min(buffer.size(), fileSize - pos);
             FileUtil::preadAll(fd, fileName, buffer.data(), bytes, pos);
             for (size_t i = 0; i < scanBytes && pos + i < limit && i + 4 * sizeof(uint32_t) <= bytes; i++) {
                 uint32_t header[4];
@@ -264,10 +264,10 @@ namespace KSEQZSTD {
                 }
                 size_t next = pos + i + 3 * sizeof(uint32_t) + header[2];
                 uint32_t nextHeader[2] = {0, 0};
-                if (next + sizeof(nextHeader) <= fileBytes) {
+                if (next + sizeof(nextHeader) <= fileSize) {
                     FileUtil::preadAll(fd, fileName, (char *) nextHeader, sizeof(nextHeader), next);
                 }
-                if (next == fileBytes || (nextHeader[0] == ZSTD_MAGIC_SKIPPABLE_START && nextHeader[1] == 4)) {
+                if (next == fileSize || (nextHeader[0] == ZSTD_MAGIC_SKIPPABLE_START && nextHeader[1] == 4)) {
                     return pos + i;
                 }
             }

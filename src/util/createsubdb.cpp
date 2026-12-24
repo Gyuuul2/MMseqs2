@@ -23,33 +23,33 @@ int createsubdb(int argc, const char **argv, const Command& command) {
         // entry keys become representative bits and seed member requests
         DBReader<DBKeyType> reader(par.db2.c_str(), par.db2Index.c_str(), 1, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_LINFINITY);
         reader.open(DBReader<DBKeyType>::NOSORT);
-        std::vector<size_t> fileKeyOffsets = reader.getFileKeyOffsets(MMseqsNode::count);
+        std::vector<size_t> fileKeyOffsets = reader.getFileKeyOffsets(MMseqsNode::nodeCount);
         std::vector<size_t> cluKeyOffsets = MMseqsNode::getClusterKeyOffsets(par.db3 + ".cluster_key_offsets", par.db1, reader.getSize());
         size_t firstKey = fileKeyOffsets[MMseqsNode::rank];
         size_t keyCount = fileKeyOffsets[MMseqsNode::rank + 1] - firstKey;
-        std::vector<uint64_t> bits((keyCount + 63) / 64, 0);
+        std::vector<uint64_t> representativeBits((keyCount + 63) / 64, 0);
         // (rep, seed member) pairs by member, a column per data file
         std::string requestFile = MMseqsNode::getSeedMemberRequestsFile(par.db3, MMseqsNode::rank);
         FILE *requestHandle = FileUtil::openAndDelete(requestFile.c_str(), "w");
         std::vector<size_t> requestOffsets;
         size_t requestSize = 0;
-        std::vector<size_t> rangeSeedCounts(reader.getIndexSize(), 0);
+        std::vector<size_t> rangeSeedMemberCounts(reader.getIndexSize(), 0);
         std::vector<ClusterPair> seedMembers;
-        const size_t membersPerCluster = static_cast<size_t>(par.seedMemberPerRep);
+        const size_t seedMembersPerRep = static_cast<size_t>(par.seedMembersPerRep);
         size_t splitSize = Util::computeMemory(par.splitMemoryLimit) / 16;
-        size_t splitEntries = std::max((size_t) 1, splitSize / (2 * membersPerCluster * sizeof(ClusterPair)));
+        size_t splitEntries = std::max((size_t) 1, splitSize / (2 * seedMembersPerRep * sizeof(ClusterPair)));
 
-        for (size_t node = 0; node < MMseqsNode::count; node++) {
-            size_t from = std::max(firstKey, cluKeyOffsets[node]);
-            size_t to = std::min(firstKey + keyCount, cluKeyOffsets[node + 1]);
-            if (from >= to) {
+        for (size_t node = 0; node < MMseqsNode::nodeCount; node++) {
+            size_t keyBegin = std::max(firstKey, cluKeyOffsets[node]);
+            size_t keyEnd = std::min(firstKey + keyCount, cluKeyOffsets[node + 1]);
+            if (keyBegin >= keyEnd) {
                 continue;
             }
             DBReader<DBKeyType> cluDb((par.db1 + "." + SSTR(node)).c_str(), (par.db1 + ".index." + SSTR(node)).c_str(), par.threads,
                                       DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_LINFINITY);
             cluDb.open(DBReader<DBKeyType>::NOSORT);
-            size_t entryEnd = cluDb.findEntryByKey(to);
-            size_t splitBegin = cluDb.findEntryByKey(from);
+            size_t entryEnd = cluDb.findEntryByKey(keyEnd);
+            size_t splitBegin = cluDb.findEntryByKey(keyBegin);
             // a larger entry is read alone
             size_t splitEnd = (splitBegin < entryEnd) ? std::max(splitBegin + 1, MMseqsNode::findSplitEnd(cluDb, splitBegin, cluDb.getIndexEntry(splitBegin).offset, splitSize, splitEntries, entryEnd)) : entryEnd;
             for (size_t nextSplitEnd = splitEnd; splitBegin < entryEnd; splitBegin = splitEnd, splitEnd = nextSplitEnd) {
@@ -58,7 +58,7 @@ int createsubdb(int argc, const char **argv, const Command& command) {
                     nextSplitEnd = std::max(splitEnd + 1, MMseqsNode::findSplitEnd(cluDb, splitEnd, cluDb.getIndexEntry(splitEnd).offset, splitSize, splitEntries, entryEnd));
                     cluDb.prefetchData(splitEnd, nextSplitEnd);
                 }
-                seedMembers.resize((splitEnd - splitBegin) * membersPerCluster);
+                seedMembers.resize((splitEnd - splitBegin) * seedMembersPerRep);
 #pragma omp parallel num_threads(par.threads)
                 {
                     unsigned int thread_idx = 0;
@@ -79,10 +79,10 @@ int createsubdb(int argc, const char **argv, const Command& command) {
                             }
                         }
                         // key order is length order
-                        size_t memberCount = Util::pickSeedMembers(members, membersPerCluster, std::less<DBKeyType>());
-                        for (size_t m = 0; m < membersPerCluster; m++) {
+                        size_t memberCount = Util::pickSeedMembers(members, seedMembersPerRep, std::less<DBKeyType>());
+                        for (size_t m = 0; m < seedMembersPerRep; m++) {
                             ClusterPair seedMember = { repKey, (m < memberCount) ? members[m] : DB_KEY_INVALID };
-                            seedMembers[(i - splitBegin) * membersPerCluster + m] = seedMember;
+                            seedMembers[(i - splitBegin) * seedMembersPerRep + m] = seedMember;
                         }
                     }
                 }
@@ -90,16 +90,16 @@ int createsubdb(int argc, const char **argv, const Command& command) {
                 size_t seedMemberCount = 0;
                 for (size_t i = 0; i < seedMembers.size(); i++) {
                     DBKeyType repKey = seedMembers[i].repKey;
-                    bits[(repKey - firstKey) / 64] |= 1ULL << ((repKey - firstKey) % 64);
+                    representativeBits[(repKey - firstKey) / 64] |= 1ULL << ((repKey - firstKey) % 64);
                     if (seedMembers[i].memberKey != DB_KEY_INVALID) {
-                        rangeSeedCounts[reader.findIdRange(repKey)]++;
+                        rangeSeedMemberCounts[reader.findIdRange(repKey)]++;
                         seedMembers[seedMemberCount++] = seedMembers[i];
                     }
                 }
                 seedMembers.resize(seedMemberCount);
                 SORT_PARALLEL(seedMembers.begin(), seedMembers.end(), ClusterPair::compareByMember);
-                for (size_t file = 0; file <= MMseqsNode::count; file++) {
-                    ClusterPair firstPair = { static_cast<DBKeyType>(fileKeyOffsets[file]), static_cast<DBKeyType>(fileKeyOffsets[file]) };
+                for (size_t fileIdx = 0; fileIdx <= MMseqsNode::nodeCount; fileIdx++) {
+                    ClusterPair firstPair = { static_cast<DBKeyType>(fileKeyOffsets[fileIdx]), static_cast<DBKeyType>(fileKeyOffsets[fileIdx]) };
                     requestOffsets.push_back(requestSize + (std::lower_bound(seedMembers.begin(), seedMembers.end(), firstPair, ClusterPair::compareByMember) - seedMembers.begin()) * sizeof(ClusterPair));
                 }
                 if (fwrite(seedMembers.data(), sizeof(ClusterPair), seedMemberCount, requestHandle) != seedMemberCount) {
@@ -111,8 +111,8 @@ int createsubdb(int argc, const char **argv, const Command& command) {
             cluDb.close();
         }
 
-        MMseqsNode::closeExchangeTableFile(requestHandle, requestFile, requestOffsets, MMseqsNode::count + 1, requestSize);
-        MMseqsNode::writeRepresentativeBits(par.db3, reader, bits.data(), firstKey, keyCount, rangeSeedCounts);
+        MMseqsNode::closeExchangeTableFile(requestHandle, requestFile, requestOffsets, MMseqsNode::nodeCount + 1, requestSize);
+        MMseqsNode::writeRepresentativeBits(par.db3, reader, representativeBits.data(), firstKey, keyCount, rangeSeedMemberCounts);
         MMseqsNode::gatherRepresentativeIndex(par.db3);
 
         if (MMseqsNode::isMaster()) {

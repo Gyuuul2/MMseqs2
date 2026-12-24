@@ -42,7 +42,7 @@ public:
     static const unsigned int MASTER = 0;
 
     static unsigned int rank;
-    static unsigned int count;
+    static unsigned int nodeCount;
 
     static void init();
     static inline bool isMaster() {
@@ -50,7 +50,7 @@ public:
     }
     // with two or more nodes the master only clusters
     static inline unsigned int getFirstAlignNode() {
-        return (count > 1) ? 1 : 0;
+        return (nodeCount > 1) ? 1 : 0;
     }
 
     static void reportUnusableLocalTmp(const std::string &reason);
@@ -94,21 +94,21 @@ public:
     };
 
     struct LogWriter {
-        explicit LogWriter(const std::string &file = "") : file(file), fd(-1), chunks(0), offset(0), isSyncedPerChunk(true) {}
+        explicit LogWriter(const std::string &file = "") : file(file), fd(-1), chunkCount(0), offset(0), isSyncedPerChunk(true) {}
         std::string file;
         int fd;
-        uint64_t chunks;
+        uint64_t chunkCount;
         size_t offset;
         bool isSyncedPerChunk;
     };
     struct LogReader {
-        explicit LogReader(const std::string &file = "") : file(file), offset(0), chunks(0), key(0), failedSince(0), failedReads(0) {}
+        explicit LogReader(const std::string &file = "") : file(file), offset(0), chunkCount(0), key(0), failedSince(0), failedReadCount(0) {}
         std::string file;
         size_t offset;
-        uint64_t chunks;
+        uint64_t chunkCount;
         size_t key;
         time_t failedSince;
-        unsigned int failedReads;
+        unsigned int failedReadCount;
         std::vector<char> buffer;
     };
     static void appendLog(LogWriter &log, size_t key, const char *data, size_t size);
@@ -118,12 +118,12 @@ public:
     static void checkExchangeFile(const std::string &fileName, size_t size, uint64_t exchangeFileNumber, const char *stage, bool mayRewrite);
     static void publishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, size_t size, const std::string &indexFile, const std::vector<uint64_t> &line,
                                     bool mayRewrite);
-    static size_t readExchangeIndexLines(PolledFile &index, size_t firstLine, size_t lineWords, std::vector<uint64_t> &lines);
-    static const size_t EXCHANGE_FILE_HEADER_BYTES = 2 * sizeof(uint64_t);
+    static size_t readExchangeIndexLines(PolledFile &index, size_t firstLine, size_t wordsPerLine, std::vector<uint64_t> &lines);
+    static const size_t EXCHANGE_FILE_HEADER_SIZE = 2 * sizeof(uint64_t);
     static FILE *createExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber);
     static void writeExchangeFile(const std::string &fileName, uint64_t exchangeFileNumber, const char *data, size_t size, const std::string &indexFile,
                                   const std::vector<uint64_t> &line, int threads);
-    static size_t getExchangeHeadSize(size_t size);
+    static size_t getExchangeFirstPageDataSize(size_t size);
     static void finishExchangeFile(FILE *file, const std::string &fileName, uint64_t exchangeFileNumber, const char *data, size_t size, const std::string &indexFile,
                                    const std::vector<uint64_t> &line, int writeError);
     static int tryOpenExchangeFile(const std::string &file, size_t expectedSize, uint64_t expectedNumber,
@@ -132,21 +132,21 @@ public:
     static uint64_t getExchangeFileMagic();
     static uint64_t getRecordChecksum(const char *data, size_t size);
     static std::string describeExchangeFile(size_t size, size_t observedSize, uint64_t fileNumber, uint64_t observedFileNumber, int error);
-    static void checkRegion(const char *data, size_t size, uint64_t checksum, const char *fileName, size_t fileOffset);
+    static void checkRecordChecksum(const char *data, size_t size, uint64_t checksum, const char *fileName, size_t fileOffset);
 
     static std::string barrier(const std::string &file, const std::string &content = "");
     static void removeOnceRead(const std::string &file);
 
     static void addPhaseTime(std::string &content, const std::string &phase, Timer &timer);
-    static void addNodeLog(const std::string &values);
+    static void addNodeLog(const std::string &phaseValues);
     static void writeNodeLog(const std::string &file);
-    struct Progress {
-        Progress() : printedPermille(0), printedSeconds(0) {}
+    struct PrintedProgress {
+        PrintedProgress() : printedPermille(0), printedSeconds(0) {}
         Timer timer;
         size_t printedPermille;
         double printedSeconds;
     };
-    static void printProgress(Progress &progress, size_t before, size_t after, size_t total);
+    static void printProgress(PrintedProgress &progress, size_t before, size_t after, size_t total);
     static std::string formatBytes(size_t bytes);
 
     class WorkQueue {
@@ -167,7 +167,7 @@ public:
         size_t nextNode;
     };
 
-    static size_t getSmallestMemoryLimit(const std::string &file, size_t memoryLimit, int threads = 0, const std::string &localDirectory = "", size_t *localNodes = NULL);
+    static size_t getSmallestMemoryLimit(const std::string &file, size_t memoryLimit, int threads = 0, const std::string &localDirectory = "", size_t *localNodeCount = NULL);
 
     struct ExchangeReader {
         FILE *file;
@@ -187,19 +187,19 @@ public:
         ClusterPair previous;
     };
 
-    // threadOffsets and cuts become encoded offsets
-    static void encodeExchangeRecords(const char *records, std::vector<size_t> &threadOffsets, std::vector<size_t> &cuts, size_t skipBegin, size_t skipEnd,
+    // threadOffsets and cutOffsets become encoded offsets
+    static void encodeExchangeRecords(const char *records, std::vector<size_t> &threadOffsets, std::vector<size_t> &cutOffsets, size_t skipBegin, size_t skipEnd,
                                       bool isClusterPair, bool (*compare)(const ClusterPair &, const ClusterPair &), std::vector<std::vector<char> > &threadRecords);
 
-    static size_t writeExchangeTable(int fd, const std::string &fileName, const std::vector<size_t> &flushOffsets, size_t columns, const std::vector<size_t> &tail, size_t tableOffset);
+    static size_t writeExchangeTable(int fd, const std::string &fileName, const std::vector<size_t> &flushOffsets, size_t columnCount, const std::vector<size_t> &tail, size_t tableOffset);
     static void readExchangeTableColumns(int fd, const std::string &fileName, size_t tableOffset, size_t flushCount, size_t column, std::vector<size_t> &offsets);
-    static void closeExchangeTableFile(FILE *file, const std::string &fileName, const std::vector<size_t> &flushOffsets, size_t columns, size_t tableOffset);
+    static void closeExchangeTableFile(FILE *file, const std::string &fileName, const std::vector<size_t> &flushOffsets, size_t columnCount, size_t tableOffset);
     static int openExchangeTableFile(const std::string &fileName, size_t &tableOffset, size_t &flushCount);
     static void addExchangeFlush(std::vector<size_t> &indexData, size_t &writtenSize, const std::vector<size_t> &nodeOffsets, size_t lineBegin, size_t lineEnd);
     static void keepOwnExchangeRecords(const std::string &exchange, char *records, size_t size);
     static std::string closeExchange(FILE *file, const std::string &fileName, const std::string &indexFile, const std::vector<size_t> &indexData);
     static void openExchange(const std::string &index, const std::string &prefix, std::vector<ExchangeReader> &readers, std::vector<FILE *> &files);
-    static size_t readExchangeRecordsUpTo(std::vector<ExchangeReader> &readers, size_t bufferMemory, size_t (*recordSize)(const char *, size_t),
+    static size_t readExchangeRecordsUpTo(std::vector<ExchangeReader> &readers, size_t bufferMemory, size_t (*getRecordSize)(const char *, size_t),
                                           bool (*compare)(const ClusterPair &, const ClusterPair &), const ClusterPair &last,
                                           std::vector<char> &records, std::vector<size_t> *recordOffsets, const std::string &prefix);
     static size_t readExchangeCompressionUnits(std::vector<ExchangeReader> &readers, const std::vector<std::vector<std::pair<size_t, size_t> > > &readerLengthOffsets, size_t bufferMemory, size_t maxCompressionUnitSize,
@@ -266,7 +266,7 @@ public:
     static void writeClusterThreadEntries(BatchWriter &batchWriter, FILE *dataFile, const std::string &dataFileName, FILE *indexFile, const std::string &indexFileName,
                                           std::vector<std::string> &threadData, std::vector<std::vector<uint64_t> > &threadEntries, size_t &dataSize, size_t &indexSize);
     static void closeClusterFiles(FILE *dataFile, const std::string &dataFileName, FILE *indexFile, const std::string &indexFileName, size_t dataSize, size_t indexSize);
-    static void writeClusterPairs(const std::string &index, const std::string &prefix, const std::string &clu, const uint64_t *singletonBits, size_t firstKey, size_t keyCount);
+    static void writeClustering(const std::string &index, const std::string &prefix, const std::string &clu, const uint64_t *singletonBits, size_t firstKey, size_t keyCount);
 };
 
 #endif

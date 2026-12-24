@@ -112,7 +112,7 @@ struct __attribute__((__packed__)) PackedKmerPosition {
     static unsigned int strandBits;
     // low k-mer bits left out of the record
     static unsigned int kmerLowBits;
-    static size_t unknownPos;
+    static size_t posMask;
     static size_t maxSeqLen;
     uint128 value;
 
@@ -120,7 +120,7 @@ struct __attribute__((__packed__)) PackedKmerPosition {
                              size_t maxSeqLen) {
         PackedKmerPosition::strandBits = strandBits;
         PackedKmerPosition::kmerLowBits = kmerLowBits;
-        PackedKmerPosition::unknownPos = (static_cast<size_t>(1) << posBits) - 1;
+        PackedKmerPosition::posMask = (static_cast<size_t>(1) << posBits) - 1;
         PackedKmerPosition::idShift = posBits + strandBits;
         PackedKmerPosition::seqLenShift = PackedKmerPosition::idShift + idBits;
         PackedKmerPosition::adjKeyShift = PackedKmerPosition::seqLenShift + seqLenBits;
@@ -140,7 +140,7 @@ struct __attribute__((__packed__)) PackedKmerPosition {
         } else {
             value |= (static_cast<uint128>(kmer >> kmerLowBits) << kmerShift) | (static_cast<uint128>(adjKey) << adjKeyShift);
         }
-        value |= (pos & unknownPos) | (static_cast<size_t>(strands) << (idShift - strandBits));
+        value |= (pos & posMask) | (static_cast<size_t>(strands) << (idShift - strandBits));
     }
 
     bool isWholeSequence() const { return (value >> WHOLE_SEQUENCE_SHIFT) != 0; }
@@ -149,8 +149,8 @@ struct __attribute__((__packed__)) PackedKmerPosition {
     static unsigned char getAdjacentSeq(unsigned int adjKey, int index) { return (adjKey >> (RESIDUE_BITS * index)) & ((1u << RESIDUE_BITS) - 1); }
     size_t getSeqLen() const { return maxSeqLen - getBits(seqLenShift, adjKeyShift); }
     DBKeyType getId() const { return getBits(idShift, seqLenShift); }
-    size_t getPos() const { return static_cast<size_t>(value) & unknownPos; }
-    bool hasPos() const { return getPos() != unknownPos; }
+    size_t getPos() const { return static_cast<size_t>(value) & posMask; }
+    bool hasPos() const { return getPos() != posMask; }
     unsigned int getStrands() const { return (static_cast<size_t>(value) >> (idShift - strandBits)) & ((1u << strandBits) - 1); }
     // id with the strands below it
     size_t getIdAndStrands() const { return getBits(idShift - strandBits, seqLenShift); }
@@ -474,7 +474,7 @@ public:
 };
 
 template <int TYPE, typename T, typename posType, bool includeAdjacency = false>
-void mergeKmerFilesAndOutput(DBWriter & dbw, std::vector<std::string> tmpFiles, std::vector<char> &repSequence, int numThreads = 1, int maxIter = 1, bool isStrandMask = false);
+void mergeKmerFilesAndOutput(DBWriter & dbw, std::vector<std::string> tmpFiles, std::vector<char> &repSequence, int numThreads = 1, int maxIter = 1, bool hasStrandMask = false);
 
 template <typename T>
 using KmerPositionQueue = std::priority_queue<FileKmerPosition<T>, std::vector<FileKmerPosition<T>>, CompareResultBySeqId<T>>;
@@ -545,13 +545,13 @@ static inline unsigned int getDiagonalBits(size_t maxSeqLen) {
     return std::max(DIAGONAL_BITS, getBitWidth(maxSeqLen) + 1);
 }
 
-static const unsigned int KMER_FILE_STEP_BITS = 64 - CHAR_BIT;
+static const unsigned int MAX_STEP_BITS = 64 - CHAR_BIT;
 
-struct KmerCodeWriter {
-    KmerCodeWriter() : updateChecksum(NULL), checksum(NULL) {}
-    KmerCodeWriter(int fd, const char *fileName, char *buffer, size_t bufferSize, size_t writePos, BatchWriter *batchWriter)
+struct BitWriter {
+    BitWriter() : updateChecksum(NULL), checksum(NULL) {}
+    BitWriter(int fd, const char *fileName, char *buffer, size_t bufferSize, size_t writePos, BatchWriter *batchWriter)
         : fd(fd), fileName(fileName), buffer(buffer), bufferSize(bufferSize), bufferPos(0), writePos(writePos), bitBuffer(0), bitCount(0), batchWriter(batchWriter), updateChecksum(NULL), checksum(NULL) {}
-    KmerCodeWriter(char *data, size_t end, size_t writePos)
+    BitWriter(char *data, size_t end, size_t writePos)
         : fd(-1), fileName(NULL), buffer(data + writePos), bufferSize(end - writePos), bufferPos(0), writePos(writePos), bitBuffer(0), bitCount(0), batchWriter(NULL), updateChecksum(NULL), checksum(NULL) {}
 
     int fd;
@@ -568,7 +568,7 @@ struct KmerCodeWriter {
     void *checksum;
 };
 
-struct KmerCodeReader {
+struct BitReader {
     char *buffer;
     size_t bufferPos;
     uint64_t bitBuffer;
@@ -580,7 +580,7 @@ struct KmerCodeReader {
     size_t fileEnd;
 };
 
-static void writeKmerCodeBuffer(KmerCodeWriter &writer) {
+static void writeBitBuffer(BitWriter &writer) {
     if (writer.checksum != NULL) {
         writer.updateChecksum(writer.checksum, writer.buffer, writer.bufferPos);
     }
@@ -589,14 +589,14 @@ static void writeKmerCodeBuffer(KmerCodeWriter &writer) {
     writer.bufferPos = 0;
 }
 
-static void refillKmerCodeBuffer(KmerCodeReader &reader, size_t fileOffset) {
+static void refillBitBuffer(BitReader &reader, size_t fileOffset) {
     FileUtil::preadAll(reader.fd, reader.fileName, reader.buffer, std::min(reader.bufferSize, reader.fileEnd - fileOffset), fileOffset);
     reader.fileOffset = fileOffset;
     reader.bufferPos = 0;
 }
 
 // bytes past bufferPos are rewritten later
-static inline void putStepBits(KmerCodeWriter &writer, uint64_t value, unsigned int bits) {
+static inline void putStepBits(BitWriter &writer, uint64_t value, unsigned int bits) {
     uint64_t bitBuffer = writer.bitBuffer | ((value & ((1ULL << bits) - 1)) << writer.bitCount);
     unsigned int bitCount = writer.bitCount + bits;
     size_t bufferPos = writer.bufferPos;
@@ -615,17 +615,17 @@ static inline void putStepBits(KmerCodeWriter &writer, uint64_t value, unsigned 
     writer.bitCount = bitCount;
     for (; writer.bitCount >= CHAR_BIT; writer.bitCount -= CHAR_BIT) {
         if (writer.bufferPos == writer.bufferSize) {
-            writeKmerCodeBuffer(writer);
+            writeBitBuffer(writer);
         }
         writer.buffer[writer.bufferPos++] = static_cast<char>(writer.bitBuffer);
         writer.bitBuffer >>= CHAR_BIT;
     }
 }
 
-static inline void putBits(KmerCodeWriter &writer, uint64_t value, unsigned int width) {
-    for (; width > KMER_FILE_STEP_BITS; width -= KMER_FILE_STEP_BITS) {
-        putStepBits(writer, value, KMER_FILE_STEP_BITS);
-        value >>= KMER_FILE_STEP_BITS;
+static inline void putBits(BitWriter &writer, uint64_t value, unsigned int width) {
+    for (; width > MAX_STEP_BITS; width -= MAX_STEP_BITS) {
+        putStepBits(writer, value, MAX_STEP_BITS);
+        value >>= MAX_STEP_BITS;
     }
     putStepBits(writer, value, width);
 }
@@ -639,7 +639,7 @@ static inline size_t getVarintSize(uint64_t value) {
     return (std::max(1u, getBitWidth(value)) + 6) / 7;
 }
 
-static inline void loadKmerCodeBytes(KmerCodeReader &reader) {
+static inline void loadBitBytes(BitReader &reader) {
     uint64_t word = 0;
     for (unsigned int i = 0; i < sizeof(uint64_t); i++) {
         word |= static_cast<uint64_t>(static_cast<unsigned char>(reader.buffer[reader.bufferPos + i])) << (CHAR_BIT * i);
@@ -650,16 +650,16 @@ static inline void loadKmerCodeBytes(KmerCodeReader &reader) {
     reader.bitCount += CHAR_BIT * byteCount;
 }
 
-static inline uint64_t getBits(KmerCodeReader &reader, unsigned int width) {
+static inline uint64_t getBits(BitReader &reader, unsigned int width) {
     uint64_t value = 0;
-    for (unsigned int done = 0; done < width; done += KMER_FILE_STEP_BITS) {
-        unsigned int bits = std::min(width - done, KMER_FILE_STEP_BITS);
+    for (unsigned int done = 0; done < width; done += MAX_STEP_BITS) {
+        unsigned int bits = std::min(width - done, MAX_STEP_BITS);
         if (reader.bitCount < bits && reader.bufferSize - reader.bufferPos >= sizeof(uint64_t)) {
-            loadKmerCodeBytes(reader);
+            loadBitBytes(reader);
         }
         for (; reader.bitCount < bits; reader.bitCount += CHAR_BIT) {
             if (reader.bufferPos == reader.bufferSize) {
-                refillKmerCodeBuffer(reader, reader.fileOffset + reader.bufferSize);
+                refillBitBuffer(reader, reader.fileOffset + reader.bufferSize);
             }
             reader.bitBuffer |= static_cast<uint64_t>(static_cast<unsigned char>(reader.buffer[reader.bufferPos++])) << reader.bitCount;
         }
@@ -670,17 +670,17 @@ static inline uint64_t getBits(KmerCodeReader &reader, unsigned int width) {
     return value;
 }
 
-static inline uint64_t getUnary(KmerCodeReader &reader) {
+static inline uint64_t getUnary(BitReader &reader) {
     uint64_t zeros = 0;
     while (reader.bitBuffer == 0) {
         zeros += reader.bitCount;
         if (reader.bufferSize - reader.bufferPos >= sizeof(uint64_t)) {
             reader.bitCount = 0;
-            loadKmerCodeBytes(reader);
+            loadBitBytes(reader);
             continue;
         }
         if (reader.bufferPos == reader.bufferSize) {
-            refillKmerCodeBuffer(reader, reader.fileOffset + reader.bufferSize);
+            refillBitBuffer(reader, reader.fileOffset + reader.bufferSize);
         }
         reader.bitBuffer = static_cast<unsigned char>(reader.buffer[reader.bufferPos++]);
         reader.bitCount = CHAR_BIT;
@@ -692,7 +692,7 @@ static inline uint64_t getUnary(KmerCodeReader &reader) {
 }
 
 // value >= 1
-static inline void putEliasGamma(KmerCodeWriter &writer, size_t value) {
+static inline void putEliasGamma(BitWriter &writer, size_t value) {
     unsigned int valueBits = getBitWidth(value) - 1;
     if (valueBits < 32) {
         putBits(writer, ((value ^ (1ULL << valueBits)) << (valueBits + 1)) | (1ULL << valueBits), 2 * valueBits + 1);
@@ -703,20 +703,20 @@ static inline void putEliasGamma(KmerCodeWriter &writer, size_t value) {
     putBits(writer, value ^ (1ULL << valueBits), valueBits);
 }
 
-static inline size_t getEliasGamma(KmerCodeReader &reader) {
+static inline size_t getEliasGamma(BitReader &reader) {
     unsigned int valueBits = getUnary(reader);
     return (1ULL << valueBits) | getBits(reader, valueBits);
 }
 
 // value >> bits in unary, then the low bits
-static inline void putRice(KmerCodeWriter &writer, uint64_t value, unsigned int bits) {
+static inline void putRice(BitWriter &writer, uint64_t value, unsigned int bits) {
     uint64_t quotient = value >> bits;
     if (quotient < 64 - bits) {
         putBits(writer, ((value & ((1ULL << bits) - 1)) << quotient << 1) | (1ULL << quotient), quotient + 1 + bits);
         return;
     }
     while (quotient > 0) {
-        unsigned int zeros = std::min(quotient, (uint64_t) KMER_FILE_STEP_BITS);
+        unsigned int zeros = std::min(quotient, (uint64_t) MAX_STEP_BITS);
         putBits(writer, 0, zeros);
         quotient -= zeros;
     }
@@ -724,7 +724,7 @@ static inline void putRice(KmerCodeWriter &writer, uint64_t value, unsigned int 
     putBits(writer, value, bits);
 }
 
-static inline uint64_t getRice(KmerCodeReader &reader, unsigned int bits) {
+static inline uint64_t getRice(BitReader &reader, unsigned int bits) {
     uint64_t quotient = getUnary(reader);
     return (quotient << bits) | getBits(reader, bits);
 }

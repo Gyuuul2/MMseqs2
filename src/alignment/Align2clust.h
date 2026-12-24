@@ -56,7 +56,7 @@ struct AlignmentScoring {
     // nucleotides: X-drop + 1 as blastn, proteins: an 8 bit floor that does not prune
     int floorDistance;
     // twice one past the longest gap within the X-drop
-    int bandSide;
+    int bandHalfWidth;
     size_t memoryLimit;
     int threads;
 
@@ -81,17 +81,17 @@ struct SwipeBatch {
     std::vector<int> diagonals;
     std::vector<int> columnEnds;
     std::vector<int> minScores;
-    std::vector<s_align> aligns;
+    std::vector<s_align> alignments;
     std::vector<std::string> backtraces;
-    std::vector<size_t> entries;
-    std::vector<size_t> gapped;
+    std::vector<size_t> laneMembers;
+    std::vector<size_t> memberIndices;
 
     SwipeBatch(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen)
         : aligner(scoring.subMat, &scoring.biasTable, maxSeqLen, par.compBiasCorrection && scoring.isNucleotide == false, scoring.alignerGapOpen, scoring.gapExtend),
           evaluer(scoring.evaluer) {}
 
     void clear() {
-        gapped.clear();
+        memberIndices.clear();
         sequences.clear();
         offsets.clear();
         lengths.clear();
@@ -106,10 +106,10 @@ struct SwipeBatch {
         std::vector<int>().swap(diagonals);
         std::vector<int>().swap(columnEnds);
         std::vector<int>().swap(minScores);
-        std::vector<s_align>().swap(aligns);
+        std::vector<s_align>().swap(alignments);
         std::vector<std::string>().swap(backtraces);
-        std::vector<size_t>().swap(entries);
-        std::vector<size_t>().swap(gapped);
+        std::vector<size_t>().swap(laneMembers);
+        std::vector<size_t>().swap(memberIndices);
         aligner.release();
     }
 
@@ -133,33 +133,33 @@ struct SwipeTargets {
     std::vector<int> repLengths;
     std::vector<bool> repIsReverse;
     std::vector<size_t> queryIds;
-    std::vector<unsigned char> sequences;
+    std::vector<unsigned char> targetNumSeqData;
     std::vector<size_t> offsets;
-    std::vector<const unsigned char *> targets;
+    std::vector<const unsigned char *> targetNumSeqs;
     std::vector<int> lengths;
-    std::vector<s_align> aligns;
+    std::vector<s_align> alignments;
     std::string backtraceData;
     std::vector<SwipeExtender::Backtrace> backtraces;
     std::vector<DBKeyType> targetKeys;
-    std::vector<char> seqData;
-    std::vector<const char *> targetSequences;
-    std::vector<int> seedQueries;
-    std::vector<int> seedTargets;
-    std::vector<s_align> backAligns;
+    std::vector<char> targetSeqData;
+    std::vector<const char *> targetSeqs;
+    std::vector<int> seedQueryPositions;
+    std::vector<int> seedTargetPositions;
+    std::vector<s_align> backAlignments;
     std::vector<SwipeExtender::Backtrace> backBacktraces;
     std::string gappedBacktrace;
     bool isReverseQueryInitialized;
     size_t reverseQueryId;
     bool isReverse;
     int xDrop;
-    int bandSide;
+    int bandHalfWidth;
 
     SwipeTargets(AlignmentScoring &scoring)
         : extender(scoring.subMat, scoring.alignerGapOpen, scoring.gapExtend, scoring.floorDistance, scoring.memoryLimit, scoring.threads),
           evaluer(scoring.evaluer), repKey(0), isQueryInitialized(false), queryId(0), isReverseQueryInitialized(false), reverseQueryId(0),
-          isReverse(false), xDrop(scoring.xDrop), bandSide(scoring.bandSide) {}
+          isReverse(false), xDrop(scoring.xDrop), bandHalfWidth(scoring.bandHalfWidth) {}
 
-    void addTarget(Sequence &query, const int16_t *queryBias, Sequence &target, DBKeyType targetKey, int seedQuery, int seedTarget) {
+    void addTarget(Sequence &query, const int16_t *queryBias, Sequence &target, DBKeyType targetKey, int seedQueryPos, int seedTargetPos) {
         if (isQueryInitialized == false) {
             queryId = extender.addQuery(&query, queryBias);
             repKeys.push_back(repKey);
@@ -171,14 +171,14 @@ struct SwipeTargets {
             isQueryInitialized = true;
         }
         queryIds.push_back(queryId);
-        offsets.push_back(sequences.size());
-        sequences.insert(sequences.end(), target.numSequence, target.numSequence + target.L);
+        offsets.push_back(targetNumSeqData.size());
+        targetNumSeqData.insert(targetNumSeqData.end(), target.numSequence, target.numSequence + target.L);
         lengths.push_back(target.L);
         targetKeys.push_back(targetKey);
         const char *targetData = BlockAligner::getIdentityData(&target);
-        seqData.insert(seqData.end(), targetData, targetData + target.L);
-        seedQueries.push_back(seedQuery);
-        seedTargets.push_back(seedTarget);
+        targetSeqData.insert(targetSeqData.end(), targetData, targetData + target.L);
+        seedQueryPositions.push_back(seedQueryPos);
+        seedTargetPositions.push_back(seedTargetPos);
     }
 
     void clearTargets() {
@@ -191,13 +191,13 @@ struct SwipeTargets {
         repLengths.clear();
         repIsReverse.clear();
         queryIds.clear();
-        sequences.clear();
+        targetNumSeqData.clear();
         offsets.clear();
         lengths.clear();
         targetKeys.clear();
-        seqData.clear();
-        seedQueries.clear();
-        seedTargets.clear();
+        targetSeqData.clear();
+        seedQueryPositions.clear();
+        seedTargetPositions.clear();
     }
 
     void release() {
@@ -208,19 +208,19 @@ struct SwipeTargets {
         std::vector<int>().swap(repLengths);
         std::vector<bool>().swap(repIsReverse);
         std::vector<size_t>().swap(queryIds);
-        std::vector<unsigned char>().swap(sequences);
+        std::vector<unsigned char>().swap(targetNumSeqData);
         std::vector<size_t>().swap(offsets);
-        std::vector<const unsigned char *>().swap(targets);
+        std::vector<const unsigned char *>().swap(targetNumSeqs);
         std::vector<int>().swap(lengths);
-        std::vector<s_align>().swap(aligns);
+        std::vector<s_align>().swap(alignments);
         std::string().swap(backtraceData);
         std::vector<SwipeExtender::Backtrace>().swap(backtraces);
         std::vector<DBKeyType>().swap(targetKeys);
-        std::vector<char>().swap(seqData);
-        std::vector<const char *>().swap(targetSequences);
-        std::vector<int>().swap(seedQueries);
-        std::vector<int>().swap(seedTargets);
-        std::vector<s_align>().swap(backAligns);
+        std::vector<char>().swap(targetSeqData);
+        std::vector<const char *>().swap(targetSeqs);
+        std::vector<int>().swap(seedQueryPositions);
+        std::vector<int>().swap(seedTargetPositions);
+        std::vector<s_align>().swap(backAlignments);
         std::vector<SwipeExtender::Backtrace>().swap(backBacktraces);
         std::string().swap(gappedBacktrace);
         extender.release();
@@ -242,15 +242,15 @@ struct SwipeTargets {
 
 struct SwipeSeed {
     DBLocalId targetId;
-    int seedQuery;
-    int seedTarget;
+    int seedQueryPos;
+    int seedTargetPos;
 };
 
 struct NucleotideAligners {
     Sequence reverseQuery;
     BlockAligner reverseBlockAligner;
     bool isReverseQueryMapped;
-    bool reverseBlockAlignerInitialized;
+    bool isReverseBlockAlignerInitialized;
     std::string reverseQuerySeqBuffer;
 
     NucleotideAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen)
@@ -258,11 +258,11 @@ struct NucleotideAligners {
           reverseBlockAligner(Parameters::DBTYPE_NUCLEOTIDES, scoring.subMat, &scoring.fastMatrix, &scoring.biasTable,
                               &scoring.evaluer, par.compBiasCorrection, -scoring.alignerGapOpen, -scoring.gapExtend,
                               scoring.memoryLimit, scoring.threads),
-          isReverseQueryMapped(false), reverseBlockAlignerInitialized(false) {}
+          isReverseQueryMapped(false), isReverseBlockAlignerInitialized(false) {}
 
     void startRep(bool isSameRep = false) {
         isReverseQueryMapped = isReverseQueryMapped && isSameRep;
-        reverseBlockAlignerInitialized = false;
+        isReverseBlockAlignerInitialized = false;
     }
 
     void mapReverseQuery(Sequence &query);
@@ -337,9 +337,9 @@ struct MemberCheck {
     std::vector<const char *> memberData;
     std::vector<size_t> order;
     std::vector<size_t> memberIds;
-    std::vector<int> lengths;
-    std::vector<std::string> records;
-    std::string targetRecord;
+    std::vector<int> memberLengths;
+    std::vector<std::string> memberAln;
+    std::string targetAln;
     std::vector<unsigned char> isLaneMember;
     size_t nextMember;
     bool isPassing;
@@ -361,12 +361,12 @@ struct MemberChecks {
     NucleotideAligners *nucleotideAligners;
     const AlignmentScoring &scoring;
     const KeyBits *memberKeyBits;
-    bool blockAlignerInitialized;
+    bool isBlockAlignerInitialized;
 
     MemberChecks(const AlignmentScoring &scoring, SwipeBatch *swipeMembers, bool isMemberCheckDeferred, SwipeTargets *swipeTargets = NULL, NucleotideAligners *nucleotideAligners = NULL,
                  const KeyBits *memberKeyBits = NULL)
         : checkCount(0), swipeMembers(swipeMembers), isMemberCheckDeferred(isMemberCheckDeferred), swipeTargets(swipeTargets), nucleotideAligners(nucleotideAligners),
-          scoring(scoring), memberKeyBits(memberKeyBits), blockAlignerInitialized(false) {}
+          scoring(scoring), memberKeyBits(memberKeyBits), isBlockAlignerInitialized(false) {}
 
     MemberCheck &addCheck(size_t targetId, short startDiagonal) {
         if (checkCount == checks.size()) {
@@ -377,7 +377,7 @@ struct MemberChecks {
         check.startDiagonal = startDiagonal;
         check.memberKeys.clear();
         check.memberData.clear();
-        check.targetRecord.clear();
+        check.targetAln.clear();
         check.isLaneMember.clear();
         return check;
     }
@@ -396,18 +396,18 @@ struct MemberChecks {
 };
 
 void appendAlignmentResult(std::string &alnResultBuffer, const Matcher::result_t &result, bool addBacktrace);
-void alignMembersSwipe(const Parameters &par, Matcher &matcher, bool &matcherInitialized, MemberChecks &memberChecks, Sequence &query, Sequence &element,
-                       DBReader<DBKeyType> *cluSeqDbr, unsigned int swMode, unsigned int threadIdx, bool withRecords);
+void alignMembersSwipe(const Parameters &par, Matcher &matcher, bool &isMatcherInitialized, MemberChecks &memberChecks, Sequence &query, Sequence &element,
+                       DBReader<DBKeyType> *cluSeqDbr, unsigned int swMode, unsigned int thread_idx, bool includeAlignFiles);
 bool canCoverMember(const Parameters &par, int queryLength, int memberLength);
 bool isSwipeLaneMember(size_t position, size_t memberCount);
-void prepareMemberChecks(const Parameters &par, Sequence &query, DBReader<DBKeyType> *cluSeqDbr, bool withRecords, MemberChecks &memberChecks, size_t checkBegin, size_t checkEnd);
-bool alignNextMembers(const Parameters &par, BlockAligner &blockAligner, Matcher &matcher, bool &matcherInitialized, Sequence &query, Sequence &element,
-                      DBReader<DBKeyType> *cluSeqDbr, unsigned int swMode, unsigned int threadIdx, bool withRecords, MemberChecks &memberChecks,
+void prepareMemberChecks(const Parameters &par, Sequence &query, DBReader<DBKeyType> *cluSeqDbr, bool includeAlignFiles, MemberChecks &memberChecks, size_t checkBegin, size_t checkEnd);
+bool alignNextMembers(const Parameters &par, BlockAligner &blockAligner, Matcher &matcher, bool &isMatcherInitialized, Sequence &query, Sequence &element,
+                      DBReader<DBKeyType> *cluSeqDbr, unsigned int swMode, unsigned int thread_idx, bool includeAlignFiles, MemberChecks &memberChecks,
                       size_t checkBegin, size_t checkEnd, size_t batchSize);
-void alignClusterMembers(const Parameters &par, BlockAligner &blockAligner, Matcher &matcher, bool &matcherInitialized, Sequence &query, Sequence &element,
-                         DBReader<DBKeyType> *cluSeqDbr, unsigned int swMode, unsigned int threadIdx, bool withRecords,
+void alignClusterMembers(const Parameters &par, BlockAligner &blockAligner, Matcher &matcher, bool &isMatcherInitialized, Sequence &query, Sequence &element,
+                         DBReader<DBKeyType> *cluSeqDbr, unsigned int swMode, unsigned int thread_idx, bool includeAlignFiles,
                          MemberChecks &memberChecks);
-bool alignTargetStrands(const Parameters &par, BlockAligner &blockAligner, bool &blockAlignerInitialized, NucleotideAligners *nucleotideAligners, Sequence &query, Sequence &target,
+bool alignTargetStrands(const Parameters &par, BlockAligner &blockAligner, bool &isBlockAlignerInitialized, NucleotideAligners *nucleotideAligners, Sequence &query, Sequence &target,
                         const AlignmentScoring &scoring, int &diagonal, bool alignForward, bool alignReverse, const ClusterAssignment *assignedCluster, size_t targetId,
                         Matcher::result_t *result, SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds, bool isExactDiagonal = false,
                         const BlockAligner::UngappedAln_res *ungappedResult = NULL);
@@ -418,58 +418,58 @@ template <typename Assigned>
 void alignTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const Assigned &isAssigned, std::vector<ClusterPair> &pairs,
                        std::vector<Matcher::result_t> *results = NULL) {
     int32_t xDrop = swipeTargets.xDrop;
-    int bandSide = swipeTargets.bandSide;
-    swipeTargets.targets.resize(swipeTargets.targetKeys.size());
-    swipeTargets.targetSequences.resize(swipeTargets.targetKeys.size());
+    int bandHalfWidth = swipeTargets.bandHalfWidth;
+    swipeTargets.targetNumSeqs.resize(swipeTargets.targetKeys.size());
+    swipeTargets.targetSeqs.resize(swipeTargets.targetKeys.size());
     size_t count = 0;
     for (size_t i = 0; i < swipeTargets.targetKeys.size(); i++) {
         if (isAssigned(swipeTargets.repKeys[swipeTargets.queryIds[i]]) || isAssigned(swipeTargets.targetKeys[i])) {
             continue;
         }
         swipeTargets.queryIds[count] = swipeTargets.queryIds[i];
-        swipeTargets.targets[count] = swipeTargets.sequences.data() + swipeTargets.offsets[i];
-        swipeTargets.targetSequences[count] = swipeTargets.seqData.data() + swipeTargets.offsets[i];
+        swipeTargets.targetNumSeqs[count] = swipeTargets.targetNumSeqData.data() + swipeTargets.offsets[i];
+        swipeTargets.targetSeqs[count] = swipeTargets.targetSeqData.data() + swipeTargets.offsets[i];
         swipeTargets.lengths[count] = swipeTargets.lengths[i];
-        swipeTargets.seedQueries[count] = swipeTargets.seedQueries[i];
-        swipeTargets.seedTargets[count] = swipeTargets.seedTargets[i];
+        swipeTargets.seedQueryPositions[count] = swipeTargets.seedQueryPositions[i];
+        swipeTargets.seedTargetPositions[count] = swipeTargets.seedTargetPositions[i];
         swipeTargets.targetKeys[count] = swipeTargets.targetKeys[i];
         count++;
     }
     if (count == 0) {
         return;
     }
-    swipeTargets.aligns.resize(count);
+    swipeTargets.alignments.resize(count);
     swipeTargets.backtraceData.clear();
     swipeTargets.backtraces.resize(count);
-    swipeTargets.extender.extendBanded(count, swipeTargets.queryIds.data(), swipeTargets.targets.data(), swipeTargets.lengths.data(), swipeTargets.seedQueries.data(), swipeTargets.seedTargets.data(), false, xDrop,
-                               bandSide, swipeTargets.aligns.data(), swipeTargets.backtraceData, swipeTargets.backtraces.data());
+    swipeTargets.extender.extendBanded(count, swipeTargets.queryIds.data(), swipeTargets.targetNumSeqs.data(), swipeTargets.lengths.data(), swipeTargets.seedQueryPositions.data(), swipeTargets.seedTargetPositions.data(), false, xDrop,
+                               bandHalfWidth, swipeTargets.alignments.data(), swipeTargets.backtraceData, swipeTargets.backtraces.data());
     // keep the targets whose forward extension covers enough
     size_t passed = 0;
     for (size_t i = 0; i < count; i++) {
-        const s_align &forward = swipeTargets.aligns[i];
+        const s_align &forward = swipeTargets.alignments[i];
         if (forward.score1 == 0 || Util::hasCoverage(par.covThr, par.covMode, SmithWaterman::computeCov(0, forward.qEndPos1, swipeTargets.repLengths[swipeTargets.queryIds[i]]),
                                                      SmithWaterman::computeCov(0, forward.dbEndPos1, swipeTargets.lengths[i])) == false) {
             continue;
         }
         swipeTargets.queryIds[passed] = swipeTargets.queryIds[i];
-        swipeTargets.targets[passed] = swipeTargets.targets[i];
+        swipeTargets.targetNumSeqs[passed] = swipeTargets.targetNumSeqs[i];
         swipeTargets.lengths[passed] = swipeTargets.lengths[i];
-        swipeTargets.seedQueries[passed] = swipeTargets.seedQueries[i];
-        swipeTargets.seedTargets[passed] = swipeTargets.seedTargets[i];
+        swipeTargets.seedQueryPositions[passed] = swipeTargets.seedQueryPositions[i];
+        swipeTargets.seedTargetPositions[passed] = swipeTargets.seedTargetPositions[i];
         swipeTargets.targetKeys[passed] = swipeTargets.targetKeys[i];
-        swipeTargets.targetSequences[passed] = swipeTargets.targetSequences[i];
-        swipeTargets.aligns[passed] = swipeTargets.aligns[i];
+        swipeTargets.targetSeqs[passed] = swipeTargets.targetSeqs[i];
+        swipeTargets.alignments[passed] = swipeTargets.alignments[i];
         swipeTargets.backtraces[passed] = swipeTargets.backtraces[i];
         passed++;
     }
     count = passed;
-    swipeTargets.backAligns.resize(count);
+    swipeTargets.backAlignments.resize(count);
     swipeTargets.backBacktraces.resize(count);
-    swipeTargets.extender.extendBanded(count, swipeTargets.queryIds.data(), swipeTargets.targets.data(), swipeTargets.lengths.data(), swipeTargets.seedQueries.data(), swipeTargets.seedTargets.data(), true, xDrop,
-                               bandSide, swipeTargets.backAligns.data(), swipeTargets.backtraceData, swipeTargets.backBacktraces.data());
+    swipeTargets.extender.extendBanded(count, swipeTargets.queryIds.data(), swipeTargets.targetNumSeqs.data(), swipeTargets.lengths.data(), swipeTargets.seedQueryPositions.data(), swipeTargets.seedTargetPositions.data(), true, xDrop,
+                               bandHalfWidth, swipeTargets.backAlignments.data(), swipeTargets.backtraceData, swipeTargets.backBacktraces.data());
     Matcher::result_t result;
     for (size_t i = 0; i < count; i++) {
-        if (swipeTargets.backAligns[i].score1 > 0 && checkSwipeExtensions(par, swipeTargets, i, result)) {
+        if (swipeTargets.backAlignments[i].score1 > 0 && checkSwipeExtensions(par, swipeTargets, i, result)) {
             ClusterPair pair = { swipeTargets.repKeys[swipeTargets.queryIds[i]], swipeTargets.targetKeys[i] };
             pairs.push_back(pair);
             if (results != NULL) {
@@ -485,11 +485,11 @@ void alignTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const 
 
 template <typename MapRep>
 void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, Matcher &matcher, Sequence &query, Sequence &element, DBReader<DBKeyType> *cluSeqDbr,
-                            unsigned int swMode, unsigned int threadIdx, MemberChecks &memberChecks, const std::vector<size_t> &repMemberCheckOffsets,
-                            const std::vector<DBKeyType> &repKeys, const MapRep &mapRep, bool withRecords = false) {
+                            unsigned int swMode, unsigned int thread_idx, MemberChecks &memberChecks, const std::vector<size_t> &repMemberCheckOffsets,
+                            const std::vector<DBKeyType> &repKeys, const MapRep &mapRep, bool includeAlignFiles = false) {
     SwipeTargets &swipeTargets = *memberChecks.swipeTargets;
     SwipeBatch &swipeMembers = *memberChecks.swipeMembers;
-    bool matcherInitialized = false;
+    bool isMatcherInitialized = false;
     for (size_t batchSize = 1; ; batchSize *= 2) {
         bool hasOpenCheck = false;
         memberChecks.extendedMemberChecks.clear();
@@ -505,10 +505,10 @@ void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, M
             mapRep(query, blockAligner, repKeys[rep]);
             startNucleotideRep(memberChecks.nucleotideAligners);
             if (batchSize == 1) {
-                prepareMemberChecks(par, query, cluSeqDbr, withRecords, memberChecks, repMemberCheckOffsets[rep], repMemberCheckOffsets[rep + 1]);
+                prepareMemberChecks(par, query, cluSeqDbr, includeAlignFiles, memberChecks, repMemberCheckOffsets[rep], repMemberCheckOffsets[rep + 1]);
             }
             swipeTargets.startRep(repKeys[rep]);
-            hasOpenCheck = alignNextMembers(par, blockAligner, matcher, matcherInitialized, query, element, cluSeqDbr, swMode, threadIdx, withRecords, memberChecks,
+            hasOpenCheck = alignNextMembers(par, blockAligner, matcher, isMatcherInitialized, query, element, cluSeqDbr, swMode, thread_idx, includeAlignFiles, memberChecks,
                                             repMemberCheckOffsets[rep], repMemberCheckOffsets[rep + 1], batchSize) || hasOpenCheck;
         }
         if (hasOpenCheck == false) {
@@ -516,43 +516,43 @@ void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, M
         }
         memberChecks.extendedPairs.clear();
         memberChecks.extendedResults.clear();
-        alignTargetsSwipe(par, swipeTargets, [](DBKeyType) { return false; }, memberChecks.extendedPairs, withRecords ? &memberChecks.extendedResults : NULL);
+        alignTargetsSwipe(par, swipeTargets, [](DBKeyType) { return false; }, memberChecks.extendedPairs, includeAlignFiles ? &memberChecks.extendedResults : NULL);
         swipeTargets.clearTargets();
         for (size_t i = 0; i < memberChecks.extendedPairs.size(); i++) {
-            size_t gapped = memberChecks.extendedPairs[i].memberKey;
+            size_t extendedIdx = memberChecks.extendedPairs[i].memberKey;
             // a nucleotide member can pass on both strands
-            if (withRecords && memberChecks.gappedMembers[gapped] != SIZE_MAX) {
-                MemberCheck &check = memberChecks.checks[memberChecks.extendedMemberChecks[gapped]];
-                memberChecks.extendedResults[i].dbKey = check.memberKeys[memberChecks.gappedMembers[gapped]];
-                appendAlignmentResult(check.records[memberChecks.gappedMembers[gapped]], memberChecks.extendedResults[i], par.addBacktrace);
+            if (includeAlignFiles && memberChecks.gappedMembers[extendedIdx] != SIZE_MAX) {
+                MemberCheck &check = memberChecks.checks[memberChecks.extendedMemberChecks[extendedIdx]];
+                memberChecks.extendedResults[i].dbKey = check.memberKeys[memberChecks.gappedMembers[extendedIdx]];
+                appendAlignmentResult(check.memberAln[memberChecks.gappedMembers[extendedIdx]], memberChecks.extendedResults[i], par.addBacktrace);
             }
-            memberChecks.gappedMembers[gapped] = SIZE_MAX;
+            memberChecks.gappedMembers[extendedIdx] = SIZE_MAX;
         }
-        size_t gapped = 0;
+        size_t extendedIdx = 0;
         for (size_t rep = 0; rep < repKeys.size(); rep++) {
             swipeMembers.clear();
             memberChecks.gappedMemberChecks.clear();
-            for (; gapped < memberChecks.extendedMemberChecks.size() && memberChecks.extendedMemberChecks[gapped] < repMemberCheckOffsets[rep + 1]; gapped++) {
-                size_t i = memberChecks.gappedMembers[gapped];
-                size_t g = memberChecks.extendedMemberChecks[gapped];
-                const MemberCheck &check = memberChecks.checks[g];
-                if (i == SIZE_MAX || check.isPassing == false) {
+            for (; extendedIdx < memberChecks.extendedMemberChecks.size() && memberChecks.extendedMemberChecks[extendedIdx] < repMemberCheckOffsets[rep + 1]; extendedIdx++) {
+                size_t memberIdx = memberChecks.gappedMembers[extendedIdx];
+                size_t checkIdx = memberChecks.extendedMemberChecks[extendedIdx];
+                const MemberCheck &check = memberChecks.checks[checkIdx];
+                if (memberIdx == SIZE_MAX || check.isPassing == false) {
                     continue;
                 }
-                DBKeyType elementKey = check.memberKeys[i];
-                size_t elementId = check.memberIds[i];
-                element.mapSequence(elementId, elementKey, check.memberData.empty() ? cluSeqDbr->getData(elementId, threadIdx) : check.memberData[i], check.lengths[i]);
+                DBKeyType elementKey = check.memberKeys[memberIdx];
+                size_t elementId = check.memberIds[memberIdx];
+                element.mapSequence(elementId, elementKey, check.memberData.empty() ? cluSeqDbr->getData(elementId, thread_idx) : check.memberData[memberIdx], check.memberLengths[memberIdx]);
                 swipeMembers.add(element);
-                swipeMembers.gapped.push_back(i);
-                memberChecks.gappedMemberChecks.push_back(g);
+                swipeMembers.memberIndices.push_back(memberIdx);
+                memberChecks.gappedMemberChecks.push_back(checkIdx);
             }
-            if (swipeMembers.gapped.empty()) {
+            if (swipeMembers.memberIndices.empty()) {
                 continue;
             }
             mapRep(query, blockAligner, repKeys[rep]);
             startNucleotideRep(memberChecks.nucleotideAligners);
-            matcherInitialized = false;
-            alignMembersSwipe(par, matcher, matcherInitialized, memberChecks, query, element, cluSeqDbr, swMode, threadIdx, withRecords);
+            isMatcherInitialized = false;
+            alignMembersSwipe(par, matcher, isMatcherInitialized, memberChecks, query, element, cluSeqDbr, swMode, thread_idx, includeAlignFiles);
         }
     }
 }

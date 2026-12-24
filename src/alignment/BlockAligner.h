@@ -20,7 +20,7 @@ public:
     ~BlockAligner();
 
     void initQuery(Sequence* query);
-    void setQuery(Sequence* query);
+    void initUngappedQuery(Sequence* query);
     const int16_t* getQueryCompBias();
     // nucleotides compare codes, letters may be IUPAC
     static const char* getIdentityData(Sequence* sequence) {

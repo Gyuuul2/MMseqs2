@@ -623,7 +623,7 @@ public:
     int alignerMode;
     bool kmerPosFilter;
     int kmerScoreMode;
-    int seedMemberPerRep;
+    int seedMembersPerRep;
     bool clustHash;
     int linclustVersion;
     int clusterVersion;
