@@ -31,6 +31,7 @@
 #include "SubstitutionMatrix.h"
 #include "Debug.h"
 #include "block_aligner.h"
+#include <cassert>
 #include <iostream>
 
 #define MAX_SIZE 4096
@@ -936,6 +937,15 @@ s_align SmithWaterman::ssw_align_private (
 		return align;
 	}
 
+	// Fast zero-allocation score-verified narrow-band reverse+traceback (32-lane, then 64-lane).
+	// Mathematically guaranteed exact whenever revScore == align.score1 (global SW maximum).
+	if (alignStartPosBacktraceBanded<32>(db_sequence, db_length, gap_open, gap_extend, alignmentMode, backtrace, align, evaluer, covMode, covThr, correlationScoreWeight, false)) {
+		return align;
+	}
+	if (alignStartPosBacktraceBanded<64>(db_sequence, db_length, gap_open, gap_extend, alignmentMode, backtrace, align, evaluer, covMode, covThr, correlationScoreWeight, true)) {
+		return align;
+	}
+
 	// byte SW is faster than the block aligner on the short alignments it can score
 	// the block aligner takes only gap costs with 0 < gap_extend < gap_open <= 128
 	if (align.word == 0 || gap_extend == 0 || gap_open <= gap_extend || gap_open > 128) {
@@ -1041,6 +1051,484 @@ s_align SmithWaterman::alignScoreEndPos (
 		r.ref_end2 = -1;
 	}
 	return r;
+}
+
+static inline simd_int band_shl1_epi16(simd_int v, simd_int fillVec) {
+#if defined(AVX512)
+	__m512i lo = _mm512_permutex2var_epi64(fillVec, _mm512_set_epi64(13, 12, 11, 10, 9, 8, 7, 6), v);
+	return _mm512_alignr_epi8(v, lo, 14);
+#elif defined(AVX2)
+	__m256i lo = _mm256_permute2x128_si256(fillVec, v, 0x21);
+	return _mm256_alignr_epi8(v, lo, 14);
+#else
+	return _mm_alignr_epi8(v, fillVec, 14);
+#endif
+}
+
+static inline simd_int band_shr1_epi16(simd_int v, simd_int hiVec) {
+#if defined(AVX512)
+	__m512i hi = _mm512_permutex2var_epi64(v, _mm512_set_epi64(9, 8, 7, 6, 5, 4, 3, 2), hiVec);
+	return _mm512_alignr_epi8(hi, v, 2);
+#elif defined(AVX2)
+	__m256i hi = _mm256_permute2x128_si256(v, hiVec, 0x21);
+	return _mm256_alignr_epi8(hi, v, 2);
+#else
+	return _mm_alignr_epi8(hiVec, v, 2);
+#endif
+}
+
+static inline int16_t band_extract_last_epi16(simd_int v) {
+#if defined(AVX512)
+	return static_cast<int16_t>(_mm_extract_epi16(_mm512_extracti32x4_epi32(v, 3), 7));
+#elif defined(AVX2)
+	return static_cast<int16_t>(_mm256_extract_epi16(v, 15));
+#else
+	return static_cast<int16_t>(_mm_extract_epi16(v, 7));
+#endif
+}
+
+static inline void band_store_tb(uint8_t *dst, simd_int p16) {
+#if defined(AVX512)
+	_mm256_storeu_si256(reinterpret_cast<__m256i *>(dst), _mm512_cvtepi16_epi8(p16));
+#elif defined(AVX2)
+	__m128i p8 = _mm_packus_epi16(_mm256_castsi256_si128(p16), _mm256_extracti128_si256(p16, 1));
+	_mm_storeu_si128(reinterpret_cast<__m128i *>(dst), p8);
+#else
+	_mm_storel_epi64(reinterpret_cast<__m128i *>(dst), _mm_packus_epi16(p16, p16));
+#endif
+}
+
+static inline simd_int band_local_f(simd_int vf, simd_int vNegInf,
+                                    simd_int vNegExt1, simd_int vNegExt2, simd_int vNegExt4, int16_t gExt) {
+#if defined(AVX512)
+	vf = _mm512_max_epi16(vf, _mm512_adds_epi16(_mm512_alignr_epi8(vf, vNegInf, 14), vNegExt1));
+	vf = _mm512_max_epi16(vf, _mm512_adds_epi16(_mm512_alignr_epi8(vf, vNegInf, 12), vNegExt2));
+	vf = _mm512_max_epi16(vf, _mm512_adds_epi16(_mm512_alignr_epi8(vf, vNegInf, 8), vNegExt4));
+	const __m512i vIdx8 = _mm512_set_epi16(
+		23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
+		7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7);
+	const __m512i vDec8 = _mm512_broadcast_i32x4(_mm_set_epi16(
+		-8 * gExt, -7 * gExt, -6 * gExt, -5 * gExt, -4 * gExt, -3 * gExt, -2 * gExt, -1 * gExt));
+	vf = _mm512_mask_max_epi16(vf, 0xFF00FF00u, vf, _mm512_adds_epi16(_mm512_permutexvar_epi16(vIdx8, vf), vDec8));
+	const __m512i vDec16 = _mm512_set_epi16(
+		-16 * gExt, -15 * gExt, -14 * gExt, -13 * gExt, -12 * gExt, -11 * gExt, -10 * gExt, -9 * gExt,
+		-8 * gExt, -7 * gExt, -6 * gExt, -5 * gExt, -4 * gExt, -3 * gExt, -2 * gExt, -1 * gExt,
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+	vf = _mm512_mask_max_epi16(vf, 0xFFFF0000u, vf, _mm512_adds_epi16(_mm512_permutexvar_epi16(_mm512_set1_epi16(15), vf), vDec16));
+	return vf;
+#elif defined(AVX2)
+	vf = _mm256_max_epi16(vf, _mm256_adds_epi16(_mm256_alignr_epi8(vf, vNegInf, 14), vNegExt1));
+	vf = _mm256_max_epi16(vf, _mm256_adds_epi16(_mm256_alignr_epi8(vf, vNegInf, 12), vNegExt2));
+	vf = _mm256_max_epi16(vf, _mm256_adds_epi16(_mm256_alignr_epi8(vf, vNegInf, 8), vNegExt4));
+	const __m128i vBroad7 = _mm_set_epi8(15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14);
+	const __m128i vDec8 = _mm_set_epi16(
+		-8 * gExt, -7 * gExt, -6 * gExt, -5 * gExt, -4 * gExt, -3 * gExt, -2 * gExt, -1 * gExt);
+	__m128i lo7 = _mm_shuffle_epi8(_mm256_castsi256_si128(vf), vBroad7);
+	__m256i vMidCarry = _mm256_inserti128_si256(vNegInf, _mm_adds_epi16(lo7, vDec8), 1);
+	return _mm256_max_epi16(vf, vMidCarry);
+#else
+	(void)gExt;
+	vf = _mm_max_epi16(vf, _mm_adds_epi16(_mm_alignr_epi8(vf, vNegInf, 14), vNegExt1));
+	vf = _mm_max_epi16(vf, _mm_adds_epi16(_mm_alignr_epi8(vf, vNegInf, 12), vNegExt2));
+	vf = _mm_max_epi16(vf, _mm_adds_epi16(_mm_alignr_epi8(vf, vNegInf, 8), vNegExt4));
+	return vf;
+#endif
+}
+
+template <int NVEC>
+static inline void band_lookup_sub(const int8_t *qRow, const unsigned char *tPtr, simd_int *vSub) {
+#if defined(AVX512)
+	const __m256i v15 = _mm256_set1_epi8(15);
+	const __m256i v16 = _mm256_set1_epi8(16);
+	const __m256i pLo = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(qRow)));
+	const __m256i pHi = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(qRow + 16)));
+	for (int v = 0; v < NVEC; ++v) {
+		__m256i aa = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(tPtr + v * 32));
+		vSub[v] = _mm512_cvtepi8_epi16(_mm256_blendv_epi8(
+			_mm256_shuffle_epi8(pLo, aa),
+			_mm256_shuffle_epi8(pHi, _mm256_sub_epi8(aa, v16)),
+			_mm256_cmpgt_epi8(aa, v15)));
+	}
+#else
+	const __m128i v15 = _mm_set1_epi8(15);
+	const __m128i v16 = _mm_set1_epi8(16);
+	const __m128i pLo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qRow));
+	const __m128i pHi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qRow + 16));
+#if defined(AVX2)
+	for (int v = 0; v < NVEC; ++v) {
+		__m128i aa = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tPtr + v * 16));
+		vSub[v] = _mm256_cvtepi8_epi16(_mm_blendv_epi8(
+			_mm_shuffle_epi8(pLo, aa),
+			_mm_shuffle_epi8(pHi, _mm_sub_epi8(aa, v16)),
+			_mm_cmpgt_epi8(aa, v15)));
+	}
+#else
+	for (int v = 0; v < NVEC; v += 2) {
+		__m128i aa = _mm_loadu_si128(reinterpret_cast<const __m128i *>(tPtr + v * 8));
+		__m128i s8 = _mm_blendv_epi8(
+			_mm_shuffle_epi8(pLo, aa),
+			_mm_shuffle_epi8(pHi, _mm_sub_epi8(aa, v16)),
+			_mm_cmpgt_epi8(aa, v15));
+		vSub[v] = _mm_cvtepi8_epi16(s8);
+		vSub[v + 1] = _mm_cvtepi8_epi16(_mm_srli_si128(s8, 8));
+	}
+#endif
+#endif
+}
+
+template <int BAND>
+bool SmithWaterman::alignStartPosBacktraceBanded(
+	const unsigned char *db_sequence,
+	int32_t db_length,
+	const uint8_t gap_open,
+	const uint8_t gap_extend,
+	const uint8_t alignmentMode,
+	std::string &backtrace,
+	s_align &r,
+	EvalueComputation *evaluer,
+	const int covMode, const float covThr,
+	const float correlationScoreWeight,
+	bool revReady
+) {
+	static_assert(BAND == 32 || BAND == 64, "BAND must be 32 or 64");
+	constexpr int HALF = BAND / 2 - 1;
+	constexpr int MAX_STEP = BAND / 2;
+	constexpr int PAD = BAND;
+	constexpr int16_t NEG_INF = -30000;
+	constexpr int16_t HALF_NEG = -15000;
+
+	if (r.score1 == 0 || r.score1 >= 30000 ||
+	    r.qEndPos1 < 0 || r.dbEndPos1 < 0 ||
+	    r.qEndPos1 >= profile->query_length || r.dbEndPos1 >= db_length ||
+	    gap_extend == 0 || gap_open < gap_extend || gap_open > 128) {
+		return false;
+	}
+
+	const int32_t qLen = profile->query_length;
+	const int32_t qEnd = r.qEndPos1;
+	const int32_t tEnd = r.dbEndPos1;
+	const int16_t targetScore = static_cast<int16_t>(r.score1);
+	const int32_t revQStart = qLen - 1 - qEnd;
+	const int32_t maxRows = qEnd + 1;
+	const int32_t revTLen = tEnd + 1;
+	const int8_t *posAaRev = profile->pos_aa_rev;
+
+	// Reverse target prefix [0..tEnd] into reused buffer (skipped if already prepared by 32-lane tier)
+	if (!revReady || static_cast<int32_t>(bandDbRev.size()) < revTLen) {
+		if (static_cast<int32_t>(bandDbRev.size()) < revTLen) {
+			bandDbRev.resize(static_cast<size_t>(revTLen));
+		}
+		for (int32_t i = 0; i < revTLen; ++i) {
+			bandDbRev[i] = db_sequence[tEnd - i];
+		}
+	}
+	const unsigned char *tRev = bandDbRev.data();
+
+	if (static_cast<int32_t>(bandRowLo.size()) < maxRows) {
+		bandRowLo.resize(static_cast<size_t>(maxRows));
+	}
+	const bool needTrace = (alignmentMode != 1);
+	if (needTrace && bandTb.size() < static_cast<size_t>(maxRows) * BAND) {
+		bandTb.resize(static_cast<size_t>(maxRows) * BAND);
+	}
+
+	// Row 0 (rq=0 -> q=qEnd, rt=0 -> t=tEnd): mandatory match at (qEnd, tEnd)
+	const int16_t s00 = static_cast<int16_t>(posAaRev[static_cast<size_t>(revQStart) * 32 + tRev[0]]);
+	bandRowLo[0] = 0;
+	if (needTrace) {
+		memset(bandTb.data(), 0, BAND);
+		bandTb[0] = 1; // M
+	}
+	int32_t foundRq = -1, foundRt = -1;
+	if (s00 == targetScore) {
+		foundRq = 0;
+		foundRt = 0;
+	} else if (s00 <= 0 || s00 > targetScore) {
+		return false;
+	} else {
+		// Padded buffers: [0..PAD-1] = NEG_INF, [PAD..PAD+BAND-1] = prev row, [PAD+BAND..3*PAD-1] = NEG_INF
+		alignas(ALIGN_INT) int16_t H_prev_buf[3 * PAD], E_prev_buf[3 * PAD];
+		for (int i = 0; i < 3 * PAD; ++i) {
+			H_prev_buf[i] = NEG_INF;
+			E_prev_buf[i] = NEG_INF;
+		}
+		H_prev_buf[PAD] = s00;
+
+		const int16_t gOpen = static_cast<int16_t>(gap_open);
+		const int16_t gExt = static_cast<int16_t>(gap_extend);
+		int32_t prevLo = 0;
+		int32_t prevBestRt = 0;
+
+		constexpr int LANES = VECSIZE_INT * 2;
+		constexpr int NVEC = BAND / LANES;
+		const simd_int vNegInf = simdi16_set(NEG_INF);
+		const simd_int vHalfNeg = simdi16_set(HALF_NEG);
+		const simd_int vNegGapOpen = simdi16_set(static_cast<int16_t>(-gOpen));
+		const simd_int vNegGapExt = simdi16_set(static_cast<int16_t>(-gExt));
+		const simd_int vNegExt2 = simdi16_set(static_cast<int16_t>(-2 * gExt));
+		const simd_int vNegExt4 = simdi16_set(static_cast<int16_t>(-4 * gExt));
+		const simd_int vNegOne = simdi16_set(-1);
+		const simd_int vOne = simdi16_set(1);
+		const simd_int vTwo = simdi16_set(2);
+		const simd_int vThree = simdi16_set(3);
+		const simd_int vFour = simdi16_set(4);
+		const simd_int vEight = simdi16_set(8);
+		const simd_int vSignBit = simdi16_set(static_cast<int16_t>(0x8000));
+		alignas(ALIGN_INT) int16_t extDecayArr[LANES];
+		for (int l = 0; l < LANES; ++l) {
+			extDecayArr[l] = static_cast<int16_t>(-(l + 1) * gExt);
+		}
+		const simd_int vNegExtDecay = simdi_load(reinterpret_cast<const simd_int *>(extDecayArr));
+		alignas(ALIGN_INT) int16_t subArr[BAND];
+		simd_int vHPrev[NVEC], vEPrev[NVEC];
+		for (int v = 0; v < NVEC; ++v) {
+			vHPrev[v] = simdi_load(reinterpret_cast<const simd_int *>(H_prev_buf + PAD + v * LANES));
+			vEPrev[v] = vNegInf;
+		}
+		bool bufDirty = false;
+
+		for (int32_t rq = 1; rq < maxRows; ++rq) {
+			// Adaptive center tracking: keep prevBestRt centered while bounding |delta| <= MAX_STEP
+			int32_t lo = prevBestRt - HALF;
+			if (lo < 0) lo = 0;
+			if (lo > revTLen - 1) lo = revTLen - 1;
+			if (lo > prevLo + MAX_STEP) lo = prevLo + MAX_STEP;
+			if (lo < prevLo - MAX_STEP) lo = prevLo - MAX_STEP;
+			bandRowLo[rq] = lo;
+
+			const int32_t delta = lo - prevLo;
+			const int32_t validN = std::min<int32_t>(BAND, revTLen - lo);
+			const int8_t *qRow = posAaRev + static_cast<size_t>(revQStart + rq) * 32;
+
+			simd_int vSub[NVEC];
+			if (LIKELY(validN == BAND)) {
+				band_lookup_sub<NVEC>(qRow, tRev + lo, vSub);
+			} else {
+				for (int l = 0; l < validN; ++l) subArr[l] = static_cast<int16_t>(qRow[tRev[lo + l]]);
+				for (int l = validN; l < BAND; ++l) subArr[l] = NEG_INF;
+				for (int v = 0; v < NVEC; ++v) {
+					vSub[v] = simdi_load(reinterpret_cast<const simd_int *>(subArr + v * LANES));
+				}
+			}
+
+			simd_int vHd[NVEC], vHu[NVEC], vEu[NVEC];
+			if (LIKELY(delta == 1)) {
+				simd_int hNext = vNegInf;
+				simd_int eNext = vNegInf;
+				for (int v = NVEC - 1; v >= 0; --v) {
+					vHd[v] = vHPrev[v];
+					vHu[v] = band_shr1_epi16(vHPrev[v], hNext);
+					vEu[v] = band_shr1_epi16(vEPrev[v], eNext);
+					hNext = vHPrev[v];
+					eNext = vEPrev[v];
+				}
+			} else if (delta == 0) {
+				simd_int prevTail = vNegInf;
+				for (int v = 0; v < NVEC; ++v) {
+					vHu[v] = vHPrev[v];
+					vEu[v] = vEPrev[v];
+					vHd[v] = band_shl1_epi16(vHPrev[v], prevTail);
+					prevTail = vHPrev[v];
+				}
+			} else {
+				if (bufDirty) {
+					for (int v = 0; v < NVEC; ++v) {
+						simdi_store(reinterpret_cast<simd_int *>(H_prev_buf + PAD + v * LANES), vHPrev[v]);
+						simdi_store(reinterpret_cast<simd_int *>(E_prev_buf + PAD + v * LANES), vEPrev[v]);
+					}
+				}
+				const int dDiag = delta - 1;
+				for (int v = 0; v < NVEC; ++v) {
+					vHd[v] = simdi_loadu(reinterpret_cast<const simd_int *>(H_prev_buf + PAD + v * LANES + dDiag));
+					vHu[v] = simdi_loadu(reinterpret_cast<const simd_int *>(H_prev_buf + PAD + v * LANES + delta));
+					vEu[v] = simdi_loadu(reinterpret_cast<const simd_int *>(E_prev_buf + PAD + v * LANES + delta));
+				}
+			}
+
+			simd_int vH[NVEC], vE[NVEC], vF[NVEC], vM[NVEC], vEo[NVEC], vEe[NVEC];
+			// Parallel intra-vector E, M, H_me, and local Kogge-Stone F across all NVEC vectors
+			for (int v = 0; v < NVEC; ++v) {
+				vEo[v] = simdi16_adds(vHu[v], vNegGapOpen);
+				vEe[v] = simdi16_adds(vEu[v], vNegGapExt);
+				vE[v] = simdi16_max(vEo[v], vEe[v]);
+				vM[v] = simdi16_adds(vHd[v], vSub[v]);
+				vH[v] = simdi16_max(vM[v], vE[v]);
+
+				simd_int vf = band_shl1_epi16(simdi16_adds(vH[v], vNegGapOpen), vNegInf);
+				vF[v] = band_local_f(vf, vNegInf, vNegGapExt, vNegExt2, vNegExt4, gExt);
+			}
+			// Propagate cross-vector F carry sequentially across vector boundaries
+			vH[0] = simdi16_max(vH[0], vF[0]);
+			for (int v = 1; v < NVEC; ++v) {
+				int16_t hLast = band_extract_last_epi16(vH[v - 1]);
+				int16_t fLast = band_extract_last_epi16(vF[v - 1]);
+				int32_t c0 = std::max<int32_t>(static_cast<int32_t>(hLast) - gOpen, static_cast<int32_t>(fLast) - gExt);
+				int16_t carryBase = static_cast<int16_t>(std::max<int32_t>(NEG_INF, c0 + gExt));
+				simd_int vCarry = simdi16_adds(simdi16_set(carryBase), vNegExtDecay);
+				vF[v] = simdi16_max(vF[v], vCarry);
+				vH[v] = simdi16_max(vH[v], vF[v]);
+			}
+
+			if (UNLIKELY(validN < BAND)) {
+				for (int v = 0; v < NVEC; ++v) {
+					simdi_store(reinterpret_cast<simd_int *>(H_prev_buf + PAD + v * LANES), vH[v]);
+					simdi_store(reinterpret_cast<simd_int *>(E_prev_buf + PAD + v * LANES), vE[v]);
+				}
+				for (int l = validN; l < BAND; ++l) {
+					H_prev_buf[PAD + l] = NEG_INF;
+					E_prev_buf[PAD + l] = NEG_INF;
+				}
+				for (int v = 0; v < NVEC; ++v) {
+					vHPrev[v] = simdi_load(reinterpret_cast<const simd_int *>(H_prev_buf + PAD + v * LANES));
+					vEPrev[v] = simdi_load(reinterpret_cast<const simd_int *>(E_prev_buf + PAD + v * LANES));
+				}
+				bufDirty = false;
+			} else {
+				for (int v = 0; v < NVEC; ++v) {
+					vHPrev[v] = vH[v];
+					vEPrev[v] = vE[v];
+				}
+				bufDirty = true;
+			}
+
+			if (needTrace) {
+				uint8_t *tbRow = bandTb.data() + static_cast<size_t>(rq) * BAND;
+				simd_int prevH = vNegInf;
+				simd_int prevF = vNegInf;
+				for (int v = 0; v < NVEC; ++v) {
+					simd_int isM = simdi16_eq(vH[v], vM[v]);
+					simd_int isE = simdi16_eq(vH[v], vE[v]);
+					simd_int st = simdi8_blend(simdi8_blend(vThree, vTwo, isE), vOne, isM);
+					simd_int eCont = simdi_and(
+						simdi_and(simdi16_gt(vEe[v], simdi16_adds(vEo[v], vNegOne)),
+						          simdi16_gt(vEe[v], vHalfNeg)), vFour);
+					simd_int vFo = simdi16_adds(band_shl1_epi16(vH[v], prevH), vNegGapOpen);
+					simd_int vFe = simdi16_adds(band_shl1_epi16(vF[v], prevF), vNegGapExt);
+					simd_int fCont = simdi_and(
+						simdi_and(simdi16_gt(vFe, simdi16_adds(vFo, vNegOne)),
+						          simdi16_gt(vFe, vHalfNeg)), vEight);
+					simd_int p16 = simdi_or(st, simdi_or(eCont, fCont));
+					band_store_tb(tbRow + v * LANES, p16);
+					prevH = vH[v];
+					prevF = vF[v];
+				}
+			}
+
+			// Pure SIMD horizontal max + argmax over BAND lanes
+			simd_int vMax = vHPrev[0];
+			for (int v = 1; v < NVEC; ++v) {
+				vMax = simdi16_max(vMax, vHPrev[v]);
+			}
+			const int16_t rowMax = static_cast<int16_t>(simdi16_hmax(simdi_xor(vMax, vSignBit)) ^ 0x8000u);
+			const simd_int vRowMax = simdi16_set(rowMax);
+			int32_t rowBestLane = 0;
+			for (int v = 0; v < NVEC; ++v) {
+				const movemask_max_t m = static_cast<movemask_max_t>(simdi8_movemask(simdi16_eq(vHPrev[v], vRowMax)));
+				if (m != 0) {
+					rowBestLane = v * LANES + (__builtin_ctzll(static_cast<uint64_t>(m)) >> 1);
+					break;
+				}
+			}
+			if (rowMax == targetScore) {
+				foundRq = rq;
+				foundRt = lo + rowBestLane;
+				break;
+			}
+			if (rowMax < 0 || rowMax > targetScore) {
+				// rowMax < 0: impossible to reach targetScore via valid local alignment suffix
+				// rowMax > targetScore: defensive guard (should never happen)
+				return false;
+			}
+			prevLo = lo;
+			prevBestRt = lo + rowBestLane;
+		}
+	}
+
+	if (foundRq < 0) {
+		return false;
+	}
+
+	const int32_t qStart = qEnd - foundRq;
+	const int32_t tStart = tEnd - foundRt;
+	const float qCov = computeCov(qStart, qEnd, qLen);
+	const float tCov = computeCov(tStart, tEnd, db_length);
+
+	if (!needTrace || !Util::hasCoverage(covThr, covMode, qCov, tCov)) {
+		r.qStartPos1 = qStart;
+		r.dbStartPos1 = tStart;
+		r.qCov = qCov;
+		r.tCov = tCov;
+		r.cigar = NULL;
+		r.cigarLen = 0;
+		r.identicalAACnt = 0;
+		return true;
+	}
+
+	// Walk reverse DP traceback from (foundRq, foundRt) back to (0, 0) -> emits backtrace in FORWARD order!
+	backtrace.resize(static_cast<size_t>(foundRq + foundRt + 2));
+	char *btPtr = &backtrace[0];
+	int32_t rq = foundRq;
+	int32_t rt = foundRt;
+	int curState = bandTb[static_cast<size_t>(rq) * BAND + (rt - bandRowLo[rq])] & 3;
+	uint32_t aaIds = 0;
+	size_t mStateCnt = 0;
+	const int8_t *qRevSeq = profile->query_rev_sequence + revQStart;
+
+	while (rq > 0 || rt > 0) {
+		uint8_t cell = bandTb[static_cast<size_t>(rq) * BAND + (rt - bandRowLo[rq])];
+		bool contGap = false;
+		if (curState == 1) {
+			*btPtr++ = 'M';
+			aaIds += (static_cast<unsigned char>(qRevSeq[rq]) == tRev[rt]);
+			if (correlationScoreWeight > 0.0f) {
+				scorePerCol[mStateCnt++] = posAaRev[static_cast<size_t>(revQStart + rq) * 32 + tRev[rt]];
+			}
+			rq--;
+			rt--;
+		} else if (curState == 2) {
+			*btPtr++ = 'I';
+			contGap = (cell & 4) != 0;
+			rq--;
+		} else if (curState == 3) {
+			*btPtr++ = 'D';
+			contGap = (cell & 8) != 0;
+			rt--;
+		} else {
+			backtrace.clear();
+			return false;
+		}
+		if (rq < 0 || rt < bandRowLo[rq] || rt >= bandRowLo[rq] + BAND) {
+			backtrace.clear();
+			return false;
+		}
+		if (!contGap) {
+			curState = bandTb[static_cast<size_t>(rq) * BAND + (rt - bandRowLo[rq])] & 3;
+		}
+	}
+	if (rq != 0 || rt != 0 || curState != 1) {
+		backtrace.clear();
+		return false;
+	}
+	// Final mandatory match at (qEnd, tEnd) <-> (rq=0, rt=0)
+	*btPtr++ = 'M';
+	if (static_cast<unsigned char>(qRevSeq[0]) == tRev[0]) {
+		aaIds++;
+	}
+	if (correlationScoreWeight > 0.0f) {
+		scorePerCol[mStateCnt++] = posAaRev[static_cast<size_t>(revQStart) * 32 + tRev[0]];
+		int correlationScore = computeCorrelationScore(scorePerCol, mStateCnt);
+		r.score1 += static_cast<float>(correlationScore) * correlationScoreWeight;
+		r.evalue = evaluer->computeEvalue(r.score1, profile->query_length);
+	}
+	backtrace.resize(static_cast<size_t>(btPtr - &backtrace[0]));
+	r.qStartPos1 = qStart;
+	r.dbStartPos1 = tStart;
+	r.qCov = qCov;
+	r.tCov = tCov;
+	r.cigar = NULL;
+	r.cigarLen = 0;
+	r.identicalAACnt = aaIds;
+	return true;
 }
 
 template <unsigned int type>
@@ -1541,6 +2029,7 @@ void SmithWaterman::ssw_init(const Sequence* q,
 	std::reverse_copy(profile->query_sequence, profile->query_sequence + q->L, profile->query_rev_sequence);
 	std::reverse_copy(profile->composition_bias, profile->composition_bias + q->L, profile->composition_bias_rev);
 
+	assert(alphabetSize <= 32);
 	if (isProfile) {
 		for (int32_t i = 0; i < alphabetSize; i++) {
             const int8_t *startToRead = profile->mat + (i * q->L);
@@ -1560,8 +2049,17 @@ void SmithWaterman::ssw_init(const Sequence* q,
 		}
 	}
 	else {
+		memset(profile->pos_aa_rev, 0x80, static_cast<size_t>(q->L) * 32);
 		for (int i = 0; i < q->L; i++) {
 			block->query_bias_arr[i] = profile->composition_bias_rev[i];
+			const int qaa = static_cast<unsigned char>(profile->query_rev_sequence[i]);
+			const int cb = profile->composition_bias_rev[i];
+			int8_t *dst = profile->pos_aa_rev + static_cast<size_t>(i) * 32;
+			for (int aa = 0; aa < alphabetSize; aa++) {
+				int sc = static_cast<int>(profile->mat[aa * alphabetSize + qaa]) + cb;
+				assert(sc >= -128 && sc <= 127);
+				dst[aa] = static_cast<int8_t>(sc);
+			}
 		}
 
 		if (m != this->subMat) {

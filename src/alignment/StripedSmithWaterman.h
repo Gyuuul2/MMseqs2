@@ -35,6 +35,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 #if !defined(__APPLE__) && !defined(__llvm__)
 #include <malloc.h>
@@ -271,8 +272,25 @@ private:
                                     int32_t score, const uint32_t gap_open, const uint32_t gap_extend,
                                     int32_t band_width, const int8_t *mat, const int32_t qry_n);
 
+    template <int BAND>
+    bool alignStartPosBacktraceBanded(
+        const unsigned char *db_sequence,
+        int32_t db_length,
+        const uint8_t gap_open,
+        const uint8_t gap_extend,
+        const uint8_t alignmentMode,
+        std::string &backtrace,
+        s_align &r,
+        EvalueComputation *evaluer,
+        const int covMode, const float covThr,
+        const float correlationScoreWeight,
+        bool revReady = false);
+
     s_profile* profile;
     s_block* block;
+    std::vector<uint8_t> bandTb;
+    std::vector<int32_t> bandRowLo;
+    std::vector<unsigned char> bandDbRev;
 
     float *tmp_composition_bias;
     int8_t * scorePerCol;
