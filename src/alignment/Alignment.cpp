@@ -334,12 +334,15 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                 bool isIdentity;
                 bool canCov;
                 const s_align *forward;
+                const std::string *backtrace;
             };
             std::vector<ChunkHit> chunkHits;
             std::vector<unsigned char> swipeSequences;
             std::vector<const unsigned char *> swipeTargets;
             std::vector<int> swipeLengths;
+            std::vector<size_t> swipeQueryIds;
             std::vector<s_align> swipeAlignments;
+            std::vector<std::string> swipeBacktraces;
             AltAliBuffers altBuf;
 
             const char* words[10];
@@ -381,7 +384,12 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                         off += static_cast<size_t>(pairLengths[k]);
                     }
                     pairAlignments.resize(pairLengths.size());
+                    swipeBacktraces.resize(pairLengths.size());
                     swipeAligner->alignForward(pairLengths.size(), swipeTargets.data(), pairLengths.data(), pairAlignments.data(), 0, pairQueryIds.data());
+                    if (swMode != Matcher::SCORE_ONLY) {
+                        swipeAligner->alignBackward(pairLengths.size(), swipeTargets.data(), pairLengths.data(), pairAlignments.data(), pairQueryIds.data(), covMode, covThr, swipeBacktraces.data());
+                    }
+                    swipeAligner->removeQueries(0);
                     continue;
                 }
 
@@ -448,7 +456,7 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                         }
                         const bool isIdentity = (queryDbKey == dbKey && (includeIdentity || sameQTDB));
                         const bool canCov = Util::canBeCovered(canCovThr, covMode, static_cast<float>(origQueryLen), static_cast<float>(tdbr->getSeqLen(dbId)));
-                        chunkHits.push_back({dbKey, dbId, diagonal, isReverse, isIdentity, canCov, NULL});
+                        chunkHits.push_back({dbKey, dbId, diagonal, isReverse, isIdentity, canCov, NULL, NULL});
                     }
 
                     if (swipeAligner != NULL) {
@@ -458,16 +466,19 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                                 if (pairAlignments.empty()) {
                                     swipeCount++;
                                 } else {
-                                    chunkHits[h].forward = &pairAlignments[pairIdx++];
+                                    chunkHits[h].forward = &pairAlignments[pairIdx];
+                                    chunkHits[h].backtrace = &swipeBacktraces[pairIdx++];
                                 }
                             }
                         }
-                        // shared lanes are faster up to about three targets per lane
+                        // shared lanes are faster up to about 100 targets
                         // SSW and SWIPE report different query ends for score 0
                         isWaiting = (passedNum + rejected == 0 && *data == '\0' && exactSMin > 0
                                      && swipeCount > 0 && swipeCount < 3 * minSwipeBatch);
-                        if (isWaiting || swipeCount >= minSwipeBatch) {
+                        // also the last hits of a long list, SSW and SWIPE break ties differently
+                        if (swipeCount >= minSwipeBatch || (swipeCount > 0 && maxBatch > 1 && exactSMin > 0)) {
                             swipeAlignments.resize(swipeCount);
+                            swipeBacktraces.resize(swipeCount);
                             swipeTargets.resize(swipeCount);
                             size_t idx = 0;
                             for (size_t h = 0; h < chunkHits.size(); h++) {
@@ -479,7 +490,8 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                                         EXIT(EXIT_FAILURE);
                                     }
                                     dbSeq.mapSequence(dbId, chunkHits[h].dbKey, tSeqData, tdbr->getSeqLen(dbId));
-                                    chunkHits[h].forward = &swipeAlignments[idx++];
+                                    chunkHits[h].forward = &swipeAlignments[idx];
+                                    chunkHits[h].backtrace = &swipeBacktraces[idx++];
                                     swipeSequences.insert(swipeSequences.end(), dbSeq.numSequence, dbSeq.numSequence + dbSeq.L);
                                     swipeLengths.push_back(dbSeq.L);
                                 }
@@ -502,6 +514,11 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                                 off += static_cast<size_t>(swipeLengths[k]);
                             }
                             swipeAligner->alignForward(swipeCount, swipeTargets.data(), swipeLengths.data(), swipeAlignments.data(), exactSMin);
+                            if (swMode != Matcher::SCORE_ONLY) {
+                                swipeQueryIds.assign(swipeCount, swipeAligner->addQuery(&qSeq, exactSMin));
+                                swipeAligner->alignBackward(swipeCount, swipeTargets.data(), swipeLengths.data(), swipeAlignments.data(), swipeQueryIds.data(), covMode, covThr, swipeBacktraces.data());
+                                swipeAligner->removeQueries(swipeQueryIds[0]);
+                            }
                         }
                     }
 
@@ -514,8 +531,9 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
                         }
 
                         const s_align *forward = (ch.forward != NULL && ch.forward->word < 2) ? ch.forward : NULL;
-                        // Fast-reject non-identity SWIPE hits below exact E-value score threshold
-                        if (forward != NULL && ch.isIdentity == false && static_cast<int>(forward->score1) < exactSMin) {
+                        // Fast-reject non-identity SWIPE hits below exact E-value score threshold or coverage threshold
+                        if (forward != NULL && ch.isIdentity == false && (static_cast<int>(forward->score1) < exactSMin
+                            || Util::hasCoverage(covThr, covMode, forward->qCov, forward->tCov) == false)) {
                             alignmentsNum++;
                             rejected++;
                             continue;
@@ -523,8 +541,9 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
 
                         // calculate Smith-Waterman alignment
                         Matcher::result_t res;
-                        if (forward != NULL && ch.isIdentity == false && swMode == Matcher::SCORE_ONLY) {
-                            res = Matcher::scoreOnlyResult(ch.dbKey, origQueryLen, tdbr->getSeqLen(ch.dbId), ch.isReverse, *forward, &evaluer);
+                        if (forward != NULL && ch.isIdentity == false && (swMode == Matcher::SCORE_ONLY || forward->qStartPos1 >= 0)) {
+                            res = Matcher::getResult(ch.dbKey, origQueryLen, tdbr->getSeqLen(ch.dbId), ch.isReverse, swMode, seqIdMode, *forward, *ch.backtrace, &evaluer);
+                            res.eval = evaluer.computeEvalue(forward->score1, origQueryLen);
                         } else {
                             char *dbSeqData = tdbr->getData(ch.dbId, thread_idx);
                             if (dbSeqData == NULL) {

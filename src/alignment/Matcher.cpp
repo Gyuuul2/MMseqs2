@@ -93,6 +93,13 @@ Matcher::result_t Matcher::getSWResult(Sequence* dbSeq, const int diagonal, bool
         }
     }
 
+    result_t result = getResult(dbSeq->getDbKey(), origQueryLen, dbSeq->L, isReverse, alignmentMode, seqIdMode, alignment, backtrace, evaluer);
+    delete [] alignment.cigar;
+    return result;
+}
+
+Matcher::result_t Matcher::getResult(DBKeyType dbKey, int origQueryLen, int dbLen, bool isReverse, unsigned int alignmentMode, unsigned int seqIdMode,
+                                     const s_align &alignment, const std::string &backtrace, EvalueComputation *evaluer) {
     // calculation of the coverage and e-value
     float qcov = 0.0;
     float dbcov = 0.0;
@@ -117,7 +124,7 @@ Matcher::result_t Matcher::getSWResult(Sequence* dbSeq, const int diagonal, bool
             // OVERWRITE alnLength with gapped value
             alnLength = backtrace.size();
         }
-        seqId = Util::computeSeqId(seqIdMode, alignment.identicalAACnt, origQueryLen, dbSeq->L, alnLength);
+        seqId = Util::computeSeqId(seqIdMode, alignment.identicalAACnt, origQueryLen, dbLen, alnLength);
     }else if( alignmentMode == Matcher::SCORE_COV){
         // "20%   30%   40%   50%   60%   70%   80%   90%   99%"
         // "0.52  1.12  1.73  2.33  2.93  3.53  4.14  4.74  5.28"
@@ -138,31 +145,11 @@ Matcher::result_t Matcher::getSWResult(Sequence* dbSeq, const int diagonal, bool
 
     result_t result;
     if(isReverse){
-        result = result_t(dbSeq->getDbKey(), bitScore, qcov, dbcov, seqId, evalue, alnLength, qStartPos, qEndPos, origQueryLen, dbEndPos, dbStartPos, dbSeq->L, backtrace);
+        result = result_t(dbKey, bitScore, qcov, dbcov, seqId, evalue, alnLength, qStartPos, qEndPos, origQueryLen, dbEndPos, dbStartPos, dbLen, backtrace);
     }else{
-        result = result_t(dbSeq->getDbKey(), bitScore, qcov, dbcov, seqId, evalue, alnLength, qStartPos, qEndPos, origQueryLen, dbStartPos, dbEndPos, dbSeq->L, backtrace);
+        result = result_t(dbKey, bitScore, qcov, dbcov, seqId, evalue, alnLength, qStartPos, qEndPos, origQueryLen, dbStartPos, dbEndPos, dbLen, backtrace);
     }
-
-
-    delete [] alignment.cigar;
     return result;
-}
-
-Matcher::result_t Matcher::scoreOnlyResult(DBKeyType dbKey, int origQueryLen, int dbLen, bool isReverse, const s_align &alignment, EvalueComputation *evaluer) {
-    const unsigned int qStartPos = alignment.qStartPos1;
-    const unsigned int dbStartPos = alignment.dbStartPos1;
-    const unsigned int qEndPos = alignment.qEndPos1;
-    const unsigned int dbEndPos = alignment.dbEndPos1;
-    const unsigned int alnLength = computeAlnLength(qStartPos, qEndPos, dbStartPos, dbEndPos);
-    const unsigned int qAlnLen = std::max(qEndPos, static_cast<unsigned int>(1));
-    const unsigned int dbAlnLen = std::max(dbEndPos, static_cast<unsigned int>(1));
-    const float seqId = estimateSeqIdByScorePerCol(alignment.score1, qAlnLen, dbAlnLen);
-    const double evalue = evaluer->computeEvalue(alignment.score1, origQueryLen);
-    const int bitScore = static_cast<int>(evaluer->computeBitScore(alignment.score1) + 0.5);
-    if (isReverse) {
-        return result_t(dbKey, bitScore, 0.0f, 0.0f, seqId, evalue, alnLength, qStartPos, qEndPos, origQueryLen, dbEndPos, dbStartPos, dbLen, "");
-    }
-    return result_t(dbKey, bitScore, 0.0f, 0.0f, seqId, evalue, alnLength, qStartPos, qEndPos, origQueryLen, dbStartPos, dbEndPos, dbLen, "");
 }
 
 

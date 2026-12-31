@@ -8,6 +8,7 @@
 #include "Parameters.h"
 #include "Debug.h"
 #include "FastSort.h"
+#include "Util.h"
 
 #include <algorithm>
 #include <cstring>
@@ -20,6 +21,9 @@
 #endif
 
 static const int SWIPE_BLOCK_ROWS = 32;
+
+// scores outside of a query or target
+static const int8_t SWIPE_FLOOR_SCORES[16] = { -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128 };
 
 struct alignas(ALIGN_INT) SwipeHePair {
     simd_int h;
@@ -34,6 +38,8 @@ struct SwipeAligner::SimdData {
     simd_int *pssm8 = NULL;
     SwipeHePair *heColumn = NULL;
     simd_int *hColPrev = NULL;
+    size_t traceCapacity = 0;
+    simd_int *trace = NULL;
 #ifndef SWIPE_USE_NEON
     void *matrixBuf = NULL;
     simd_int *scoreLo8 = NULL;
@@ -48,6 +54,7 @@ struct SwipeAligner::SimdData {
 
     ~SimdData() {
         free(queryBuf);
+        free(trace);
 #ifndef SWIPE_USE_NEON
         free(matrixBuf);
 #endif
@@ -66,8 +73,9 @@ bool SwipeAligner::isSupported() {
 }
 
 size_t SwipeAligner::minBatchSize() {
-    // Below one full 8-bit vector of targets, lane underutilization makes SWIPE slower than striped Farrar
-    return sizeof(simd_int);
+    // Below about 32 targets, lane underutilization makes SWIPE slower than striped Farrar
+    // same for all CPUs since both break ties differently
+    return 32;
 }
 
 struct LaneIdx {
@@ -120,6 +128,7 @@ struct SwipeOps<int8_t> : SwipeOpsBase<int8_t> {
     static inline simd_int set(int x) { return simdi8_set(static_cast<char>(x)); }
     static inline simd_int max(simd_int a, simd_int b) { return simdi8_max(a, b); }
     static inline simd_int gt(simd_int a, simd_int b) { return simdi8_gt(a, b); }
+    static inline simd_int eq(simd_int a, simd_int b) { return simdi8_eq(a, b); }
     static inline simd_int adds(simd_int a, simd_int b) { return simdi8_adds(a, b); }
     static inline simd_int gapSubs(simd_int a, simd_int b) { return simdi8_subs(a, b); }
     static inline simd_int addBias(simd_int s, simd_int rb) { return simdi8_adds(s, rb); }
@@ -154,6 +163,7 @@ struct SwipeOps<int16_t> : SwipeOpsBase<int16_t> {
     static inline simd_int set(int x) { return simdi16_set(static_cast<short>(x)); }
     static inline simd_int max(simd_int a, simd_int b) { return simdi16_max(a, b); }
     static inline simd_int gt(simd_int a, simd_int b) { return simdi16_gt(a, b); }
+    static inline simd_int eq(simd_int a, simd_int b) { return simdi16_eq(a, b); }
     static inline simd_int adds(simd_int a, simd_int b) { return simdi16_adds(a, b); }
     static inline simd_int gapSubs(simd_int a, simd_int b) { return simdui16_subs(a, b); }
     static inline simd_int addBias(simd_int s, simd_int rb) { return simdi16_add(s, rb); }
@@ -397,8 +407,6 @@ void SwipeAligner::alignBlockMaxK2(const std::vector<size_t> &ids, const unsigne
     T laneBest[Op::LANES];
     const int8_t *laneProfile[2][Op::LANES];
     int laneQLen[Op::LANES];
-    // scores after the end of a shorter query
-    static const int8_t floorScores[16] = { -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128 };
     for (int l = 0; l < lanes; l++) {
         laneTargetId[l] = -1;
         laneBest[l] = static_cast<T>(Op::OVERFLOW_SCORE); // idle-lane sentinel
@@ -487,7 +495,7 @@ void SwipeAligner::alignBlockMaxK2(const std::vector<size_t> &ids, const unsigne
                     for (int c = 0; c < 2; c++) {
                         const int8_t *ptrs[Op::LANES];
                         for (int l = 0; l < lanes; l++) {
-                            ptrs[l] = (i < laneQLen[l]) ? laneProfile[c][l] + i : floorScores;
+                            ptrs[l] = (i < laneQLen[l]) ? laneProfile[c][l] + i : SWIPE_FLOOR_SCORES;
                         }
                         loadLaneScores<T>(ptrs, laneScores[c] + (i - b0));
                     }
@@ -674,19 +682,197 @@ void SwipeAligner::alignForward(size_t count, const unsigned char *const *target
 #endif
         }
     }
-    if (queryIds != NULL) {
-        pairQueries.clear();
-        pairProfiles.clear();
+}
+
+// one alignment per lane, start positions stay -1 if the band is too narrow
+template <typename T>
+void SwipeAligner::alignBand(const size_t *ids, int count, int width, int columns, const unsigned char *const *targets, s_align *alignments, const size_t *queryIds, std::string *backtraces) {
+    typedef SwipeOps<T> Op;
+    // 4 bit per cell
+    const int cellsPerLane = 2 * sizeof(T);
+    const size_t traceWidth = width / cellsPerLane;
+    const size_t traceSize = columns * traceWidth + 2 * (width + 1);
+    if (traceSize > simd->traceCapacity) {
+        free(simd->trace);
+        simd->traceCapacity = traceSize;
+        simd->trace = static_cast<simd_int *>(mem_align(ALIGN_INT, traceSize * sizeof(simd_int)));
     }
+    simd_int *trace = simd->trace;
+    SwipeHePair *band = reinterpret_cast<SwipeHePair *>(trace + columns * traceWidth);
+
+    const simd_int vFloor = Op::set(Op::FLOOR);
+    const simd_int vZero = simdi_setzero();
+    const simd_int vGapO = Op::set(gapOpen);
+    const simd_int vGapE = Op::set(gapExtend);
+    const simd_int vOne = Op::set(1);
+    const simd_int vTwo = Op::set(2);
+    const simd_int vThree = Op::set(3);
+    const simd_int vFour = Op::set(4);
+    const simd_int vEight = Op::set(8);
+    for (int k = 0; k <= width; k++) {
+        band[k].h = vFloor;
+        band[k].e = vFloor;
+    }
+
+    const int8_t *ptrs[Op::LANES];
+    std::fill_n(ptrs, Op::LANES, SWIPE_FLOOR_SCORES);
+    // c columns before the end position, which is at the band center, rows after it are not needed
+    for (int c = columns - 1; c >= 0; c--) {
+        const int8_t *laneProfile[Op::LANES];
+        int laneRow[Op::LANES];
+        for (int l = 0; l < count; l++) {
+            const s_align &a = alignments[ids[l]];
+            const PairQuery &query = pairQueries[queryIds[ids[l]]];
+            const int column = a.dbEndPos1 - c;
+            laneProfile[l] = (column < 0) ? NULL : pairProfiles.data() + query.profileOffset + targets[ids[l]][column] * query.stride;
+            laneRow[l] = a.qEndPos1 - c - width / 2;
+        }
+
+        simd_int *traceColumn = trace + c * traceWidth;
+        simd_int vHBF = vFloor;
+        simd_int vF = vFloor;
+        simd_int vCodes = vZero;
+        for (int k0 = 0; k0 < width && k0 <= width / 2 + c; k0 += 16) {
+            for (int l = 0; l < count; l++) {
+                const int row = laneRow[l] + k0;
+                ptrs[l] = (laneProfile[l] != NULL && row > -16) ? laneProfile[l] + row : SWIPE_FLOOR_SCORES;
+            }
+            simd_int scores[16];
+            loadLaneScores<T>(ptrs, scores);
+            for (int k = k0; k < k0 + 16; k++) {
+                const simd_int vHd = Op::adds(band[k].h, scores[k - k0]);
+                const simd_int vEe = Op::gapSubs(band[k + 1].e, vGapE);
+                const simd_int vE = Op::max(vEe, Op::gapSubs(band[k + 1].h, vGapO));
+                const simd_int vFe = Op::gapSubs(vF, vGapE);
+                vF = Op::max(vFe, Op::gapSubs(vHBF, vGapO));
+                vHBF = Op::max(vHd, vE);
+                const simd_int vH = Op::max(vHBF, vF);
+                band[k].h = vH;
+                band[k].e = vE;
+                // 0 start, 1 match, 2 from e, 3 from f, 4 extends e, 8 extends f
+                simd_int vCode = simdi8_blend(vThree, vTwo, Op::eq(vH, vE));
+                vCode = simdi8_blend(vCode, vOne, Op::eq(vH, vHd));
+                vCode = simdi_andnot(Op::eq(vH, vFloor), vCode);
+                vCode = simdi_or(vCode, simdi_and(Op::eq(vE, vEe), vFour));
+                vCode = simdi_or(vCode, simdi_and(Op::eq(vF, vFe), vEight));
+                vCodes = simdi_or(simdi16_slli(vCodes, 4), vCode);
+                if ((k + 1) % cellsPerLane == 0) {
+                    traceColumn[k / cellsPerLane] = vCodes;
+                    vCodes = vZero;
+                }
+            }
+        }
+    }
+
+    for (int l = 0; l < count; l++) {
+        s_align &a = alignments[ids[l]];
+        if (getLaneValue<T>(&band[width / 2].h, l) - Op::FLOOR != static_cast<int>(a.score1)) {
+            continue;
+        }
+        const PairQuery &query = pairQueries[queryIds[ids[l]]];
+        const int8_t *queryLetters = pairProfiles.data() + query.profileOffset + alphabetSize * query.stride;
+        const unsigned char *target = targets[ids[l]];
+        std::string &backtrace = backtraces[ids[l]];
+        backtrace.clear();
+        int k = width / 2;
+        int gap = 0;
+        for (int c = 0; c < columns; ) {
+            const int codes = getLaneValue<T>(trace + c * traceWidth + k / cellsPerLane, l);
+            const int code = codes >> (4 * (cellsPerLane - 1 - k % cellsPerLane));
+            const int state = (gap != 0) ? gap : (code & 3);
+            if (state == 0) {
+                break;
+            }
+            if (state == 1) {
+                backtrace.push_back('M');
+                a.dbStartPos1 = a.dbEndPos1 - c;
+                a.qStartPos1 = a.qEndPos1 - c + k - width / 2;
+                a.identicalAACnt += (queryLetters[a.qStartPos1] == target[a.dbStartPos1]);
+                c++;
+            } else if (state == 2) {
+                backtrace.push_back('D');
+                gap = (code & 4) ? 2 : 0;
+                c++;
+                k++;
+            } else {
+                backtrace.push_back('I');
+                gap = (code & 8) ? 3 : 0;
+                k--;
+            }
+        }
+        std::reverse(backtrace.begin(), backtrace.end());
+    }
+}
+
+void SwipeAligner::alignBackward(size_t count, const unsigned char *const *targets, const int *targetLengths, s_align *alignments, const size_t *queryIds, int covMode, float covThr, std::string *backtraces) {
+    targetIds.clear();
+    for (size_t i = 0; i < count; i++) {
+        s_align &a = alignments[i];
+        const PairQuery &query = pairQueries[queryIds[i]];
+        if (a.word < 2 && a.score1 > 0 && static_cast<int>(a.score1) >= query.minScore) {
+            a.qCov = SmithWaterman::computeCov(0, a.qEndPos1, query.length);
+            a.tCov = SmithWaterman::computeCov(0, a.dbEndPos1, targetLengths[i]);
+            if (query.startWord < 2 && Util::hasCoverage(covThr, covMode, a.qCov, a.tCov)) {
+                targetIds.push_back(i);
+            }
+        }
+    }
+
+    for (int width = MIN_BAND_WIDTH; targetIds.empty() == false; width *= 2) {
+        const auto countColumns = [&](size_t id) {
+            return std::min(alignments[id].dbEndPos1, alignments[id].qEndPos1 + width / 2) + 1;
+        };
+        SORT_SERIAL(targetIds.begin(), targetIds.end(), [&](size_t a, size_t b) {
+            if (alignments[a].word != alignments[b].word) {
+                return alignments[a].word < alignments[b].word;
+            }
+            return countColumns(a) > countColumns(b);
+        });
+        size_t remaining = 0;
+        for (size_t start = 0, end = 0; start < targetIds.size(); start = end) {
+            const int word = alignments[targetIds[start]].word;
+            const size_t lanes = static_cast<size_t>((word == 0) ? SwipeOps<int8_t>::LANES : SwipeOps<int16_t>::LANES);
+            const int columns = countColumns(targetIds[start]);
+            end = start + 1;
+            if (static_cast<size_t>(columns) * width > MAX_TRACE_CELLS) {
+                continue;
+            }
+            while (end < targetIds.size() && end - start < lanes && alignments[targetIds[end]].word == word) {
+                end++;
+            }
+            if (word == 0) {
+                alignBand<int8_t>(&targetIds[start], end - start, width, columns, targets, alignments, queryIds, backtraces);
+            } else {
+                alignBand<int16_t>(&targetIds[start], end - start, width, columns, targets, alignments, queryIds, backtraces);
+            }
+            for (size_t i = start; i < end; i++) {
+                s_align &a = alignments[targetIds[i]];
+                if (a.qStartPos1 < 0) {
+                    targetIds[remaining++] = targetIds[i];
+                    continue;
+                }
+                a.qCov = SmithWaterman::computeCov(a.qStartPos1, a.qEndPos1, pairQueries[queryIds[targetIds[i]]].length);
+                a.tCov = SmithWaterman::computeCov(a.dbStartPos1, a.dbEndPos1, targetLengths[targetIds[i]]);
+            }
+        }
+        targetIds.resize(remaining);
+    }
+}
+
+void SwipeAligner::removeQueries(size_t firstId) {
+    pairProfiles.resize(pairQueries[firstId].profileOffset - 16);
+    pairQueries.resize(firstId);
 }
 
 size_t SwipeAligner::addQuery(const Sequence *q, int minScore) {
     isProfile = Parameters::isEqualDbtype(q->getSequenceType(), Parameters::DBTYPE_HMM_PROFILE);
     const bool pssmFitsInt8 = isProfile || calcBias(q);
     const bool gapsFitInt8 = (gapOpen <= 127 && gapExtend <= 127);
-    const size_t offset = pairProfiles.size();
-    const size_t stride = (static_cast<size_t>(q->L) + 15) / 16 * 16;
-    pairProfiles.resize(offset + alphabetSize * stride, -128);
+    // 16 floor scores before every letter, query letters after the last one
+    const size_t offset = pairProfiles.size() + 16;
+    const size_t stride = (static_cast<size_t>(q->L) + 15) / 16 * 16 + 16;
+    pairProfiles.resize(offset + (alphabetSize + 1) * stride, -128);
+    memcpy(pairProfiles.data() + offset + alphabetSize * stride, q->numSequence, q->L);
     for (int a = 0; a < alphabetSize; a++) {
         int8_t *scores = pairProfiles.data() + offset + a * stride;
         if (isProfile == false) {
