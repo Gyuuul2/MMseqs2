@@ -375,6 +375,8 @@ typedef __m512i simd_int;
 #define simdi32_shuffle(x,y) _mm512_shuffle_epi32(x,y)
 #define simdi16_shuffle(x,y) NOT_YET_IMP(x,y) //_mm512_shuffle_epi16(x,y) does not exist
 #define simdi8_shuffle(x,y) _mm512_shuffle_epi8(x,y)
+#define simdi8_unpacklo(x,y) _mm512_unpacklo_epi8(x,y)
+#define simdi8_unpackhi(x,y) _mm512_unpackhi_epi8(x,y)
 #define simdi_setzero()     _mm512_setzero_si512()
 #define simdi32_gt(x,y)     simdi32_gt_avx512(x, y)
 #define simdi16_gt(x,y)     simdi16_gt_avx512(x, y)
@@ -623,6 +625,8 @@ typedef __m256i simd_int;
 #define simdi32_shuffle(x,y) _mm256_shuffle_epi32(x,y)
 #define simdi16_shuffle(x,y) NOT_YET_IMP() //_mm256_shuffle_epi16(x,y) does not exist
 #define simdi8_shuffle(x,y)  _mm256_shuffle_epi8(x,y)
+#define simdi8_unpacklo(x,y) _mm256_unpacklo_epi8(x,y)
+#define simdi8_unpackhi(x,y) _mm256_unpackhi_epi8(x,y)
 #define simdi_setzero()     _mm256_setzero_si256()
 #define simdi8_blend(x,y,z) _mm256_blendv_epi8(x,y,z)
 #define simdi32_gt(x,y)     _mm256_cmpgt_epi32(x,y)
@@ -930,6 +934,8 @@ typedef __m128i simd_int;
 #define simdi32_shuffle(x,y) _mm_shuffle_epi32(x,y)
 #define simdi16_shuffle(x,y) _mm_shuffle_epi16(x,y)
 #define simdi8_shuffle(x,y)  _mm_shuffle_epi8(x,y)
+#define simdi8_unpacklo(x,y) _mm_unpacklo_epi8(x,y)
+#define simdi8_unpackhi(x,y) _mm_unpackhi_epi8(x,y)
 #define simdi_setzero()     _mm_setzero_si128()
 #define simdi8_blend(x,y,z) _mm_blendv_epi8(x,y,z)
 #define simdi32_gt(x,y)     _mm_cmpgt_epi32(x,y)
