@@ -109,6 +109,22 @@ public:
         return str;
     };
 
+    static std::string formatBytes(size_t bytes) {
+        if (bytes < 1024) {
+            return SSTR(bytes) + "B";
+        }
+        const char units[] = "KMGTPE";
+        double value = bytes / 1024.0;
+        size_t unit = 0;
+        // %.1f prints 1023.95 and up as 1024.0
+        for (; value >= 1023.95 && unit + 1 < sizeof(units) - 1; unit++) {
+            value /= 1024;
+        }
+        char buffer[32];
+        snprintf(buffer, sizeof(buffer), "%.1f%c", value, units[unit]);
+        return buffer;
+    }
+
     static const uint64_t INVALID_SIZE = UINT32_MAX;
 private:
     static uint64_t highestOneBitPosition(uint64_t number) {

@@ -274,6 +274,37 @@ void FileUtil::preadAll(int fd, const char *fileName, char *data, size_t size, s
     }
 }
 
+size_t FileUtil::tryPwriteAll(int fd, const char *data, size_t size, size_t offset, int &writeError) {
+    for (size_t done = 0; done < size;) {
+        ssize_t count = pwrite(fd, data + done, size - done, offset + done);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            writeError = (count < 0) ? errno : EIO;
+            return done;
+        }
+        done += count;
+    }
+    writeError = 0;
+    return size;
+}
+
+void FileUtil::pwriteAll(int fd, const char *fileName, const char *data, size_t size, size_t offset) {
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    int writeError;
+    for (size_t done = tryPwriteAll(fd, data, size, offset, writeError); done < size;) {
+        if (writeError != EAGAIN || waitBeforeRetry(fileName, strerror(writeError), failedSince, attempts) == false) {
+            Debug(Debug::ERROR) << "Cannot write " << fileName << " at offset " << offset + done << ": " << strerror(writeError) << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+        size_t count = tryPwriteAll(fd, data + done, size - done, offset + done, writeError);
+        attempts = (count > 0) ? 0 : attempts;
+        done += count;
+    }
+}
+
 void FileUtil::writeFile(const std::string &pathToFile, const unsigned char *data, size_t len) {
     int fd = open(pathToFile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR | S_IXUSR);
     if (fd == -1) {

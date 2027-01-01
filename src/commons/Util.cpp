@@ -602,6 +602,19 @@ bool Util::canBeCovered(const float covThr, const int covMode, float queryLength
     }
 }
 
+float Util::computeMinOverlap(float covThr, int covMode, float queryLength, float targetLength) {
+    switch (covMode) {
+        case Parameters::COV_MODE_BIDIRECTIONAL:
+            return covThr * std::max(queryLength, targetLength);
+        case Parameters::COV_MODE_QUERY:
+            return covThr * queryLength;
+        case Parameters::COV_MODE_TARGET:
+            return covThr * targetLength;
+        default:
+            return 0.0f;
+    }
+}
+
 bool Util::hasCoverage(float covThr, int covMode, float queryCov, float targetCov){
     switch (covMode) {
         case Parameters::COV_MODE_BIDIRECTIONAL:

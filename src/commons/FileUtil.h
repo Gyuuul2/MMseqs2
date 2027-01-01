@@ -51,8 +51,10 @@ public:
         return error == EIO || error == ESTALE || error == ESHUTDOWN || error == ENOTCONN || error == ETIMEDOUT;
     }
     static size_t tryPreadAll(int fd, char *data, size_t size, size_t offset, int &readError);
+    static size_t tryPwriteAll(int fd, const char *data, size_t size, size_t offset, int &writeError);
     static bool waitBeforePreadRetry(int fd, const char *fileName, int readError, const char *reason, time_t &failedSince, unsigned int &attempts);
     static void preadAll(int fd, const char *fileName, char *data, size_t size, size_t offset);
+    static void pwriteAll(int fd, const char *fileName, const char *data, size_t size, size_t offset);
 
     static std::string dirName(const std::string &file);
 

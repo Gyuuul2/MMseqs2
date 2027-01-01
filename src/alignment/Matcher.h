@@ -262,5 +262,7 @@ private:
 
 std::string getCovSeqidQscPercMinDiag();
 std::string getCovSeqidQscPercMinDiagTargetCov();
+std::string getNuclCovSeqidQscPercMinDiag();
+std::string getNuclCovSeqidQscPercMinDiagTargetCov();
 
 #endif

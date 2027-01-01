@@ -408,6 +408,8 @@ public:
 
     static bool hasCoverage(float covThr, int covMode, float queryCov, float targetCov);
 
+    static float computeMinOverlap(float covThr, int covMode, float queryLength, float targetLength);
+
     static int swapCoverageMode(int covMode);
 
     static float computeSeqId(int seqIdMode, int aaIds, int qLen, int tLen, int alnLen);

@@ -301,6 +301,12 @@ public:
     static const int SEQUENCE_SPLIT_MODE_SOFT = 1;
     static const int SEQUENCE_SPLIT_MODE_GPU = 2;
 
+    static constexpr float CLUST_LINEAR_DIAG_BAND_COV_SCALE = 0.9f; // align2clust --diagonal-mode 1 diagonal band
+
+    // diagonal mode
+    static const int DIAGONAL_MODE_KMER = 0;
+    static const int DIAGONAL_MODE_UNGAPPED = 1;
+
     // rescorediagonal
     static const int RESCORE_MODE_HAMMING = 0;
     static const int RESCORE_MODE_SUBSTITUTION = 1;
@@ -600,6 +606,7 @@ public:
     float countTableScale;
     bool includeAdjacency;
     int adjIteration;
+    int diagonalMode;
     bool clustHash;
     int linclustVersion;
     int clusterVersion;
@@ -968,6 +975,7 @@ public:
     PARAMETER(PARAM_NUM_COUNTS)
     PARAMETER(PARAM_INCLUDE_ADJACENCY)
     PARAMETER(PARAM_NUM_ADJACENCY)
+    PARAMETER(PARAM_DIAGONAL_MODE)
     PARAMETER(PARAM_USE_PARALLELISM)
     PARAMETER(PARAM_NEED_WRITEBUFFER)
     PARAMETER(PARAM_CLUST_HASH)
