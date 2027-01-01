@@ -11,6 +11,8 @@
 
 #include <cassert>
 
+extern void setLinclustDefaultDiagonalMode(Parameters &par);
+
 void setWorkflowDefaults(Parameters *p) {
     p->spacedKmer = true;
     p->covThr = 0.8;
@@ -91,10 +93,14 @@ void setClusterAutomagicParameters(Parameters& par) {
     if (par.PARAM_INCLUDE_COUNTTABLE.wasSet == false) {
         if (nonsymetric) {
             par.includeCountTable = false;
+            par.countTableIteration = 0;
         } else {
             par.includeCountTable = true;
         }
         par.PARAM_INCLUDE_COUNTTABLE.wasSet = true;
+    }
+    if (par.PARAM_INCLUDE_ADJACENCY.wasSet == false && par.PARAM_NUM_ADJACENCY.wasSet == false) {
+        par.adjIteration = nonsymetric ? 4 : 1;
     }
     if (nonsymetric && par.clusteringMode != Parameters::GREEDY && par.clusteringMode != Parameters::GREEDY_MEM) {
         Debug(Debug::WARNING) << "Combining cluster mode " << par.clusteringMode
@@ -103,7 +109,7 @@ void setClusterAutomagicParameters(Parameters& par) {
     }
     if (par.singleStepClustering == false && par.clusteringMode == Parameters::CONNECTED_COMPONENT) {
         Debug(Debug::WARNING) << "Connected component clustering produces less clusters in a single step clustering.\n"
-                              << "Please use --single-step-clustering";
+                              << "Please use --single-step-clustering\n";
     }
     if (par.PARAM_CLUSTER_STEPS.wasSet == false) {
         par.clusterSteps = setAutomaticIterations(par.sensitivity);
@@ -136,6 +142,7 @@ int clusteringworkflow(int argc, const char **argv, const Command& command) {
         Debug(Debug::ERROR) << "Cannot use ungapped alignment mode with profile databases\n";
         EXIT(EXIT_FAILURE);
     }
+    const bool countTableWasSet = par.PARAM_INCLUDE_COUNTTABLE.wasSet;
     setClusterAutomagicParameters(par);
 
     // --switch-consensus-rep reuses the representative-to-member alignments produced by
@@ -148,7 +155,9 @@ int clusteringworkflow(int argc, const char **argv, const Command& command) {
     }
     if (par.switchConsensusRep) {
         par.includeAlignFiles = true;
+        par.PARAM_INCLUDE_ALIGN_FILES.wasSet = true;
         par.addBacktrace = true;
+        par.PARAM_ADD_BACKTRACE.wasSet = true;
     }
 
     std::string tmpDir = par.db3;
@@ -183,10 +192,9 @@ int clusteringworkflow(int argc, const char **argv, const Command& command) {
         cmd.addVariable("EXTRACT_FRAMES_PAR", par.createParameterString(par.extractframes).c_str());
         int oldKmer = par.kmerSize;
         par.kmerSize = 0;
-        if (par.PARAM_LINCLUST_VERSION.wasSet == false) {
-            par.linclustVersion = Parameters::LINCLUST_VERSION1;
-        }
-        cmd.addVariable("LINCLUST_PAR", par.createParameterString(par.linclustworkflow).c_str());
+        par.PARAM_MIN_SEQ_ID.wasSet = true;
+        par.PARAM_INCLUDE_COUNTTABLE.wasSet = countTableWasSet;
+        cmd.addVariable("LINCLUST_PAR", par.createParameterString(par.linclustworkflow, true).c_str());
         par.kmerSize = oldKmer;
         if (par.PARAM_MAX_SEQS.wasSet == false) {
             par.maxResListLen = 300;
@@ -219,6 +227,7 @@ int clusteringworkflow(int argc, const char **argv, const Command& command) {
             par.kmerSize = Parameters::CLUST_LINEAR_DEFAULT_K;
             int maskMode = par.maskMode;
             par.maskMode = 0;
+            setLinclustDefaultDiagonalMode(par);
             cmd.addVariable("LINCLUST_PAR", par.createParameterString(par.linclustworkflow).c_str());
             par.alphabetSize = alphabetSize;
             par.kmerSize = kmerSize;
@@ -281,9 +290,13 @@ int clusteringworkflow(int argc, const char **argv, const Command& command) {
             // so the switch happens only once on the final cascaded clustering
             bool prevSwitch = par.switchConsensusRep;
             par.switchConsensusRep = false;
-            cmd.addVariable("LINCLUST_PAR", par.createParameterString(par.linclustworkflow).c_str());
+            // let linclust pick its own defaults
+            par.PARAM_MIN_SEQ_ID.wasSet = true;
+            par.PARAM_INCLUDE_COUNTTABLE.wasSet = countTableWasSet;
+            cmd.addVariable("LINCLUST_PAR", par.createParameterString(par.linclustworkflow, true).c_str());
             par.switchConsensusRep = prevSwitch;
             cmd.addVariable("PREFILTER_PAR", par.createParameterString(par.prefilter).c_str());
+            par.diagonalMode = Parameters::DIAGONAL_MODE_KMER;
             cmd.addVariable("ALIGN2CLUST_PAR", par.createParameterString(par.align2clust).c_str());
             cmd.addVariable("SWITCH_CONSENSUS_REP", par.switchConsensusRep ? "TRUE" : NULL);
             cmd.addVariable("KEEP_SWITCH_ALN", (par.switchConsensusRep && writeAlnFiles) ? "TRUE" : NULL);

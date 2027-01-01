@@ -16,7 +16,41 @@ void setLinclustWorkflowDefaults(Parameters *p) {
     p->evalThr = 0.001;
     p->seqIdThr = 0.9;
     p->alignmentMode = Parameters::ALIGNMENT_MODE_SCORE_COV_SEQID; // set alignmentmode 3 as a default in linclust2
-    p->clustHash = false;
+    p->clustHash = true;
+}
+
+void setLinclust2AutomagicParameters(Parameters &par, bool isNucleotide) {
+    const bool nonSymetric = (par.covMode == Parameters::COV_MODE_TARGET || par.covMode == Parameters::COV_MODE_QUERY);
+    if (par.PARAM_KMER_PER_SEQ_SCALE.wasSet == false) {
+        par.kmersPerSequenceScale.values.nucleotide(nonSymetric ? 0.1f : 0.0f);
+    }
+    if (par.PARAM_INCLUDE_ADJACENCY.wasSet == false && par.PARAM_NUM_ADJACENCY.wasSet == false) {
+        if (nonSymetric && isNucleotide) {
+            par.adjIteration = 2;
+        } else if (nonSymetric) {
+            par.adjIteration = (par.seqIdThr < 0.5f) ? 6 : 4;
+        } else if (isNucleotide) {
+            par.includeAdjacency = false;
+            par.adjIteration = 0;
+        } else {
+            par.adjIteration = (par.seqIdThr <= 0.5f) ? 2 : 1;
+        }
+    }
+    if (par.seqIdThr >= 0.7f && par.PARAM_LINCLUST_ITERATIONS.wasSet == false) {
+        par.linclustIterations = 1;
+    }
+    if (isNucleotide && par.linclustIterations > 1) {
+        if (par.PARAM_LINCLUST_ITERATIONS.wasSet) {
+            Debug(Debug::WARNING) << "--linclust-iterations " << par.linclustIterations << " cannot be combined with nucleotide databases\n";
+            Debug(Debug::WARNING) << "We recompute with --linclust-iterations 1\n";
+        }
+        par.linclustIterations = 1;
+    }
+    if (par.clusteringMode != Parameters::SET_COVER && par.clusteringMode != Parameters::GREEDY && par.clusteringMode != Parameters::GREEDY_MEM) {
+        Debug(Debug::ERROR) << "--cluster-mode " << par.clusteringMode << " is not supported by --linclust-version 2. Use --linclust-version 1 or --cluster-mode "
+                            << Parameters::SET_COVER << ", " << Parameters::GREEDY << " or " << Parameters::GREEDY_MEM << "\n";
+        EXIT(EXIT_FAILURE);
+    }
 }
 
 void setLinclust2SecondIterationParameters(Parameters &par) {
@@ -27,6 +61,23 @@ void setLinclust2SecondIterationParameters(Parameters &par) {
     }
     if (par.seqIdThr <= 0.5f && par.PARAM_SEED_MEMBER_PER_REP.wasSet == false) {
         par.seedMembersPerRep = (par.seqIdThr < 0.5f) ? 4 : 3;
+    }
+}
+
+void setLinclustClusthashParameters(Parameters &par, bool isLinclust2) {
+    par.seqIdThr = isLinclust2 ? std::max(0.9f, (1.0f + par.seqIdThr) / 2.0f) : std::max(0.9f, par.seqIdThr);
+    par.alphabetSize = MultiParam<NuclAA<int>>(NuclAA<int>(Parameters::CLUST_HASH_DEFAULT_ALPH_SIZE, 5));
+}
+
+void setLinclustDefaultClusterMode(Parameters &par) {
+    const bool nonSymetric = (par.covMode == Parameters::COV_MODE_TARGET || par.covMode == Parameters::COV_MODE_QUERY);
+    par.clusteringMode = nonSymetric ? Parameters::GREEDY_MEM : Parameters::SET_COVER;
+}
+
+// weights and extendable matches need the k-mer diagonal
+void setLinclustDefaultDiagonalMode(Parameters &par) {
+    if (par.PARAM_DIAGONAL_MODE.wasSet == false && par.PARAM_WEIGHT_FILE.wasSet == false && par.includeOnlyExtendable == false) {
+        par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
     }
 }
 
@@ -42,7 +93,13 @@ int linclust(int argc, const char **argv, const Command& command) {
     par.overrideParameterDescription(par.PARAM_S, "Sensitivity will be automatically determined but can be adjusted", NULL, par.PARAM_S.category | MMseqsParameter::COMMAND_EXPERT);
     par.PARAM_INCLUDE_ONLY_EXTENDABLE.addCategory(MMseqsParameter::COMMAND_EXPERT);
 
-    par.parseParameters(argc, argv, command, true, 0, 0);
+    par.parseParameters(argc, argv, command, false, 0, 0);
+    const int dbType = FileUtil::parseDbType(par.db1.c_str());
+    const bool isNucleotide = Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES);
+    const bool isLinclust2 = par.linclustVersion == Parameters::LINCLUST_VERSION2;
+    if (isNucleotide == false && isLinclust2) {
+        setLinclustDefaultDiagonalMode(par);
+    }
     std::string tmpDir = par.db3;
     std::string hash = SSTR(par.hashParameter(command.databases, par.filenames, par.linclustworkflow));
     if (par.reuseLatest) {
@@ -52,12 +109,8 @@ int linclust(int argc, const char **argv, const Command& command) {
     par.filenames.pop_back();
     par.filenames.push_back(tmpDir);
 
-    const int dbType = FileUtil::parseDbType(par.db1.c_str());
-    if (Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_NUCLEOTIDES) && par.linclustVersion == Parameters::LINCLUST_VERSION2) {
-        if (par.PARAM_LINCLUST_VERSION.wasSet) {
-            Debug(Debug::WARNING) << "--linclust-version 2 does not support nucleotide databases; using --linclust-version 1.\n";
-        }
-        par.linclustVersion = Parameters::LINCLUST_VERSION1;
+    if (par.PARAM_CLUST_HASH.wasSet == false) {
+        par.clustHash = isLinclust2;
     }
 
     CommandCaller cmd;
@@ -72,8 +125,8 @@ int linclust(int argc, const char **argv, const Command& command) {
     // Optionally switch to profile-consensus representatives after clustering.
     // This reuses the representative-to-member alignments, so force their creation.
     const bool writeAlnFiles = par.PARAM_INCLUDE_ALIGN_FILES.wasSet;
-    if (par.switchConsensusRep && par.linclustVersion != Parameters::LINCLUST_VERSION2) {
-        Debug(Debug::WARNING) << "--switch-consensus-rep requires --linclust-version 2; ignoring.\n";
+    if (par.switchConsensusRep && (isLinclust2 == false || isNucleotide)) {
+        Debug(Debug::WARNING) << "--switch-consensus-rep requires --linclust-version 2 on amino acid databases; ignoring.\n";
         par.switchConsensusRep = false;
     }
     if (par.switchConsensusRep) {
@@ -108,11 +161,7 @@ int linclust(int argc, const char **argv, const Command& command) {
 
     const bool nonSymetric = (par.covMode == Parameters::COV_MODE_TARGET || par.covMode == Parameters::COV_MODE_QUERY);
     if (clusterModeSet == false){
-        if (nonSymetric) {
-            par.clusteringMode = Parameters::GREEDY_MEM;
-        } else {
-            par.clusteringMode = Parameters::SET_COVER;
-        }
+        setLinclustDefaultClusterMode(par);
         std::string cluMode = (par.clusteringMode==Parameters::GREEDY_MEM) ? "GREEDY MEM" : "SET COVER";
         Debug(Debug::INFO) << "Set cluster mode " << cluMode << ".\n";
     }
@@ -123,7 +172,12 @@ int linclust(int argc, const char **argv, const Command& command) {
             par.countTableIteration = 0;
         } else {
             par.includeCountTable = true;
+            par.countTableIteration = (isLinclust2 && par.seqIdThr <= 0.5f) ? 3 : 2;
         }
+    }
+
+    if (isLinclust2) {
+        setLinclust2AutomagicParameters(par, isNucleotide);
     }
 
     if (kmerSizeWasSet == false) {
@@ -132,6 +186,7 @@ int linclust(int argc, const char **argv, const Command& command) {
     if (alphabetSizeWasSet == false) {
         par.alphabetSize = MultiParam<NuclAA<int>>(NuclAA<int>(Parameters::CLUST_LINEAR_DEFAULT_ALPH_SIZE, 5));
     }
+    par.printParameters(command.cmd, argc, argv, *command.params);
 
     const bool isUngappedMode = par.alignmentMode == Parameters::ALIGNMENT_MODE_UNGAPPED;
     if (isUngappedMode && Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_HMM_PROFILE)) {
@@ -140,6 +195,12 @@ int linclust(int argc, const char **argv, const Command& command) {
         EXIT(EXIT_FAILURE);
     }
     
+    if (isLinclust2 && Parameters::isEqualDbtype(dbType, Parameters::DBTYPE_AMINO_ACIDS) == false && isNucleotide == false) {
+        Debug(Debug::ERROR) << "Linclust version 2 clusters amino acid and nucleotide databases only. "
+                            << "Use --linclust-version 1 for profile input.\n";
+        EXIT(EXIT_FAILURE);
+    }
+
     if (par.linclustVersion == 1) {
         cmd.addVariable("ALIGN_MODULE", isUngappedMode ? "rescorediagonal" : "align");
         // filter by diagonal in case of AA (do not filter for nucl, profiles, ...)
@@ -183,7 +244,6 @@ int linclust(int argc, const char **argv, const Command& command) {
         cmd.addVariable("MERGECLU_PAR", par.createParameterString(par.threadsandcompression).c_str());
 
     } else if (par.linclustVersion == 2) {
-        par.alphabetSize = alphabetSize;
         par.kmerSize = kmerSize;
         bool prevspacedKmer = par.spacedKmer;
         bool prevmaskMode = par.maskMode;
@@ -209,8 +269,7 @@ int linclust(int argc, const char **argv, const Command& command) {
     }
     float prevSeqId = par.seqIdThr;
     // # 0. clust hash
-    par.seqIdThr = std::max(0.9f, par.seqIdThr);
-    par.alphabetSize = MultiParam<NuclAA<int>>(NuclAA<int>(Parameters::CLUST_HASH_DEFAULT_ALPH_SIZE, 5));
+    setLinclustClusthashParameters(par, isLinclust2);
     cmd.addVariable("CLUSTHASH", par.clustHash ? "TRUE" : NULL);
     cmd.addVariable("CLUSTHASH_PAR", par.createParameterString(par.clusthash).c_str());
     cmd.addVariable("CLUSTHASHFAST_PAR", par.createParameterString(par.clusthashfast).c_str());
