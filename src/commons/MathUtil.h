@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <climits>
 #include <cfloat>
+#include <cstdint>
 #include <vector>
 #include <limits>
 
@@ -268,6 +269,9 @@ public:
         return (d1 * d1 + d2 * d2 + d3 * d3);
     }
 
+    static inline unsigned int getBitWidth(uint64_t value) {
+        return (value == 0) ? 0 : 64 - __builtin_clzll(value);
+    }
 };
 
 #endif

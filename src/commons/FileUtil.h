@@ -37,10 +37,12 @@ public:
     static void munmapData(void * ptr, size_t dataSize);
 
     static void writeFile(const std::string &pathToFile, const unsigned char *sh, size_t len);
+    static void publishFile(const std::string &file, const std::string &content);
 
     static void sleepInWait(unsigned int waits);
     static bool hasFailedTooLong(time_t &failedSince, unsigned int &attempts, time_t maxSeconds = 300);
     static void waitBeforeReadRetry(const char *action, const std::string &file, int error, time_t &failedSince, unsigned int &attempts);
+    static void waitBeforeWriteRetry(const std::string &file, int error, time_t &failedSince, unsigned int &attempts);
     static int openFd(const std::string &file, int flags);
     static int openListedFd(const std::string &file, int flags);
     static int openSharedFd(const std::string &file, int flags, size_t *size = NULL);
@@ -55,6 +57,7 @@ public:
     static bool waitBeforePreadRetry(int fd, const char *fileName, int readError, const char *reason, time_t &failedSince, unsigned int &attempts);
     static void preadAll(int fd, const char *fileName, char *data, size_t size, size_t offset);
     static void pwriteAll(int fd, const char *fileName, const char *data, size_t size, size_t offset);
+    static void pwriteSynced(int &fd, const std::string &file, int flags, const char *data, size_t size, size_t offset);
 
     static std::string dirName(const std::string &file);
 

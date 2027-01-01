@@ -14,6 +14,8 @@ StorageType getStorageType(int fd);
 class BatchReader {
 public:
     static const size_t MAX_READ_REQUEST_SIZE = 16 * 1024 * 1024;
+    // 64 requests if unaligned
+    static const size_t MAX_INFLIGHT_READ_SIZE = 63 * MAX_READ_REQUEST_SIZE;
 
     struct ReadRequest {
         int fd;

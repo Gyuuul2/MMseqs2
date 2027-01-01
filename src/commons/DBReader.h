@@ -420,6 +420,8 @@ public:
     void sortIndex(float *weights);
     bool isSortedByOffset();
 
+    void setSortedByOffset(bool sorted) { sortedByOffset = sorted; }
+
     bool hasPlainEntries() const { return compression == UNCOMPRESSED && padded == 0; }
 
     void unmapData();

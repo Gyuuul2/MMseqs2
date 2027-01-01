@@ -192,3 +192,4 @@ void BatchReader::readWithPread() {
 }
 
 const size_t BatchReader::MAX_READ_REQUEST_SIZE;
+const size_t BatchReader::MAX_INFLIGHT_READ_SIZE;

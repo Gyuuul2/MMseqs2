@@ -1794,6 +1794,10 @@ void doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> 
     AlignmentScoring scoring(par, seqDbr->getAminoAcidDBSize(), seqDbr->getDbtype());
     Debug(Debug::INFO) << "Score per column threshold for filtering: " << scoring.scorePerColThreshold << "\n";
     const bool reversePrefilterResult = Parameters::isEqualDbtype(alnDbr.getDbtype(), Parameters::DBTYPE_PREFILTER_REV_RES);
+    const bool isKeyOnly = Parameters::isEqualDbtype(alnDbr.getDbtype(), Parameters::DBTYPE_CLUSTER_RES);
+    if (isKeyOnly) {
+        par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
+    }
 
     ClusterAssignment *assignedCluster = new(std::nothrow) ClusterAssignment[dbSize];
     Util::checkAllocation(assignedCluster, "Can not allocate assignedCluster memory in Align2Clust");
@@ -2201,7 +2205,7 @@ void doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> 
                 size_t alignmentId = plan.isSeqWindowed ? prefIds[i % plan.prefIndexReps] : (plan.isPrefIndexWindowed ? i : alnIds[queryId]);
                 char *alignmentData = alnDbr.getData(alignmentId, threadIdx);
                 while (*alignmentData != '\0') {
-                    hit_t hit = QueryMatcher::parsePrefilterHit(alignmentData);
+                    hit_t hit = isKeyOnly ? hit_t{ Util::fast_atoi<DBKeyType>(alignmentData), 0, 0 } : QueryMatcher::parsePrefilterHit(alignmentData);
                     size_t targetId = getId(keyBits, seqDbr, hit.seqId);
                     // markSequences did not load the other targets
                     if (plan.isMemberWindowed ? (targetId == queryId || (loadAssignedCluster(assignedCluster, targetId) == DB_LOCAL_ID_INVALID && canCoverMembers(par, memberLengthRanges, queryLength, targetId)))

@@ -136,6 +136,13 @@ void FileUtil::waitBeforeReadRetry(const char *action, const std::string &file, 
     }
 }
 
+void FileUtil::waitBeforeWriteRetry(const std::string &file, int error, time_t &failedSince, unsigned int &attempts) {
+    if ((error == EAGAIN || FileUtil::isTransientError(error)) == false || waitBeforeRetry(file.c_str(), strerror(error), failedSince, attempts) == false) {
+        Debug(Debug::ERROR) << "Cannot write " << file << ": " << strerror(error) << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+}
+
 static bool isListed(const std::string &file) {
     if (FileUtil::needsDirectoryRefresh(file) == false) {
         return false;
@@ -290,6 +297,27 @@ size_t FileUtil::tryPwriteAll(int fd, const char *data, size_t size, size_t offs
     return size;
 }
 
+void FileUtil::pwriteSynced(int &fd, const std::string &file, int flags, const char *data, size_t size, size_t offset) {
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    for (;;) {
+        if (fd < 0) {
+            fd = openSharedFd(file, flags);
+        }
+        int error;
+        tryPwriteAll(fd, data, size, offset, error);
+        if (error == 0) {
+            error = (fsync(fd) != 0) ? errno : 0;
+        }
+        if (error == 0) {
+            return;
+        }
+        close(fd);
+        fd = -1;
+        waitBeforeWriteRetry(file, error, failedSince, attempts);
+    }
+}
+
 void FileUtil::pwriteAll(int fd, const char *fileName, const char *data, size_t size, size_t offset) {
     time_t failedSince = 0;
     unsigned int attempts = 0;
@@ -321,6 +349,20 @@ void FileUtil::writeFile(const std::string &pathToFile, const unsigned char *dat
     if (close(fd) != 0) {
         Debug(Debug::ERROR) << "Error closing file " << pathToFile << "!\n";
         EXIT(EXIT_FAILURE);
+    }
+}
+
+void FileUtil::publishFile(const std::string &file, const std::string &content) {
+    std::string tmpFile = file + ".tmp";
+    time_t failedSince = 0;
+    unsigned int attempts = 0;
+    for (;;) {
+        int fd = -1;
+        pwriteSynced(fd, tmpFile, O_WRONLY | O_CREAT | O_TRUNC, content.data(), content.size(), 0);
+        if (close(fd) == 0 && rename(tmpFile.c_str(), file.c_str()) == 0) {
+            return;
+        }
+        waitBeforeWriteRetry(file, errno, failedSince, attempts);
     }
 }
 

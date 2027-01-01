@@ -46,7 +46,7 @@ if [ "$LINCLUST_MODULE" = "linclust2" ]; then
     fi
 
     # 1. k-mer matching
-    if notExists "${TMP_PATH}/pref.dbtype"; then
+    if notExists "${TMP_PATH}/pref.dbtype" && notExists "${TMP_PATH}/clu.dbtype"; then
         # shellcheck disable=SC2086
         $RUNNER "$MMSEQS" kmermatcher "$INPUT" "${TMP_PATH}/pref" ${KMERMATCHER_PAR} \
             || fail "kmermatcher died"
@@ -58,6 +58,10 @@ if [ "$LINCLUST_MODULE" = "linclust2" ]; then
         # shellcheck disable=SC2086
         $RUNNER "$MMSEQS" align2clust "$INPUT" "$RESULTDB" "${TMP_PATH}/clu" ${ALIGN2CLUST_PAR} \
             || fail "align2clust died"
+    fi
+    if [ -n "$REMOVE_TMP" ]; then
+        # shellcheck disable=SC2086
+        "$MMSEQS" rmdb "${TMP_PATH}/pref" ${VERBOSITY}
     fi
 
     # 2a. Merge clusthash pre-clusters with alignment clusters
@@ -254,7 +258,7 @@ fi
 if [ -n "$REMOVE_TMP" ]; then
     if [ "$LINCLUST_MODULE" = "linclust2" ]; then
         # shellcheck disable=SC2086
-        "$MMSEQS" rmdb "${TMP_PATH}/pref" "${TMP_PATH}/clu" "${TMP_PATH}/input_rep" "${TMP_PATH}/input_rep_h" \
+        "$MMSEQS" rmdb "${TMP_PATH}/clu" "${TMP_PATH}/input_rep" "${TMP_PATH}/input_rep_h" \
             "${TMP_PATH}/pref_rep" "${TMP_PATH}/clu_rep" ${VERBOSITY}
         # align intermediates (only present with --include-align-files)
         if [ -f "${TMP_PATH}/clu_aln.dbtype" ]; then

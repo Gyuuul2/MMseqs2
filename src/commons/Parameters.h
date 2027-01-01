@@ -301,6 +301,7 @@ public:
     static const int SEQUENCE_SPLIT_MODE_SOFT = 1;
     static const int SEQUENCE_SPLIT_MODE_GPU = 2;
 
+    static constexpr float CLUST_LINEAR_DIAG_COV_SCALE = 0.95f;
     static constexpr float CLUST_LINEAR_DIAG_BAND_COV_SCALE = 0.9f; // align2clust --diagonal-mode 1 diagonal band
 
     // diagonal mode
@@ -607,6 +608,9 @@ public:
     bool includeAdjacency;
     int adjIteration;
     int diagonalMode;
+    bool kmerPosFilter;
+    int kmerScoreMode;
+    int seedMembersPerRep;
     bool clustHash;
     int linclustVersion;
     int clusterVersion;
@@ -976,8 +980,11 @@ public:
     PARAMETER(PARAM_INCLUDE_ADJACENCY)
     PARAMETER(PARAM_NUM_ADJACENCY)
     PARAMETER(PARAM_DIAGONAL_MODE)
+    PARAMETER(PARAM_KMER_POS_FILTER)
     PARAMETER(PARAM_USE_PARALLELISM)
     PARAMETER(PARAM_NEED_WRITEBUFFER)
+    PARAMETER(PARAM_KMER_SCORE_MODE)
+    PARAMETER(PARAM_SEED_MEMBER_PER_REP)
     PARAMETER(PARAM_CLUST_HASH)
     PARAMETER(PARAM_LINCLUST_VERSION)
     PARAMETER(PARAM_CLUSTER_VERSION)
