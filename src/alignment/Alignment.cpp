@@ -264,17 +264,10 @@ void Alignment::run(const std::string &outDB, const std::string &outDBIndex, con
     }
 
     EvalueComputation evaluer(tdbr->getAminoAcidDBSize(), this->m, gapOpen, gapExtend);
-    const bool isQueryAA = Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS);
-    const bool isQueryProfile = Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_HMM_PROFILE);
     const size_t minSwipeBatch = SwipeAligner::minBatchSize();
-    const bool isSwipeEnabled = (SwipeAligner::isSupported()
+    const bool isSwipeEnabled = (SwipeAligner::isSupported(m, gapOpen, gapExtend, querySeqType, targetSeqType)
                                  && wrappedScoring == false && correlationScoreWeight == 0.0f
-                                 && gapOpen >= gapExtend
-                                 && gapOpen <= INT8_MAX && gapExtend <= INT8_MAX
-                                 && m->alphabetSize <= SwipeAligner::MAX_LETTERS
-                                 && maxAccept >= minSwipeBatch && maxReject >= minSwipeBatch
-                                 && (isQueryAA || isQueryProfile)
-                                 && Parameters::isEqualDbtype(targetSeqType, Parameters::DBTYPE_AMINO_ACIDS));
+                                 && maxAccept >= minSwipeBatch && maxReject >= minSwipeBatch);
 
     size_t totalMemory = Util::getTotalSystemMemory();
     size_t flushSize = 1000000;

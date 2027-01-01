@@ -61,7 +61,15 @@ struct SwipeAligner::SimdData {
     }
 };
 
-bool SwipeAligner::isSupported() {
+bool SwipeAligner::isSupported(const BaseMatrix *subMat, int gapOpen, int gapExtend, int querySeqType, int targetSeqType) {
+    if (gapOpen < gapExtend || gapOpen > INT8_MAX || gapExtend > INT8_MAX || subMat->alphabetSize > MAX_LETTERS) {
+        return false;
+    }
+    if (Parameters::isEqualDbtype(targetSeqType, Parameters::DBTYPE_AMINO_ACIDS) == false
+        || (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS) == false
+            && Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_HMM_PROFILE) == false)) {
+        return false;
+    }
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
     return false;
 #elif defined(SIMDE_X86_SSE2_NATIVE) && !defined(SIMDE_X86_SSE4_1_NATIVE)

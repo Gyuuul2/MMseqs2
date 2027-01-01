@@ -19,7 +19,7 @@ public:
     SwipeAligner(BaseMatrix *subMat, bool aaBiasCorrection, float aaBiasCorrectionScale, int gapOpen, int gapExtend);
     ~SwipeAligner();
 
-    static bool isSupported();
+    static bool isSupported(const BaseMatrix *subMat, int gapOpen, int gapExtend, int querySeqType, int targetSeqType);
     static size_t minBatchSize();
 
     void initQuery(const Sequence *query);

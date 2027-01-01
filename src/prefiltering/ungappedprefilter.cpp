@@ -16,6 +16,7 @@
 #include "IndexReader.h"
 #include "QueryMatcherTaxonomyHook.h"
 #include "UngappedAligner.h"
+#include "SwipeAligner.h"
 #include "Masker.h"
 #include "FileUtil.h"
 #include "Prefiltering.h"
@@ -493,6 +494,57 @@ static int scoreAuxOnDiagonal(const std::vector<int8_t> &auxTable, int auxStates
     return maxAux;
 }
 
+// targets waiting for the gapped alignment to the current query
+struct GappedTargets {
+    static const size_t MAX_COUNT = 512;
+
+    std::vector<DBKeyType> keys;
+    std::vector<int> lengths;
+    std::vector<unsigned char> residues;
+    std::vector<const unsigned char *> sequences;
+    std::vector<s_align> alignments;
+};
+
+static void alignGappedTargets(Parameters &par, GappedTargets &targets, int queryLength, SwipeAligner *swipeAligner, SmithWaterman &aligner,
+                               EvalueComputation *evaluer, std::vector<hit_t> &results) {
+    const size_t count = targets.keys.size();
+    targets.sequences.resize(count);
+    targets.alignments.resize(count);
+    size_t offset = 0;
+    for (size_t i = 0; i < count; i++) {
+        targets.sequences[i] = targets.residues.data() + offset;
+        offset += targets.lengths[i];
+    }
+    if (swipeAligner != NULL) {
+        swipeAligner->alignForward(count, targets.sequences.data(), targets.lengths.data(), targets.alignments.data(), par.minDiagScoreThr + 1);
+    }
+    std::string backtrace;
+    for (size_t i = 0; i < count; i++) {
+        s_align &res = targets.alignments[i];
+        if (swipeAligner == NULL || res.word >= 2) {
+            res = aligner.ssw_align(targets.sequences[i], targets.lengths[i], backtrace,
+                                    par.gapOpen.values.aminoacid(), par.gapExtend.values.aminoacid(), Matcher::SCORE_ONLY,
+                                    par.evalThr, evaluer, par.covMode, par.covThr, par.correlationScoreWeight, queryLength / 2);
+        }
+        const int score = res.score1;
+        // check if evalThr != inf
+        double evalue = 0.0;
+        if (par.evalThr < std::numeric_limits<double>::max()) {
+            evalue = evaluer->computeEvalue(score, queryLength);
+        }
+        if (score > par.minDiagScoreThr && evalue <= par.evalThr) {
+            hit_t hit;
+            hit.seqId = targets.keys[i];
+            hit.prefScore = score;
+            hit.diagonal = 0;
+            results.emplace_back(hit);
+        }
+    }
+    targets.keys.clear();
+    targets.lengths.clear();
+    targets.residues.clear();
+}
+
 void runFilterOnCpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAux, int8_t * tinySubMat,
                     DBReader<DBKeyType> * qdbr, DBReader<DBKeyType> * tdbr, DBReader<DBKeyType> * qAuxProfileDbr,
                     SequenceLookup * sequenceLookup, bool sameDB, DBWriter & resultWriter, EvalueComputation * evaluer,
@@ -531,6 +583,10 @@ void runFilterOnCpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
         Debug(Debug::INFO) << "SIMD architecture: " << UngappedAligner::simdArchitecture() << "\n";
     }
 
+    const int gapOpen = par.gapOpen.values.aminoacid();
+    const int gapExtend = par.gapExtend.values.aminoacid();
+    const bool isSwipeEnabled = (alignmentMode != 0 && SwipeAligner::isSupported(subMat, gapOpen, gapExtend, querySeqType, targetSeqType));
+
 #pragma omp parallel
     {
         unsigned int thread_idx = 0;
@@ -556,6 +612,8 @@ void runFilterOnCpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
             ungappedAligner = new UngappedAligner(qMaxSeqLen, subMat->alphabetSize,
                                                   par.compBiasCorrection, par.compBiasCorrectionScale);
         }
+        SwipeAligner *swipeAligner = isSwipeEnabled ? new SwipeAligner(subMat, par.compBiasCorrection, par.compBiasCorrectionScale, gapOpen, gapExtend) : NULL;
+        GappedTargets gappedTargets;
 
         // A packed DB doesn't have left-over space for masking
         Masker masker(*subMat);
@@ -584,6 +642,9 @@ void runFilterOnCpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
                 ungappedAligner->initQuery(&qSeq, queryMat, subMat);
             } else {
                 aligner.ssw_init(&qSeq, queryMat, subMat);
+                if (swipeAligner != NULL) {
+                    swipeAligner->initQuery(&qSeq);
+                }
             }
 #pragma omp for schedule(dynamic, 1024) nowait
             for (size_t tId = 0; tId < tdbr->getSize(); tId++) {
@@ -625,7 +686,6 @@ void runFilterOnCpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
                     continue;
                 }
 
-                bool hasEvalue = true;
                 int score;
                 int bestPrimaryDiagonal = 0;
                 if (alignmentMode == 0) {
@@ -640,36 +700,17 @@ void runFilterOnCpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
                     if (targetHasAux && score >= ungappedAligner->saturationScore()) {
                         score = ungappedAligner->scoreExact(tSeq.numSequence, tSeq.L, bestPrimaryDiagonal);
                     }
-                } else {
+                } else if (isIdentity) {
                     std::string backtrace;
-                    s_align res;
-                    if (isIdentity) {
-                        res = aligner.scoreIdentical(
-                                tSeq.numSequence, tSeq.L, evaluer, Matcher::SCORE_ONLY, backtrace
-                        );
-                    } else {
-                        res = aligner.ssw_align(
-                                tSeq.numSequence,
-                                tSeq.L,
-                                backtrace,
-                                par.gapOpen.values.aminoacid(),
-                                par.gapExtend.values.aminoacid(),
-                                Matcher::SCORE_ONLY,
-                                par.evalThr,
-                                evaluer,
-                                par.covMode,
-                                par.covThr,
-                                par.correlationScoreWeight,
-                                qSeq.L / 2
-                        );
+                    score = aligner.scoreIdentical(tSeq.numSequence, tSeq.L, evaluer, Matcher::SCORE_ONLY, backtrace).score1;
+                } else {
+                    gappedTargets.keys.push_back(targetKey);
+                    gappedTargets.lengths.push_back(tSeq.L);
+                    gappedTargets.residues.insert(gappedTargets.residues.end(), tSeq.numSequence, tSeq.numSequence + tSeq.L);
+                    if (gappedTargets.keys.size() == GappedTargets::MAX_COUNT) {
+                        alignGappedTargets(par, gappedTargets, qSeq.L, swipeAligner, aligner, evaluer, threadShortResults);
                     }
-                    score = res.score1;
-                    // check if evalThr != inf
-                    double evalue = 0.0;
-                    if (par.evalThr < std::numeric_limits<double>::max()) {
-                        evalue = evaluer->computeEvalue(score, qSeq.L);
-                    }
-                    hasEvalue = (evalue <= par.evalThr);
+                    continue;
                 }
                 // With the aux channel on, --min-ungapped-score has to be applied to the *combined*
                 // score. Applying it here to the primary-only score would
@@ -677,7 +718,7 @@ void runFilterOnCpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
                 // therefore only uses a >0 floor and the real threshold is applied after the
                 // rescore; the floor keeps the candidate set bounded to targets with some primary signal.
                 bool hasDiagScore = useAux ? (score > 0) : (score > par.minDiagScoreThr);
-                if (isIdentity || (hasDiagScore && hasEvalue)) {
+                if (isIdentity || hasDiagScore) {
                     hit_t hit;
                     hit.seqId = targetKey;
                     hit.prefScore = score;
@@ -685,6 +726,9 @@ void runFilterOnCpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
                     hit.diagonal = useAux ? bestPrimaryDiagonal : 0;
                     threadShortResults.emplace_back(hit);
                 }
+            }
+            if (alignmentMode != 0) {
+                alignGappedTargets(par, gappedTargets, qSeq.L, swipeAligner, aligner, evaluer, threadShortResults);
             }
             if (useAux == false && threadShortResults.size() > par.maxResListLen) {
                 std::nth_element(threadShortResults.begin(), threadShortResults.begin() + par.maxResListLen,
@@ -760,6 +804,7 @@ void runFilterOnCpu(Parameters & par, BaseMatrix * subMat, BaseMatrix * subMatAu
         }
         delete seqAux;
         delete ungappedAligner;
+        delete swipeAligner;
     }
 }
 
