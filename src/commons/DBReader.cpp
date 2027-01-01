@@ -1693,6 +1693,18 @@ void DBReader<T>::copyDb(const std::string &databaseName, const std::string &out
 }
 
 template<typename T>
+std::vector<size_t> DBReader<T>::getSplitKeyOffsets(size_t idBegin, size_t idEnd, size_t splitSize) {
+    std::vector<size_t> offsets(1, idBegin);
+    for (size_t id = idBegin; id < idEnd; id = offsets.back()) {
+        Index splitEnd = { T(), index[id].offset + splitSize, 0 };
+        size_t endId = std::lower_bound(index + id + 1, index + idEnd, splitEnd, Index::compareByOffset) - index;
+        bool isLastEntryCut = endId > id + 1 && index[endId - 1].offset + index[endId - 1].length > splitEnd.offset;
+        offsets.push_back(isLastEntryCut ? endId - 1 : endId);
+    }
+    return offsets;
+}
+
+template<typename T>
 void DBReader<T>::decomposeDomainByAminoAcid(size_t worldRank, size_t worldSize, size_t *startEntry, size_t *numEntries){
     const size_t dataSize = getDataSize();
     const size_t dbEntries = getSize();

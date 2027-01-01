@@ -549,6 +549,8 @@ public:
     void releaseDataPages();
     void decomposeDomainByAminoAcid(size_t worldRank, size_t worldSize, size_t *startEntry, size_t *numEntries);
 
+    std::vector<size_t> getSplitKeyOffsets(size_t idBegin, size_t idEnd, size_t splitSize);
+
 private:
     void checkClosed() const;
     size_t findLoadedIndexPos(size_t id) const {
