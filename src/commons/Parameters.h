@@ -607,6 +607,7 @@ public:
     float countTableScale;
     bool includeAdjacency;
     int adjIteration;
+    int linclustIterations;
     int diagonalMode;
     bool kmerPosFilter;
     int kmerScoreMode;
@@ -979,6 +980,7 @@ public:
     PARAMETER(PARAM_NUM_COUNTS)
     PARAMETER(PARAM_INCLUDE_ADJACENCY)
     PARAMETER(PARAM_NUM_ADJACENCY)
+    PARAMETER(PARAM_LINCLUST_ITERATIONS)
     PARAMETER(PARAM_DIAGONAL_MODE)
     PARAMETER(PARAM_KMER_POS_FILTER)
     PARAMETER(PARAM_USE_PARALLELISM)

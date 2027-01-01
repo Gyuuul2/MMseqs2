@@ -19,6 +19,17 @@ void setLinclustWorkflowDefaults(Parameters *p) {
     p->clustHash = false;
 }
 
+void setLinclust2SecondIterationParameters(Parameters &par) {
+    par.kmersPerSequenceScale.values.first += 0.1f;
+    par.kmersPerSequenceScale.values.second += 0.1f;
+    if (par.seqIdThr <= 0.5f && par.PARAM_KMER_SCORE_MODE.wasSet == false) {
+        par.kmerScoreMode = 1;
+    }
+    if (par.seqIdThr <= 0.5f && par.PARAM_SEED_MEMBER_PER_REP.wasSet == false) {
+        par.seedMembersPerRep = (par.seqIdThr < 0.5f) ? 4 : 3;
+    }
+}
+
 int linclust(int argc, const char **argv, const Command& command) {
     Parameters& par = Parameters::getInstance();
     setLinclustWorkflowDefaults(&par);
@@ -181,14 +192,18 @@ int linclust(int argc, const char **argv, const Command& command) {
         cmd.addVariable("KMERMATCHER_PAR", par.createParameterString(par.kmermatcher).c_str());
         
         cmd.addVariable("VERBOSITY", par.createParameterString(par.onlyverbosity).c_str());
+        cmd.addVariable("THREADS_PAR", par.createParameterString(par.onlythreads).c_str());
         cmd.addVariable("ALIGN2CLUST_PAR", par.createParameterString(par.align2clust).c_str());
         cmd.addVariable("CLUSTER_PAR", par.createParameterString(par.clust).c_str());
         cmd.addVariable("MERGECLU_PAR", par.createParameterString(par.mergeclusters).c_str());
-        
-        par.spacedKmer = true;
-        par.kmersPerSequenceScale = 0.1;
-        cmd.addVariable("KMERMATCHER_PAR2", par.createParameterString(par.kmermatcher).c_str());
-        
+        cmd.addVariable("LINCLUST_ITERATIONS", SSTR(par.linclustIterations).c_str());
+
+        if (par.linclustIterations > 1) {
+            par.spacedKmer = true;
+            setLinclust2SecondIterationParameters(par);
+            cmd.addVariable("KMERMATCHER_PAR2", par.createParameterString(par.kmermatcher).c_str());
+        }
+
         par.spacedKmer = prevspacedKmer;
         par.maskMode = prevmaskMode;
     }
@@ -198,6 +213,7 @@ int linclust(int argc, const char **argv, const Command& command) {
     par.alphabetSize = MultiParam<NuclAA<int>>(NuclAA<int>(Parameters::CLUST_HASH_DEFAULT_ALPH_SIZE, 5));
     cmd.addVariable("CLUSTHASH", par.clustHash ? "TRUE" : NULL);
     cmd.addVariable("CLUSTHASH_PAR", par.createParameterString(par.clusthash).c_str());
+    cmd.addVariable("CLUSTHASHFAST_PAR", par.createParameterString(par.clusthashfast).c_str());
     par.seqIdThr = prevSeqId;
     par.alphabetSize = alphabetSize;
     cmd.addVariable("CLUSTHASH_CLUST_PAR", par.createParameterString(par.clust).c_str());
