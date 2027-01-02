@@ -333,6 +333,21 @@ void FileUtil::pwriteAll(int fd, const char *fileName, const char *data, size_t 
     }
 }
 
+void FileUtil::punchHole(int MAYBE_UNUSED(fd), size_t MAYBE_UNUSED(offset), size_t MAYBE_UNUSED(size)) {
+#ifdef FALLOC_FL_PUNCH_HOLE
+    static int warned = 0;
+    if (size == 0 || fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, size) == 0) {
+        return;
+    }
+    int error = errno;
+    if (__sync_bool_compare_and_swap(&warned, 0, 1)) {
+        // INFO prints on node 0 only
+        Debug((error == EOPNOTSUPP) ? Debug::INFO : Debug::WARNING) << "Cannot free read parts of temporary files: " << strerror(error)
+                                                                    << ". They use more disk space, the results do not change\n";
+    }
+#endif
+}
+
 void FileUtil::writeFile(const std::string &pathToFile, const unsigned char *data, size_t len) {
     int fd = open(pathToFile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR | S_IXUSR);
     if (fd == -1) {

@@ -5,6 +5,7 @@
 
 #include <ctime>
 #include <string>
+#include <vector>
 
 class MMseqsNode {
 public:
@@ -44,6 +45,25 @@ public:
         double printedSeconds;
     };
     static void printProgress(PrintedProgress &progress, size_t before, size_t after, size_t total);
+
+    struct ExchangeReader {
+        ExchangeReader(int fd, const std::string &fileName, size_t pos, size_t end)
+            : fd(fd), fileName(fileName), pos(pos), end(end), bufferPos(0), bufferEnd(0), punchEnd(pos) {}
+        int fd;
+        std::string fileName;
+        size_t pos;
+        size_t end;
+        std::vector<char> buffer;
+        size_t bufferPos;
+        size_t bufferEnd;
+        size_t punchEnd;
+    };
+
+    static size_t readExchangeCompressedBlocks(std::vector<ExchangeReader> &readers, const std::vector<std::vector<std::pair<size_t, size_t> > > &readerLengthOffsets, size_t bufferMemory, size_t maxCompressedBlockSize,
+                                               size_t bufferBegin, size_t bufferEnd, char *buffer, std::vector<std::pair<size_t, size_t> > *compressedBlocks);
+    static void closeExchangeFiles(const std::vector<int> &fds, const std::string &exchange);
+
+    static void removeExchanges(const std::string &db, const std::vector<std::string> &exchanges);
 };
 
 #endif

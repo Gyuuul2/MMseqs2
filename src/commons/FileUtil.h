@@ -58,6 +58,7 @@ public:
     static void preadAll(int fd, const char *fileName, char *data, size_t size, size_t offset);
     static void pwriteAll(int fd, const char *fileName, const char *data, size_t size, size_t offset);
     static void pwriteSynced(int &fd, const std::string &file, int flags, const char *data, size_t size, size_t offset);
+    static void punchHole(int fd, size_t offset, size_t size);
 
     static std::string dirName(const std::string &file);
 
