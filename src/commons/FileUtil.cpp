@@ -394,6 +394,16 @@ bool FileUtil::needsDirectoryRefresh(const std::string &file) {
     return storage == STORAGE_NFS || storage == STORAGE_UNKNOWN;
 }
 
+void FileUtil::refreshDirectory(const std::string &file) {
+    if (needsDirectoryRefresh(file) == false) {
+        return;
+    }
+    DIR *directory = opendir(dirName(file).c_str());
+    if (directory != NULL) {
+        closedir(directory);
+    }
+}
+
 std::string FileUtil::dirName(const std::string &file) {
     size_t pos = file.find_last_of("\\/");
     return (std::string::npos == pos)
@@ -720,16 +730,16 @@ std::string FileUtil::createTemporaryDirectory(const std::string& basePath, cons
     return tmpDir;
 }
 
-void FileUtil::fixRlimitNoFile() {
+void FileUtil::fixRlimitNoFile(bool toHardLimit) {
     static bool increasedRlimitNoFile(false);
-    if (increasedRlimitNoFile == false) {
+    if (increasedRlimitNoFile == false || toHardLimit) {
         increasedRlimitNoFile = true;
         struct rlimit limit;
         if (getrlimit(RLIMIT_NOFILE, &limit) != 0) {
             Debug(Debug::WARNING) << "Could not increase maximum number of open files (getrlimit " << errno << "). Use ulimit manually\n";
             return;
         }
-        limit.rlim_cur = std::min(std::max((rlim_t)8192, limit.rlim_cur), limit.rlim_max);
+        limit.rlim_cur = toHardLimit ? limit.rlim_max : std::min(std::max((rlim_t)8192, limit.rlim_cur), limit.rlim_max);
         limit.rlim_max = std::min(RLIM_INFINITY, limit.rlim_max);
         if (setrlimit(RLIMIT_NOFILE, &limit) != 0) {
             Debug(Debug::WARNING) << "Could not increase maximum number of open files (setrlimit " << errno << "). Use ulimit manually\n";

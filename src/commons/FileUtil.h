@@ -62,6 +62,7 @@ public:
     static std::string dirName(const std::string &file);
 
     static bool needsDirectoryRefresh(const std::string &file);
+    static void refreshDirectory(const std::string &file);
 
     static std::string baseName(const std::string &file);
 
@@ -93,7 +94,7 @@ public:
 
     static std::string createTemporaryDirectory(const std::string& basePath, const std::string& subDirectory);
 
-    static void fixRlimitNoFile();
+    static void fixRlimitNoFile(bool toHardLimit = false);
 
     // remove forbidden symbols in from filenames
     static std::string sanitizeFilename(std::string name);

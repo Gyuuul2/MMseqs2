@@ -5,6 +5,7 @@
 #include "CommandCaller.h"
 #include "ByteParser.h"
 #include "FileUtil.h"
+#include "MMseqsNode.h"
 
 #include <map>
 #include <iomanip>
@@ -2163,7 +2164,7 @@ void Parameters::parseParameters(int argc, const char *pargv[], const Command &c
     }
 
     if (MMseqsMPI::isMaster()) {
-        Debug::setDebugLevel(verbosity);
+        Debug::setDebugLevel(MMseqsNode::isMaster() ? verbosity : std::min(verbosity, static_cast<int>(Debug::WARNING)));
     }
 
 #ifdef OPENMP
@@ -2350,6 +2351,11 @@ void Parameters::printTaxDbError(const std::string &filename, const std::vector<
     }
 }
 
+static bool isMissingInput(const std::string &file) {
+    FileUtil::refreshDirectory(file);
+    return file != "stdin" && FileUtil::fileExists(file.c_str()) == false && FileUtil::fileExists((file + ".dbtype").c_str()) == false;
+}
+
 void Parameters::checkIfDatabaseIsValid(const Command& command, int argc, const char** argv, bool isStartVar, bool isMiddleVar, bool isEndVar) {
     size_t fileIdx = 0;
     for (size_t dbIdx = 0; dbIdx < command.databases.size(); dbIdx++) {
@@ -2372,7 +2378,11 @@ void Parameters::checkIfDatabaseIsValid(const Command& command, int argc, const 
                     continue;
                 }
 
-                if (filenames[fileIdx] != "stdin" && FileUtil::fileExists((filenames[fileIdx]).c_str()) == false && FileUtil::fileExists((filenames[fileIdx] + ".dbtype").c_str()) == false) {
+                // wait for inputs written by another node
+                for (int second = 0; MMseqsNode::nodeCount > 1 && second < 120 && isMissingInput(filenames[fileIdx]); second++) {
+                    sleep(1);
+                }
+                if (isMissingInput(filenames[fileIdx])) {
                     regex_t regex;
                     compileRegex(&regex, "[a-zA-Z][a-zA-Z0-9+-.]*:\\/\\/");
                     int nomatch = regexec(&regex, filenames[fileIdx].c_str(), 0, NULL, 0);
