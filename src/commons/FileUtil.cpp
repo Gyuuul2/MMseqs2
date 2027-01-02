@@ -166,6 +166,17 @@ static bool isListed(const std::string &file) {
     return isFound;
 }
 
+int FileUtil::createTmpFd(std::string file) {
+    file += ".XXXXXX";
+    int fd = mkstemp(&file[0]);
+    if (fd < 0 || unlink(file.c_str()) != 0) {
+        int error = errno;
+        Debug(Debug::ERROR) << "Cannot create " << file << ": " << strerror(error) << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+    return fd;
+}
+
 int FileUtil::openFd(const std::string &file, int flags) {
     int fd;
     do {
@@ -414,6 +425,22 @@ static bool needsSyncBeforeClose(const std::string &file) {
     return storage == STORAGE_PARALLEL_FS || storage == STORAGE_UNKNOWN;
 }
 
+int FileUtil::tryCloseSharedFile(FILE *file, const std::string &fileName) {
+    int error = (fflush(file) != 0 || (needsSyncBeforeClose(fileName) && fsync(fileno(file)) != 0)) ? errno : 0;
+    if (fclose(file) != 0 && error == 0) {
+        error = errno;
+    }
+    return error;
+}
+
+void FileUtil::closeSharedFile(FILE *file, const std::string &fileName) {
+    int error = tryCloseSharedFile(file, fileName);
+    if (error != 0) {
+        Debug(Debug::ERROR) << "Cannot close " << fileName << ": " << strerror(error) << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+}
+
 int FileUtil::tryCloseSharedFd(int fd, const std::string &fileName) {
     int error = (needsSyncBeforeClose(fileName) && fsync(fd) != 0) ? errno : 0;
     if (close(fd) != 0 && error == 0) {
@@ -429,6 +456,21 @@ void FileUtil::closeSharedFd(int fd, const std::string &fileName) {
     int error = tryCloseSharedFd(fd, fileName);
     if (error != 0) {
         Debug(Debug::ERROR) << "Cannot close " << fileName << ": " << strerror(error) << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+}
+
+void FileUtil::writeFirstBlocks(FILE *file, const std::string &fileName, size_t size) {
+    if (getStorageType(fileno(file)) != STORAGE_PARALLEL_FS) {
+        return;
+    }
+    // a small first write keeps a lustre stripe slow
+    std::string block(1024 * 1024, '\0');
+    for (size_t offset = 0; offset < std::min(size, (size_t) 1024 * 1024 * 1024); offset += 4 * block.size()) {
+        pwriteAll(fileno(file), fileName.c_str(), block.data(), block.size(), offset);
+    }
+    if (fsync(fileno(file)) != 0) {
+        Debug(Debug::ERROR) << "Cannot write " << fileName << ": " << strerror(errno) << "\n";
         EXIT(EXIT_FAILURE);
     }
 }
@@ -466,6 +508,14 @@ size_t FileUtil::getFreeSpace(const char *path) {
 
     // the available size is f_bsize * f_bavail
     return stat.f_bfree * stat.f_frsize;
+}
+
+size_t FileUtil::getAvailableSpace(const char *path) {
+    struct statvfs stat;
+    if (statvfs(path, &stat) != 0) {
+        return SIZE_MAX;
+    }
+    return stat.f_bavail * stat.f_frsize;
 }
 
 

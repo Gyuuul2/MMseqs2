@@ -301,6 +301,8 @@ public:
     static const int SEQUENCE_SPLIT_MODE_HARD = 0;
     static const int SEQUENCE_SPLIT_MODE_SOFT = 1;
     static const int SEQUENCE_SPLIT_MODE_GPU = 2;
+    static const int SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH = 3;
+    static const int SEQUENCE_SPLIT_MODE_LENGTH_DESCENDING = 4;
 
     static constexpr float CLUST_LINEAR_DIAG_COV_SCALE = 0.95f;
     static constexpr float CLUST_LINEAR_DIAG_BAND_COV_SCALE = 0.9f; // align2clust --diagonal-mode 1 diagonal band
@@ -637,6 +639,7 @@ public:
     // convert2fasta
     bool useHeaderFile;
     int writeLookup;
+    int compressHeaders;
 
     // result2flat
     bool useHeader;
@@ -1039,6 +1042,7 @@ public:
     PARAMETER(PARAM_CREATEDB_MODE)
     PARAMETER(PARAM_SHUFFLE)
     PARAMETER(PARAM_WRITE_LOOKUP)
+    PARAMETER(PARAM_COMPRESS_HEADERS)
 
     // convert2fasta
     PARAMETER(PARAM_USE_HEADER_FILE)

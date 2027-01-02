@@ -3,6 +3,7 @@
 
 #include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -52,6 +53,68 @@ private:
     size_t startingThreads;
     size_t readingThreads;
     bool isClosing;
+};
+
+class BatchWriter {
+    struct Buffer;
+
+public:
+    struct CopyRequest {
+        Buffer *buffer;
+        char *destination;
+        const char *data;
+        size_t size;
+    };
+
+    BatchWriter(size_t memorySize, int maxIoThreads, int fd);
+    ~BatchWriter();
+
+    void write(int fd, const char *fileName, const char *data, size_t size, size_t fileOffset);
+    // write in two steps with parallel copies
+    CopyRequest reserve(int fd, const char *fileName, const char *data, size_t size, size_t fileOffset);
+    void copy(const CopyRequest &copyRequest);
+
+    void waitForWrites();
+    size_t getWrittenSize();
+
+private:
+    static const size_t BUFFER_SIZE = 64 * 1024 * 1024;
+    // common Lustre stripe size
+    static const size_t STRIPE_SIZE = 4 * 1024 * 1024;
+    struct WriteRequest {
+        int fd;
+        const char *fileName;
+        size_t bufferOffset;
+        size_t size;
+        size_t fileOffset;
+
+        static bool compareByFile(const WriteRequest &first, const WriteRequest &second) {
+            return first.fd < second.fd || (first.fd == second.fd && first.fileOffset < second.fileOffset);
+        }
+    };
+    struct Buffer {
+        char *data;
+        size_t size;
+        size_t activeCopyCount;
+        std::vector<WriteRequest> writeRequests;
+    };
+    void queueCopiedBuffer(Buffer *buffer);
+    void queueCurrentBuffer();
+    void writeBuffers(char *joinedWrites);
+
+    size_t bufferSize;
+    char *memory;
+    size_t allocatedSize;
+    std::vector<Buffer> buffers;
+    std::vector<Buffer *> freeBuffers;
+    std::deque<Buffer *> fullBuffers;
+    Buffer *currentBuffer;
+    bool isClosing;
+    std::mutex bufferMutex;
+    std::condition_variable freeCondition;
+    std::condition_variable fullCondition;
+    std::vector<std::thread> writeThreads;
+    size_t writtenSize;
 };
 
 #endif

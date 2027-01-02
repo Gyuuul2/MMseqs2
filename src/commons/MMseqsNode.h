@@ -46,6 +46,9 @@ public:
     };
     static void printProgress(PrintedProgress &progress, size_t before, size_t after, size_t total);
 
+    // host:device of a directory on local flash, empty otherwise
+    static std::string getLocalDevice(const std::string &dir);
+
     struct ExchangeReader {
         ExchangeReader(int fd, const std::string &fileName, size_t pos, size_t end)
             : fd(fd), fileName(fileName), pos(pos), end(end), bufferPos(0), bufferEnd(0), punchEnd(pos) {}

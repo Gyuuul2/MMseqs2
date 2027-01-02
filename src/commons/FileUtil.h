@@ -43,6 +43,8 @@ public:
     static bool hasFailedTooLong(time_t &failedSince, unsigned int &attempts, time_t maxSeconds = 300);
     static void waitBeforeReadRetry(const char *action, const std::string &file, int error, time_t &failedSince, unsigned int &attempts);
     static void waitBeforeWriteRetry(const std::string &file, int error, time_t &failedSince, unsigned int &attempts);
+    // file without a name
+    static int createTmpFd(std::string file);
     static int openFd(const std::string &file, int flags);
     static int openListedFd(const std::string &file, int flags);
     static int openSharedFd(const std::string &file, int flags, size_t *size = NULL);
@@ -65,12 +67,17 @@ public:
     static bool needsDirectoryRefresh(const std::string &file);
     static void refreshDirectory(const std::string &file);
     // fsync first on parallel file systems
+    static int tryCloseSharedFile(FILE *file, const std::string &fileName);
+    static void closeSharedFile(FILE *file, const std::string &fileName);
     static int tryCloseSharedFd(int fd, const std::string &fileName);
     static void closeSharedFd(int fd, const std::string &fileName);
+    static void writeFirstBlocks(FILE *file, const std::string &fileName, size_t size);
 
     static std::string baseName(const std::string &file);
 
     static size_t getFreeSpace(const char *dir);
+    // without the blocks reserved for root
+    static size_t getAvailableSpace(const char *dir);
 
     static std::string getCurrentWorkingDirectory();
 

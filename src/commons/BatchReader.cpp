@@ -1,10 +1,13 @@
 #include "BatchReader.h"
 #include "Debug.h"
+#include "FastSort.h"
 #include "FileUtil.h"
 #include "Util.h"
+#include "simd.h"
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <ctime>
 #include <unistd.h>
 
@@ -193,3 +196,170 @@ void BatchReader::readWithPread() {
 
 const size_t BatchReader::MAX_READ_REQUEST_SIZE;
 const size_t BatchReader::MAX_INFLIGHT_READ_SIZE;
+const size_t BatchWriter::BUFFER_SIZE;
+const size_t BatchWriter::STRIPE_SIZE;
+
+BatchWriter::BatchWriter(size_t memorySize, int maxIoThreads, int fd)
+    : currentBuffer(NULL), isClosing(false), writtenSize(0) {
+
+    size_t threads = std::max((size_t) 1, std::min(static_cast<size_t>(getStorageThreads(getStorageType(fd), maxIoThreads)), memorySize / STRIPE_SIZE / 2));
+    // little memory gives smaller buffers, not fewer writers
+    bufferSize = std::min(BUFFER_SIZE, memorySize / std::max((size_t) 3, 2 * threads) / Util::getPageSize() * Util::getPageSize());
+    size_t bufferCount = memorySize / bufferSize - threads;
+    // a page more for O_DIRECT alignment
+    size_t joinSize = bufferSize + Util::getPageSize();
+    allocatedSize = bufferCount * bufferSize + threads * joinSize;
+    memory = (char *) mem_align(Util::getPageSize(), allocatedSize);
+    buffers.resize(bufferCount);
+    for (size_t i = 0; i < bufferCount; i++) {
+        buffers[i].data = memory + i * bufferSize;
+        freeBuffers.push_back(&buffers[i]);
+    }
+    for (size_t i = 0; i < threads; i++) {
+        writeThreads.emplace_back(&BatchWriter::writeBuffers, this, memory + bufferCount * bufferSize + i * joinSize);
+    }
+}
+
+BatchWriter::~BatchWriter() {
+    waitForWrites();
+    {
+        std::lock_guard<std::mutex> lock(bufferMutex);
+        isClosing = true;
+    }
+    fullCondition.notify_all();
+    for (size_t i = 0; i < writeThreads.size(); i++) {
+        writeThreads[i].join();
+    }
+    Util::releasePages(memory, allocatedSize);
+    free(memory);
+}
+
+void BatchWriter::queueCopiedBuffer(Buffer *buffer) {
+    if (buffer != currentBuffer && buffer->activeCopyCount == 0) {
+        fullBuffers.push_back(buffer);
+        fullCondition.notify_one();
+    }
+}
+
+void BatchWriter::queueCurrentBuffer() {
+    if (currentBuffer != NULL) {
+        Buffer *buffer = currentBuffer;
+        currentBuffer = NULL;
+        queueCopiedBuffer(buffer);
+    }
+}
+
+void BatchWriter::write(int fd, const char *fileName, const char *data, size_t size, size_t fileOffset) {
+    copy(reserve(fd, fileName, data, size, fileOffset));
+}
+
+BatchWriter::CopyRequest BatchWriter::reserve(int fd, const char *fileName, const char *data, size_t size, size_t fileOffset) {
+    CopyRequest copyRequest = { NULL, NULL, NULL, 0 };
+    for (size_t done = 0; done < size;) {
+        std::unique_lock<std::mutex> lock(bufferMutex);
+        while (currentBuffer == NULL && freeBuffers.empty()) {
+            freeCondition.wait(lock);
+        }
+        if (currentBuffer == NULL) {
+            currentBuffer = freeBuffers.back();
+            freeBuffers.pop_back();
+        }
+        Buffer *buffer = currentBuffer;
+        size_t bufferOffset = buffer->size;
+        size_t copySize = size - done;
+        if (copySize >= bufferSize - bufferOffset) {
+            currentBuffer = NULL;
+        }
+        if (copySize > bufferSize - bufferOffset) {
+            // end the buffer at a stripe or page boundary
+            size_t start = fileOffset + done;
+            size_t end = start + bufferSize - bufferOffset;
+            size_t cut = end - end % STRIPE_SIZE;
+            if (cut < start + (end - start) / 2) {
+                cut = end - end % Util::getPageSize();
+            }
+            copySize = (cut > start) ? cut - start : 0;
+            if (copySize == 0) {
+                queueCopiedBuffer(buffer);
+                continue;
+            }
+        }
+        WriteRequest request = { fd, fileName, bufferOffset, copySize, fileOffset + done };
+        buffer->writeRequests.push_back(request);
+        buffer->size += copySize;
+        buffer->activeCopyCount++;
+        lock.unlock();
+        copyRequest = { buffer, buffer->data + bufferOffset, data + done, copySize };
+        done += copySize;
+        // the caller copies the last part
+        if (done < size) {
+            copy(copyRequest);
+        }
+    }
+    return copyRequest;
+}
+
+void BatchWriter::copy(const CopyRequest &copyRequest) {
+    if (copyRequest.size == 0) {
+        return;
+    }
+    memcpy(copyRequest.destination, copyRequest.data, copyRequest.size);
+    std::lock_guard<std::mutex> lock(bufferMutex);
+    copyRequest.buffer->activeCopyCount--;
+    queueCopiedBuffer(copyRequest.buffer);
+}
+
+void BatchWriter::waitForWrites() {
+    std::unique_lock<std::mutex> lock(bufferMutex);
+    queueCurrentBuffer();
+    while (freeBuffers.size() != buffers.size()) {
+        freeCondition.wait(lock);
+    }
+}
+
+size_t BatchWriter::getWrittenSize() {
+    std::lock_guard<std::mutex> lock(bufferMutex);
+    return writtenSize;
+}
+
+void BatchWriter::writeBuffers(char *joinedWrites) {
+    std::unique_lock<std::mutex> lock(bufferMutex);
+    while (true) {
+        while (fullBuffers.empty()) {
+            if (isClosing) {
+                return;
+            }
+            fullCondition.wait(lock);
+        }
+        Buffer *buffer = fullBuffers.front();
+        fullBuffers.pop_front();
+        lock.unlock();
+        std::vector<WriteRequest> &writeRequests = buffer->writeRequests;
+        SORT_SERIAL(writeRequests.begin(), writeRequests.end(), WriteRequest::compareByFile);
+        size_t pageSize = Util::getPageSize();
+        // join consecutive writes
+        for (size_t first = 0, last = 0; first < writeRequests.size(); first = last) {
+            size_t joinedSize = 0;
+            for (last = first; last < writeRequests.size() && writeRequests[last].fd == writeRequests[first].fd && writeRequests[last].fileOffset == writeRequests[first].fileOffset + joinedSize; last++) {
+                joinedSize += writeRequests[last].size;
+            }
+            const WriteRequest &firstRequest = writeRequests[first];
+            const char *writeData = buffer->data + firstRequest.bufferOffset;
+            if (last > first + 1) {
+                // file pages start at page aligned memory
+                char *joined = joinedWrites + firstRequest.fileOffset % pageSize;
+                for (size_t request = first, joinedPos = 0; request < last; joinedPos += writeRequests[request].size, request++) {
+                    memcpy(joined + joinedPos, buffer->data + writeRequests[request].bufferOffset, writeRequests[request].size);
+                }
+                writeData = joined;
+            }
+            FileUtil::pwriteAll(firstRequest.fd, firstRequest.fileName, writeData, joinedSize, firstRequest.fileOffset);
+        }
+        lock.lock();
+        writeRequests.clear();
+        writtenSize += buffer->size;
+        buffer->size = 0;
+        freeBuffers.push_back(buffer);
+        freeCondition.notify_all();
+    }
+}

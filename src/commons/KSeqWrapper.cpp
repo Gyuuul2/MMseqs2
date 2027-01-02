@@ -236,11 +236,44 @@ namespace KSEQZSTD {
     }
 
     KSEQ_INIT(KSeqZstd::ZstdFile*, zstdread)
+
+    static size_t findFrame(int fd, const char *fileName, size_t fileSize, size_t pos, size_t limit) {
+        limit = std::min(limit, fileSize);
+        size_t scanBytes = 1024 * 1024;
+        std::vector<char> buffer(scanBytes + 4 * sizeof(uint32_t));
+        for (; pos < limit; pos += scanBytes) {
+            size_t bytes = std::min(buffer.size(), fileSize - pos);
+            FileUtil::preadAll(fd, fileName, buffer.data(), bytes, pos);
+            for (size_t i = 0; i < scanBytes && pos + i < limit && i + 4 * sizeof(uint32_t) <= bytes; i++) {
+                uint32_t header[4];
+                memcpy(header, buffer.data() + i, sizeof(header));
+                if (header[0] != ZSTD_MAGIC_SKIPPABLE_START || header[1] != 4 || header[3] != ZSTD_MAGICNUMBER) {
+                    continue;
+                }
+                size_t next = pos + i + 3 * sizeof(uint32_t) + header[2];
+                uint32_t nextHeader[2] = {0, 0};
+                if (next + sizeof(nextHeader) <= fileSize) {
+                    FileUtil::preadAll(fd, fileName, (char *) nextHeader, sizeof(nextHeader), next);
+                }
+                if (next == fileSize || (nextHeader[0] == ZSTD_MAGIC_SKIPPABLE_START && nextHeader[1] == 4)) {
+                    return pos + i;
+                }
+            }
+        }
+        return limit;
+    }
 }
 
 KSeqZstd::KSeqZstd(const char* fileName, size_t start, size_t end) {
     file.inputFile.fd = openInput(fileName, file.inputFile.fileSize);
     file.inputFile.fileName = fileName;
+    // read the pzstd frames that start in [start, end)
+    if (start > 0) {
+        start = KSEQZSTD::findFrame(file.inputFile.fd, fileName, file.inputFile.fileSize, start, end);
+    }
+    if (end != SIZE_MAX && start < end) {
+        end = KSEQZSTD::findFrame(file.inputFile.fd, fileName, file.inputFile.fileSize, end, SIZE_MAX);
+    }
     file.dstream = ZSTD_createDStream();
     if (file.dstream == NULL) {
         Debug(Debug::ERROR) << "ZSTD_createDStream() error\n";

@@ -233,6 +233,21 @@ void MMseqsNode::printProgress(PrintedProgress &progress, size_t before, size_t 
     Debug(Debug::INFO) << "[" << bar << "] " << to / 10 << "." << to % 10 << "% " << progress.timer.lapProgress() << "\n";
 }
 
+std::string MMseqsNode::getLocalDevice(const std::string &dir) {
+    std::string device;
+    int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    struct stat sb;
+    if (fd >= 0 && getStorageType(fd) == STORAGE_LOCAL_FLASH && fstat(fd, &sb) == 0) {
+        char host[256] = "";
+        gethostname(host, sizeof(host) - 1);
+        device = std::string(host) + ":" + SSTR((size_t) sb.st_dev);
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    return device;
+}
+
 static size_t getUnreadSize(const MMseqsNode::ExchangeReader &reader) {
     return reader.end - reader.pos;
 }

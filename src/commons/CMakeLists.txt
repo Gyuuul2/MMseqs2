@@ -26,6 +26,7 @@ set(commons_header_files
         commons/KSeqBufferReader.h
         commons/KSeqWrapper.h
         commons/LambdaCalculation.h
+        commons/LinfinityUtil.h
         commons/Masker.h
         commons/MathUtil.h
         commons/MemoryMapped.h
@@ -71,6 +72,7 @@ set(commons_source_files
         commons/HeaderSummarizer.cpp
         commons/KSeqWrapper.cpp
         commons/LambdaCalculation.cpp
+        commons/LinfinityUtil.cpp
         commons/Masker.cpp
         commons/MemoryMapped.cpp
         commons/MemoryTracker.cpp

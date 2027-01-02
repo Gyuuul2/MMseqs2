@@ -98,6 +98,7 @@ private:
     kseq_buffer_t d;
 };
 
+#define ZSTD_STATIC_LINKING_ONLY // ZSTD_MAGIC_SKIPPABLE_START
 #include <zstd.h>
 
 class KSeqZstd : public KSeqWrapper {
