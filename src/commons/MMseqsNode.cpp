@@ -779,7 +779,8 @@ static void fillExchangeReader(MMseqsNode::ExchangeReader &reader, size_t size, 
     }
 }
 
-static void decodeExchangeReader(MMseqsNode::ExchangeReader &reader, size_t size, bool byMember) {
+static void decodeExchangeReader(MMseqsNode::ExchangeReader &reader, size_t size, bool isClusterPair, bool byMember) {
+    size_t headerSize = sizeof(ClusterPair) + (isClusterPair ? 0 : sizeof(unsigned int));
     const char *end = reader.encoded.data() + reader.encodedEnd;
     while (reader.bufferEnd - reader.bufferPos < size && reader.encodedPos < reader.encodedEnd) {
         const char *data = reader.encoded.data() + reader.encodedPos;
@@ -791,18 +792,27 @@ static void decodeExchangeReader(MMseqsNode::ExchangeReader &reader, size_t size
         }
         uint64_t keyDelta;
         uint64_t otherKeyDelta;
-        if ((data = Util::getVarint(data, end, keyDelta)) == NULL || (data = Util::getVarint(data, end, otherKeyDelta)) == NULL) {
+        uint64_t length = 0;
+        if ((data = Util::getVarint(data, end, keyDelta)) == NULL || (data = Util::getVarint(data, end, otherKeyDelta)) == NULL
+            || (isClusterPair == false && ((data = Util::getVarint(data, end, length)) == NULL || static_cast<size_t>(end - data) < length))) {
             break;
         }
         DBKeyType prevKey = byMember ? prevPair.memberKey : prevPair.repKey;
         DBKeyType key = prevKey + keyDelta - 1;
         DBKeyType otherKey = ((key == prevKey) ? (byMember ? prevPair.repKey : prevPair.memberKey) : key) + ((otherKeyDelta >> 1) ^ (0 - (otherKeyDelta & 1)));
         ClusterPair pair = { byMember ? otherKey : key, byMember ? key : otherKey };
-        if (reader.buffer.size() < reader.bufferEnd + sizeof(ClusterPair)) {
-            reader.buffer.resize(std::max(reader.bufferEnd + sizeof(ClusterPair), std::min(2 * reader.buffer.size(), reader.bufferPos + size + sizeof(ClusterPair))));
+        if (reader.buffer.size() < reader.bufferEnd + headerSize + length) {
+            reader.buffer.resize(std::max(reader.bufferEnd + headerSize + length, std::min(2 * reader.buffer.size(), reader.bufferPos + size + headerSize)));
         }
-        memcpy(reader.buffer.data() + reader.bufferEnd, &pair, sizeof(ClusterPair));
-        reader.bufferEnd += sizeof(ClusterPair);
+        char *record = reader.buffer.data() + reader.bufferEnd;
+        memcpy(record, &pair, sizeof(ClusterPair));
+        if (isClusterPair == false) {
+            unsigned int recordLength = static_cast<unsigned int>(length);
+            memcpy(record + sizeof(ClusterPair), &recordLength, sizeof(unsigned int));
+            memcpy(record + headerSize, data, length);
+            data += length;
+        }
+        reader.bufferEnd += headerSize + length;
         reader.prevPair = pair;
         reader.encodedPos = data - reader.encoded.data();
     }
@@ -831,11 +841,23 @@ static void releaseExchangeReader(MMseqsNode::ExchangeReader &reader) {
     }
 }
 
+// 0 if the record is cut off
+static size_t getRecordSize(const char *record, size_t bytes) {
+    const size_t headerSize = sizeof(ClusterPair) + sizeof(unsigned int);
+    if (bytes < headerSize) {
+        return 0;
+    }
+    unsigned int length;
+    memcpy(&length, record + sizeof(ClusterPair), sizeof(unsigned int));
+    return (bytes >= headerSize + length) ? headerSize + length : 0;
+}
+
 size_t MMseqsNode::readExchangeRecordsUpTo(std::vector<ExchangeReader> &readers, size_t bufferMemory,
                                            bool (*compare)(const ClusterPair &, const ClusterPair &), const ClusterPair &last,
-                                           std::vector<char> &records) {
+                                           std::vector<char> &records, std::vector<size_t> *recordOffsets) {
     size_t bufferSize = std::max(EXCHANGE_BUFFER_SIZE, bufferMemory / 2 / std::max((size_t) 1, readers.size()));
     size_t threads = static_cast<size_t>(Parameters::getInstance().threads);
+    bool isClusterPair = recordOffsets == NULL;
     bool byMember = compare == ClusterPair::compareByMember;
     std::vector<char> needsRead(readers.size());
     for (size_t i = 0; i < readers.size(); i++) {
@@ -862,10 +884,14 @@ size_t MMseqsNode::readExchangeRecordsUpTo(std::vector<ExchangeReader> &readers,
         }
         for (size_t fillSize = bufferSize; ; fillSize *= 2) {
             fillExchangeReader(reader, fillSize, fillSize, true);
-            decodeExchangeReader(reader, fillSize, byMember);
-            if (reader.bufferEnd - reader.recordEnd >= sizeof(ClusterPair)) {
+            decodeExchangeReader(reader, fillSize, isClusterPair, byMember);
+            const char *data = getReaderData(reader);
+            if (isClusterPair && reader.bufferEnd - reader.recordEnd >= sizeof(ClusterPair)) {
                 reader.recordEnd += (reader.bufferEnd - reader.recordEnd) / sizeof(ClusterPair) * sizeof(ClusterPair);
                 reader.lastRecord = reader.recordEnd - sizeof(ClusterPair);
+            }
+            for (size_t size; isClusterPair == false && (size = getRecordSize(data + reader.recordEnd, reader.bufferEnd - reader.recordEnd)) > 0; reader.recordEnd += size) {
+                reader.lastRecord = reader.recordEnd;
             }
             if (reader.recordEnd > reader.bufferPos || getUnreadSize(reader) == 0) {
                 break;
@@ -889,9 +915,21 @@ size_t MMseqsNode::readExchangeRecordsUpTo(std::vector<ExchangeReader> &readers,
 #pragma omp parallel for schedule(dynamic, 1)
     for (size_t i = 0; i < readers.size(); i++) {
         const ExchangeReader &reader = readers[i];
-        const ClusterPair *pairs = (const ClusterPair *) (getReaderData(reader) + reader.bufferPos);
-        size_t recordCount = std::upper_bound(pairs, pairs + (reader.recordEnd - reader.bufferPos) / sizeof(ClusterPair), lastRead, compare) - pairs;
-        readerByteOffsets[i + 1] = recordCount * sizeof(ClusterPair);
+        const char *data = getReaderData(reader);
+        size_t pos = reader.bufferPos;
+        size_t recordCount = 0;
+        if (isClusterPair) {
+            const ClusterPair *pairs = (const ClusterPair *) (data + reader.bufferPos);
+            recordCount = std::upper_bound(pairs, pairs + (reader.recordEnd - reader.bufferPos) / sizeof(ClusterPair), lastRead, compare) - pairs;
+            pos += recordCount * sizeof(ClusterPair);
+        }
+        for (ClusterPair pair; isClusterPair == false && pos < reader.recordEnd; pos += getRecordSize(data + pos, reader.recordEnd - pos), recordCount++) {
+            memcpy(&pair, data + pos, sizeof(ClusterPair));
+            if (compare(lastRead, pair)) {
+                break;
+            }
+        }
+        readerByteOffsets[i + 1] = pos - reader.bufferPos;
         readerRecordOffsets[i + 1] = recordCount;
     }
 
@@ -899,6 +937,10 @@ size_t MMseqsNode::readExchangeRecordsUpTo(std::vector<ExchangeReader> &readers,
     std::partial_sum(readerRecordOffsets.begin(), readerRecordOffsets.end(), readerRecordOffsets.begin());
     if (records.size() < readerByteOffsets.back()) {
         records.resize(readerByteOffsets.back());
+    }
+    if (recordOffsets != NULL) {
+        recordOffsets->resize(readerRecordOffsets.back() + 1);
+        recordOffsets->back() = readerByteOffsets.back();
     }
 
     size_t copySize = std::max(EXCHANGE_BUFFER_SIZE, readerByteOffsets.back() / threads + 1);
@@ -916,6 +958,13 @@ size_t MMseqsNode::readExchangeRecordsUpTo(std::vector<ExchangeReader> &readers,
 #pragma omp parallel for schedule(dynamic, 1)
     for (size_t i = 0; i < readers.size(); i++) {
         ExchangeReader &reader = readers[i];
+        if (recordOffsets != NULL) {
+            size_t pos = readerByteOffsets[i];
+            for (size_t record = readerRecordOffsets[i]; record < readerRecordOffsets[i + 1]; record++) {
+                (*recordOffsets)[record] = pos;
+                pos += getRecordSize(records.data() + pos, readerByteOffsets[i + 1] - pos);
+            }
+        }
         reader.bufferPos += readerByteOffsets[i + 1] - readerByteOffsets[i];
         releaseExchangeReader(reader);
     }
@@ -1021,8 +1070,9 @@ static void addBinOffsets(const ClusterPair *pairs, size_t pairCount, bool (*com
 
 // key delta + 1, zigzag delta, 0 resets both
 void MMseqsNode::writeExchangeRecords(const char *records, const std::vector<size_t> &threadOffsets, std::vector<size_t> &cutOffsets, size_t skipBegin, size_t skipEnd,
-                                      bool (*compare)(const ClusterPair &, const ClusterPair &), FILE *file, const std::string &fileName, size_t fileOffset) {
+                                      bool isClusterPair, bool (*compare)(const ClusterPair &, const ClusterPair &), FILE *file, const std::string &fileName, size_t fileOffset) {
     bool byMember = compare == ClusterPair::compareByMember;
+    size_t headerSize = sizeof(ClusterPair) + (isClusterPair ? 0 : sizeof(unsigned int));
     size_t threads = threadOffsets.size() - 1;
     std::vector<std::vector<char> > threadRecords(threads);
     std::vector<size_t> cutEncodedOffsets(cutOffsets.size(), 0);
@@ -1045,8 +1095,12 @@ void MMseqsNode::writeExchangeRecords(const char *records, const std::vector<siz
             }
             ClusterPair pair;
             memcpy(&pair, records + pos, sizeof(ClusterPair));
-            // reset byte and two varints at most
-            size_t maxSize = 21;
+            unsigned int length = 0;
+            if (isClusterPair == false) {
+                memcpy(&length, records + pos + sizeof(ClusterPair), sizeof(unsigned int));
+            }
+            // reset byte and three varints at most
+            size_t maxSize = 31 + length;
             if (encoded.size() < encodedSize + maxSize) {
                 encoded.resize(std::max(2 * encoded.size(), encodedSize + maxSize));
             }
@@ -1063,9 +1117,14 @@ void MMseqsNode::writeExchangeRecords(const char *records, const std::vector<siz
             uint64_t otherKeyDelta = static_cast<uint64_t>(otherKey) - ((key == prevKey) ? (byMember ? prevPair.repKey : prevPair.memberKey) : key);
             data += Util::putVarint(data, static_cast<uint64_t>(key) - prevKey + 1);
             data += Util::putVarint(data, (otherKeyDelta << 1) ^ (0 - (otherKeyDelta >> 63)));
+            if (isClusterPair == false) {
+                data += Util::putVarint(data, length);
+                memcpy(data, records + pos + headerSize, length);
+                data += length;
+            }
             encodedSize = data - encoded.data();
             prevPair = pair;
-            pos += sizeof(ClusterPair);
+            pos += headerSize + length;
         }
         encoded.resize(encodedSize);
     }
@@ -1091,7 +1150,7 @@ static void writeEncodedPairs(const ClusterPair *pairs, size_t pairCount, std::v
     for (int thread = 0; thread <= threads; thread++) {
         threadOffsets[thread] = pairCount * thread / threads * sizeof(ClusterPair);
     }
-    MMseqsNode::writeExchangeRecords((const char *) pairs, threadOffsets, cutOffsets, skipBegin, skipEnd, compare, file, fileName, fileOffset);
+    MMseqsNode::writeExchangeRecords((const char *) pairs, threadOffsets, cutOffsets, skipBegin, skipEnd, true, compare, file, fileName, fileOffset);
 }
 
 static size_t writePairs(const ClusterPair *pairs, size_t pairCount, bool (*compare)(const ClusterPair &, const ClusterPair &), const std::vector<size_t> &nodeKeyOffsets,

@@ -1059,6 +1059,29 @@ template <typename T> void DBReader<T>::readData(size_t offset, size_t bytes, ch
     batchReader->readSync(std::vector<BatchReader::ReadRequest>(1, request));
 }
 
+template <typename T> size_t DBReader<T>::getHeadersSize(size_t idBegin, size_t idEnd) {
+    size_t headersSize = 0;
+    for (size_t range = findIdRange(idBegin); range < indexSize && indexIdToNum(&index[range].id) < idEnd; range++) {
+        size_t firstId = indexIdToNum(&index[range].id);
+        size_t endId = getRangeEndId(range);
+        size_t begin = std::max(idBegin, firstId) - firstId;
+        size_t end = std::min(idEnd, endId) - firstId;
+        if (begin >= end) {
+            continue;
+        }
+        int fd = bufferedFds[dataFileNames.size() + index2dbfile[range]];
+        const char *headerOffsetsFile = entryOffsetsFileNames[index2dbfile[range]].c_str();
+        uint64_t offsets[2];
+        std::vector<BatchReader::ReadRequest> requests = {
+            { fd, headerOffsetsFile, (char *) &offsets[0], begin * sizeof(uint64_t), sizeof(uint64_t), sizeof(uint64_t) },
+            { fd, headerOffsetsFile, (char *) &offsets[1], end * sizeof(uint64_t), sizeof(uint64_t), sizeof(uint64_t) }
+        };
+        batchReader->readSync(requests);
+        headersSize += offsets[1] - offsets[0];
+    }
+    return headersSize;
+}
+
 template <typename T> size_t DBReader<T>::findLoadedEntryOffsetsPos(size_t id) {
     // one more offset per range
     return id - loadedBuffer.idBegin + findIdRange(id) - findIdRange(loadedBuffer.idBegin);

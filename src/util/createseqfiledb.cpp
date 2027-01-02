@@ -57,7 +57,7 @@ int createseqfiledb(int argc, const char **argv, const Command &command) {
                 size_t loadPairCount = 0;
                 ClusterPair lastPair = { DB_KEY_INVALID, static_cast<DBKeyType>(loadKeyOffsets[load + 1] - 1) };
                 size_t pairCount;
-                while ((pairCount = MMseqsNode::readExchangeRecordsUpTo(memberReaders, memoryLimit / 64, ClusterPair::compareByMember, lastPair, receivedPairs)) > 0) {
+                while ((pairCount = MMseqsNode::readExchangeRecordsUpTo(memberReaders, memoryLimit / 64, ClusterPair::compareByMember, lastPair, receivedPairs, NULL)) > 0) {
                     const ClusterPair *received = reinterpret_cast<const ClusterPair *>(receivedPairs.data());
                     pairs.resize(std::max(pairs.size(), loadPairCount + pairCount));
 #pragma omp parallel for schedule(static)

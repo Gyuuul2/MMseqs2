@@ -340,6 +340,9 @@ public:
     void setLocalCopyFiles(const std::vector<int> &fds, const std::vector<std::string> *names) { localCopyFds = fds; localCopyNames = names; }
     int writeLoadedData(const std::vector<int> &fds);
 
+    // linfinity headers
+    size_t getHeadersSize(size_t idBegin, size_t idEnd);
+
     // linfinity databases with a binary index
     size_t findEntryByOffset(size_t offset) {
         return findEntryByIndexColumn(1, offset);

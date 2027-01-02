@@ -127,7 +127,7 @@ public:
 
     // cutOffsets become encoded offsets
     static void writeExchangeRecords(const char *records, const std::vector<size_t> &threadOffsets, std::vector<size_t> &cutOffsets, size_t skipBegin, size_t skipEnd,
-                                     bool (*compare)(const ClusterPair &, const ClusterPair &), FILE *file, const std::string &fileName, size_t fileOffset);
+                                     bool isClusterPair, bool (*compare)(const ClusterPair &, const ClusterPair &), FILE *file, const std::string &fileName, size_t fileOffset);
 
     static size_t writeExchangeTable(int fd, const std::string &fileName, const std::vector<size_t> &flushOffsets, size_t columnCount, const std::vector<size_t> &tail, size_t tableOffset);
     static void readExchangeTableColumns(int fd, const std::string &fileName, size_t tableOffset, size_t flushCount, size_t columnBegin, size_t columnEnd, std::vector<size_t> &offsets);
@@ -139,7 +139,7 @@ public:
     static void openExchange(const std::string &index, const std::string &exchange, std::vector<ExchangeReader> &readers, std::vector<int> &fds);
     static size_t readExchangeRecordsUpTo(std::vector<ExchangeReader> &readers, size_t bufferMemory,
                                           bool (*compare)(const ClusterPair &, const ClusterPair &), const ClusterPair &last,
-                                          std::vector<char> &records);
+                                          std::vector<char> &records, std::vector<size_t> *recordOffsets);
     static size_t readExchangeCompressedBlocks(std::vector<ExchangeReader> &readers, const std::vector<std::vector<std::pair<size_t, size_t> > > &readerLengthOffsets, size_t bufferMemory, size_t maxCompressedBlockSize,
                                                size_t bufferBegin, size_t bufferEnd, char *buffer, std::vector<std::pair<size_t, size_t> > *compressedBlocks);
     static void closeExchangeFiles(const std::vector<int> &fds, const std::string &exchange);

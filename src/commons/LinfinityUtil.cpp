@@ -177,6 +177,18 @@ size_t LinfinityUtil::findClusterSplitEnd(DBReader<DBKeyType> &cluDb, size_t spl
     return std::min(std::min(sizeEnd, splitBegin + splitEntries), entryEnd);
 }
 
+// halve until names and keys fit in splitSize
+void LinfinityUtil::addHeaderSplits(DBReader<DBKeyType> &headers, size_t keyEnd, size_t splitSize, std::vector<size_t> &splitKeyOffsets) {
+    while (splitKeyOffsets.back() < keyEnd) {
+        size_t keyBegin = splitKeyOffsets.back();
+        size_t splitEnd = keyEnd;
+        while (splitEnd - keyBegin > 1 && headers.getHeadersSize(keyBegin, splitEnd) + (splitEnd - keyBegin) * 2 * sizeof(uint64_t) > splitSize) {
+            splitEnd = keyBegin + (splitEnd - keyBegin) / 2;
+        }
+        splitKeyOffsets.push_back(splitEnd);
+    }
+}
+
 std::string LinfinityUtil::writeClusterPairs(const std::string &clu, bool includeRep, bool (*compare)(const ClusterPair &, const ClusterPair &), const std::vector<size_t> &nodeKeyOffsets,
                                              const std::string &exchange, const std::string &receivedIndex, const std::string &receivedExchange,
                                              uint64_t *representativeBits, const std::vector<size_t> &cluKeyOffsets, size_t firstKey, size_t keyCount,
@@ -246,7 +258,7 @@ std::string LinfinityUtil::writeClusterPairs(const std::string &clu, bool includ
 
             ClusterPair splitLast = { entryKeys.back(), entryKeys.back() };
             size_t receivedCount;
-            while ((receivedCount = MMseqsNode::readExchangeRecordsUpTo(receivedReaders, memoryLimit / 64, ClusterPair::compareByMember, splitLast, received)) > 0) {
+            while ((receivedCount = MMseqsNode::readExchangeRecordsUpTo(receivedReaders, memoryLimit / 64, ClusterPair::compareByMember, splitLast, received, NULL)) > 0) {
                 addReceivedPairs(pairWriter, (ClusterPair *) received.data(), receivedCount, entryKeys, repKeys, clu, representativeBits, firstKey);
             }
             if (isStreamed) {
@@ -312,7 +324,7 @@ std::string LinfinityUtil::writeClusterPairs(const std::string &clu, bool includ
 
     ClusterPair lastPair = { DB_KEY_INVALID, DB_KEY_INVALID };
     size_t receivedCount;
-    while ((receivedCount = MMseqsNode::readExchangeRecordsUpTo(receivedReaders, memoryLimit / 64, ClusterPair::compareByMember, lastPair, received)) > 0) {
+    while ((receivedCount = MMseqsNode::readExchangeRecordsUpTo(receivedReaders, memoryLimit / 64, ClusterPair::compareByMember, lastPair, received, NULL)) > 0) {
         addReceivedPairs(pairWriter, (ClusterPair *) received.data(), receivedCount, std::vector<DBKeyType>(), repKeys, clu, representativeBits, firstKey);
     }
     MMseqsNode::closeExchangeFiles(receivedFds, receivedExchange);
@@ -499,7 +511,7 @@ void LinfinityUtil::writeClustering(const std::string &index, const std::string 
         size_t nextSingletonKey = splitBegin;
         size_t pairCount;
         do {
-            pairCount = MMseqsNode::readExchangeRecordsUpTo(repReaders, memoryLimit / 8, ClusterPair::compareByRep, lastPair, records);
+            pairCount = MMseqsNode::readExchangeRecordsUpTo(repReaders, memoryLimit / 8, ClusterPair::compareByRep, lastPair, records, NULL);
             ClusterPair *pairs = (ClusterPair *) records.data();
             SORT_PARALLEL(pairs, pairs + pairCount, ClusterPair::compareByRep);
             size_t singletonCount = 0;
