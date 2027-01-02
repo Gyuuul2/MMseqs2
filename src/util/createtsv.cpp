@@ -364,7 +364,7 @@ int createtsv(int argc, const char **argv, const Command &command) {
         int clusterDbtype = FileUtil::parseDbType(clu.c_str());
         if (Parameters::isEqualDbtype(clusterDbtype, Parameters::DBTYPE_CLUSTER_RES) == false
             || (DBReader<DBKeyType>::getExtendedDbtype(clusterDbtype) & Parameters::DBTYPE_EXTENDED_LINFINITY) == 0) {
-            Debug(Debug::ERROR) << clu << " is not a linfinity clustering\n";
+            Debug(Debug::ERROR) << clu << " is not a linfinity clustering. Cluster linfinity databases with lin8clust\n";
             EXIT(EXIT_FAILURE);
         }
 
