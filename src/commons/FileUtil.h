@@ -64,6 +64,9 @@ public:
 
     static bool needsDirectoryRefresh(const std::string &file);
     static void refreshDirectory(const std::string &file);
+    // fsync first on parallel file systems
+    static int tryCloseSharedFd(int fd, const std::string &fileName);
+    static void closeSharedFd(int fd, const std::string &fileName);
 
     static std::string baseName(const std::string &file);
 

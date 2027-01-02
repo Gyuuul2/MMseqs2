@@ -409,6 +409,30 @@ bool FileUtil::needsDirectoryRefresh(const std::string &file) {
     return storage == STORAGE_NFS || storage == STORAGE_UNKNOWN;
 }
 
+static bool needsSyncBeforeClose(const std::string &file) {
+    StorageType storage = getDirectoryStorageType(file);
+    return storage == STORAGE_PARALLEL_FS || storage == STORAGE_UNKNOWN;
+}
+
+int FileUtil::tryCloseSharedFd(int fd, const std::string &fileName) {
+    int error = (needsSyncBeforeClose(fileName) && fsync(fd) != 0) ? errno : 0;
+    if (close(fd) != 0 && error == 0) {
+        error = errno;
+    }
+    return error;
+}
+
+void FileUtil::closeSharedFd(int fd, const std::string &fileName) {
+    if (fd < 0) {
+        return;
+    }
+    int error = tryCloseSharedFd(fd, fileName);
+    if (error != 0) {
+        Debug(Debug::ERROR) << "Cannot close " << fileName << ": " << strerror(error) << "\n";
+        EXIT(EXIT_FAILURE);
+    }
+}
+
 void FileUtil::refreshDirectory(const std::string &file) {
     if (needsDirectoryRefresh(file) == false) {
         return;

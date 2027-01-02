@@ -1719,7 +1719,7 @@ static void setupReadChunks(DBReader<DBKeyType> &seqDbr, size_t freeMemory, size
         return;
     }
     seqDbr.openBatchReader();
-    splitReadChunkOffsets = seqDbr.getSplitKeyOffsets(0, seqDbr.getSize(), readChunkSize);
+    splitReadChunkOffsets = seqDbr.getSplitKeyOffsets(0, seqDbr.getSize(), readChunkSize, 0);
 }
 
 template <typename KmerPositionType, typename T, bool includeAdjacency, typename L>

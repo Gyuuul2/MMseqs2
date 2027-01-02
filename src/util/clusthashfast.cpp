@@ -173,7 +173,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
         // room for two read chunks
         const size_t readSize = std::min(4 * par.threads * BatchReader::MAX_READ_REQUEST_SIZE, splitMemory / 8);
         const size_t freeMemory = splitMemory - 2 * readSize;
-        chunkOffsets = reader.getSplitKeyOffsets(0, keyCount, readSize);
+        chunkOffsets = reader.getSplitKeyOffsets(0, keyCount, readSize, 0);
         candidateMemory = 2 * readSize;
         if (keyCount * sizeof(HashRecord) <= freeMemory) {
             candidateMemory += freeMemory - keyCount * sizeof(HashRecord);

@@ -281,6 +281,12 @@ public:
         }
         if (local2id != NULL) {
             return index[local2id[id]].length;
+        }else if (index2dbfile != NULL) {
+            if (entryOffsetsFileNames.empty() == false) {
+                size_t pos = findLoadedEntryOffsetsPos(id);
+                return loadedBuffer.entryOffsets[pos + 1] - loadedBuffer.entryOffsets[pos];
+            }
+            return index[findIdRange(id)].length;
         }else{
             return index[findLoadedIndexPos(id)].length;
         }
@@ -290,7 +296,7 @@ public:
 
     void remapData();
 
-    // after openBatchReader
+    // linfinity, or standard after openBatchReader
     void loadData(size_t idBegin, size_t idEnd, const std::vector<DBKeyType> *ids = NULL);
     void prefetchData(size_t idBegin, size_t idEnd, const std::vector<DBKeyType> *ids = NULL, const std::vector<BatchReader::ReadRequest> *entryRequests = NULL);
     void loadData(const std::vector<DBKeyType> &ids);
@@ -311,6 +317,13 @@ public:
 
     static const size_t MARKED_READ_SIZE = 1024 * 1024;
     char *getDataFromLoadedBuffer(size_t id);
+
+    struct LoadedBufferCursor {
+        LoadedBufferCursor() : range(SIZE_MAX), requestEnd(SIZE_MAX) {}
+        size_t range;
+        size_t requestEnd;
+    };
+    char *getDataFromLoadedBuffer(size_t id, LoadedBufferCursor &cursor);
 
     size_t bsearch(const Index * index, size_t size, T value);
 
@@ -355,6 +368,7 @@ public:
     static const unsigned int USE_LOOKUP_REV = 16;
     static const unsigned int USE_SOURCE     = 32;
     static const unsigned int USE_SOURCE_REV = 64;
+    static const unsigned int USE_LINFINITY  = 128;
     static const unsigned int USE_LAZY_INDEX = 512;
 
 
@@ -430,6 +444,10 @@ public:
 
 
     Index* getIndex() {
+        if (entryOffsetsFileNames.empty() == false) {
+            Debug(Debug::ERROR) << "Call of getIndex is not allowed for the headers or clusters of a linfinity database " << dataFileName << "\n";
+            EXIT(EXIT_FAILURE);
+        }
         return index;
     }
 
@@ -551,10 +569,14 @@ public:
     void releaseDataPages();
     void decomposeDomainByAminoAcid(size_t worldRank, size_t worldSize, size_t *startEntry, size_t *numEntries);
 
-    std::vector<size_t> getSplitKeyOffsets(size_t idBegin, size_t idEnd, size_t splitSize);
+    std::vector<size_t> getSplitKeyOffsets(size_t idBegin, size_t idEnd, size_t splitSize, size_t keySize);
+    size_t findIdRange(size_t id);
+    size_t getRangeEndId(size_t range);
+    size_t getSeqLenFromRange(size_t &range, size_t id);
 
 private:
     void checkClosed() const;
+    size_t findLoadedEntryOffsetsPos(size_t id);
     size_t findLoadedIndexPos(size_t id) const {
         if (markedIndexFd >= 0) {
             return loadedEntries[id / 64].indexOffset + __builtin_popcountll(loadedEntries[id / 64].marks & ((1ull << (id % 64)) - 1));
@@ -562,10 +584,14 @@ private:
         return id - indexFirst;
     }
     size_t findEntryInDataFile(const Index &entry, size_t &fileOffset, size_t &readLength);
-    size_t planReadRequests(size_t idBegin, size_t idEnd, std::vector<BatchReader::ReadRequest> &readRequests, std::vector<size_t> &requestFirstIds);
+    size_t planReadRequests(size_t idBegin, size_t idEnd, bool isReadingOffsets, std::vector<BatchReader::ReadRequest> &readRequests,
+                            std::vector<size_t> &entryOffsets, std::vector<size_t> &keys,
+                            std::vector<BatchReader::ReadRequest> &compressedReadRequests, std::vector<size_t> &requestFirstIds);
     void locateIdEntry(size_t id, BatchReader::ReadRequest &entry);
     size_t planIdReadRequests(const std::vector<DBKeyType> &ids, const std::vector<BatchReader::ReadRequest> *entryRequests,
                               std::vector<BatchReader::ReadRequest> &readRequests, std::vector<size_t> &requestFirstIds);
+    void decompressLoadedBuffer();
+    size_t getIdOffset(size_t range, size_t id);
     char *allocateReadBuffer(size_t bytes);
     void readMarkedEntries(bool isReadingIndex);
 
@@ -620,6 +646,18 @@ private:
     DBLocalId * id2local;
     DBLocalId * local2id;
 
+    // linfinity: data file of each range
+    unsigned int * index2dbfile = NULL;
+    // header offsets or binary cluster index
+    std::vector<std::string> entryOffsetsFileNames;
+    // range of every 2^idRangeShift-th key
+    std::vector<size_t> idRangeTable;
+    size_t idRangeShift = 0;
+    // uint64 (key, offset) pairs in <clu>.index.<node>
+    bool hasBinaryIndex = false;
+    // zstd seekable headers
+    std::vector<std::vector<size_t> > frameOffsets;
+    std::vector<size_t> uncompressedFrameSizes;
     std::vector<int> dataFds;
     // without O_DIRECT for key loads
     std::vector<int> bufferedFds;
@@ -630,6 +668,9 @@ private:
         size_t idBegin;
         size_t idEnd;
         std::vector<BatchReader::ReadRequest> readRequests;
+        std::vector<size_t> entryOffsets;
+        std::vector<size_t> keys;
+        std::vector<BatchReader::ReadRequest> compressedReadRequests;
         std::vector<size_t> requestFirstIds;
         bool isIdLoad;
         bool isPrefetched;

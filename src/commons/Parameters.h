@@ -94,6 +94,7 @@ public:
     static const unsigned int DBTYPE_EXTENDED_GPU = 8;
     static const unsigned int DBTYPE_EXTENDED_SET = 16;
     static const unsigned int DBTYPE_EXTENDED_AUX_SEQ = 32;
+    static const unsigned int DBTYPE_EXTENDED_LINFINITY = 64;
 
     // don't forget to add new database types to DBReader::getDbTypeName and Parameters::PARAM_OUTPUT_DBTYPE
 
