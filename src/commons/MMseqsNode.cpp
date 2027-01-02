@@ -158,6 +158,16 @@ void MMseqsNode::publishRunFile(const std::string &file, const std::string &cont
     FileUtil::publishFile(file, runId + content);
 }
 
+// false without a file of an earlier run
+bool MMseqsNode::republishRunFile(const std::string &file) {
+    const std::string content = readPublishedFile(file);
+    if (content.empty()) {
+        return false;
+    }
+    publishRunFile(file, content.substr(content.find('\n') + 1));
+    return true;
+}
+
 std::string MMseqsNode::gatherRunFiles(const std::string &prefix, unsigned int firstNode) {
     std::vector<std::string> nodeContents(nodeCount);
 #pragma omp parallel for schedule(dynamic, 1)
@@ -194,7 +204,8 @@ static uint64_t getExchangeFileMagic() {
 }
 
 uint64_t MMseqsNode::getRecordChecksum(const char *data, size_t size) {
-    return XXH64(data, size, getExchangeFileMagic());
+    // a restarted run reads S3 objects again
+    return XXH64(data, size, S3Client::isEnabled() ? 0 : getExchangeFileMagic());
 }
 
 void MMseqsNode::checkRecordChecksum(const char *data, size_t size, uint64_t checksum, const char *fileName, size_t fileOffset) {
@@ -409,8 +420,9 @@ void MMseqsNode::writeExchangeFile(const std::string &fileName, uint64_t fileNum
     if (indexFile.empty()) {
         return;
     }
+    // the magic of the file and of the line
     std::vector<uint64_t> words(line);
-    words.back() = getExchangeFileMagic();
+    std::fill(words.end() - 2, words.end(), getExchangeFileMagic());
     size_t lineSize = words.size() * sizeof(uint64_t);
     time_t failedSince = 0;
     unsigned int attempts = 0;
@@ -427,8 +439,16 @@ void MMseqsNode::writeExchangeFile(const std::string &fileName, uint64_t fileNum
     }
 }
 
+// the files of an earlier run keep their magic
+void MMseqsNode::republishExchangeIndex(const std::string &indexFile, size_t wordsPerLine, std::vector<uint64_t> &lines) {
+    for (size_t word = wordsPerLine - 1; word < lines.size(); word += wordsPerLine) {
+        lines[word] = getExchangeFileMagic();
+    }
+    FileUtil::publishFile(indexFile, std::string((const char *) lines.data(), lines.size() * sizeof(uint64_t)));
+}
+
 int MMseqsNode::tryOpenExchangeFile(const std::string &file, size_t expectedSize, uint64_t fileNumber,
-                                    size_t &observedSize, uint64_t &observedFileNumber, int &lastError, int openFlags) {
+                                    size_t &observedSize, uint64_t &observedFileNumber, int &lastError, int openFlags, uint64_t magic) {
     observedSize = SIZE_MAX;
     observedFileNumber = UINT64_MAX;
     lastError = 0;
@@ -443,7 +463,7 @@ int MMseqsNode::tryOpenExchangeFile(const std::string &file, size_t expectedSize
         if (observedSize == expectedSize) {
             ExchangeFileHeader header;
             bool isRead = FileUtil::tryPreadAll(fd, (char *) &header, sizeof(header), 0, lastError) == sizeof(header);
-            if (isRead && header.magic == getExchangeFileMagic()) {
+            if (isRead && header.magic == ((magic == 0) ? getExchangeFileMagic() : magic)) {
                 observedFileNumber = header.fileNumber;
                 if (observedFileNumber == fileNumber) {
                     return fd;
@@ -457,7 +477,7 @@ int MMseqsNode::tryOpenExchangeFile(const std::string &file, size_t expectedSize
     return -1;
 }
 
-int MMseqsNode::waitForExchangeFile(const std::string &file, size_t size, uint64_t fileNumber) {
+int MMseqsNode::waitForExchangeFile(const std::string &file, size_t size, uint64_t fileNumber, uint64_t magic) {
     Timer timer;
     time_t failedSince = 0;
     unsigned int attempts = 0;
@@ -465,7 +485,7 @@ int MMseqsNode::waitForExchangeFile(const std::string &file, size_t size, uint64
         size_t observedSize;
         uint64_t observedFileNumber;
         int lastError;
-        int fd = tryOpenExchangeFile(file, size, fileNumber, observedSize, observedFileNumber, lastError, O_RDWR);
+        int fd = tryOpenExchangeFile(file, size, fileNumber, observedSize, observedFileNumber, lastError, O_RDWR, magic);
         if (fd >= 0) {
             return fd;
         }

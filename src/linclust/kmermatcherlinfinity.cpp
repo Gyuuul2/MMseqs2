@@ -177,6 +177,8 @@ struct KeySplit {
 struct KmerExchange {
     std::string db;
     std::string pref;
+    // a restart needs the same, empty without S3
+    std::string settings;
     size_t hashRangeCount;
     size_t nodeHashRangeCount;
     size_t passHashRangeCount;
@@ -436,9 +438,13 @@ static void writeExchangeLine(const KmerExchange &kmerExchange, ExchangeWriter &
     // keep own rows local until a line fails
     const bool isLocal = writer.ownEnd > writer.ownBegin && localTmp.exchangeLineCounts[type] == first / writer.columnCount
                          && (ownSize == 0 || reserveLocalTmp(localTmp, localTmp.exchangeFds[type], localTmp.directory + "/" + FileUtil::baseName(writer.name), ownOffset, ownSize));
+    // a restarted run has no local rows
+    const bool isForRestart = S3Client::isEnabled() && type == EXCHANGE_REPS;
     if (isLocal) {
         localTmp.exchangeLineCounts[type]++;
-        S3Client::addHole(fileno(writer.file), ownOffset, ownSize);
+        if (isForRestart == false) {
+            S3Client::addHole(fileno(writer.file), ownOffset, ownSize);
+        }
     }
     // join small columns, each write locks
     const size_t joinSize = 1024 * 1024;
@@ -452,6 +458,9 @@ static void writeExchangeLine(const KmerExchange &kmerExchange, ExchangeWriter &
 #pragma omp for schedule(dynamic, columnsPerWrite)
         for (size_t i = 0; i < columns.size(); i++) {
             int fd = (isLocal && i >= writer.ownBegin && i < writer.ownEnd) ? localTmp.exchangeFds[type] : fileno(writer.file);
+            if (isForRestart && fd != fileno(writer.file)) {
+                kmerExchange.batchWriter->write(fileno(writer.file), writer.name.c_str(), columns[i].data(), columns[i].size(), writer.offsets[first + i]);
+            }
             if (fd != joinedFd || joinedEnd != writer.offsets[first + i] || joined.size() >= joinSize) {
                 kmerExchange.batchWriter->write(joinedFd, writer.name.c_str(), joined.data(), joined.size(), joinedEnd - joined.size());
                 joined.clear();
@@ -472,7 +481,7 @@ static std::string closeExchangeWriter(const KmerExchange &kmerExchange, Exchang
     if (S3Client::isEnabled() == false) {
         MMseqsNode::checkExchangeFile(writer.name, size, writer.fileNumber, "after writing", true);
     }
-    return SSTR(size) + "\t" + SSTR(writer.size) + "\t" + SSTR(writer.offsets.size() / writer.columnCount) + "\n";
+    return SSTR(size) + "\t" + SSTR(writer.size) + "\t" + SSTR(writer.offsets.size() / writer.columnCount) + kmerExchange.settings + "\n";
 }
 
 static std::string getSeedMemberName(const KmerExchange &kmerExchange, size_t node) {
@@ -491,7 +500,12 @@ static void closePrefFile(const KmerExchange &kmerExchange, PrefFileWriter &pref
 
 static void readExchangeSources(KmerExchange &kmerExchange, const std::string &lines, ExchangeType type, std::vector<ExchangeSource> &sources, const LocalTmp &localTmp) {
     const std::string doneFile = kmerExchange.pref + "." + EXCHANGE_TYPE_NAMES[type] + ".done";
-    const std::string barrierLines = MMseqsNode::barrier(doneFile, lines);
+    // no lines if an earlier run finished the phase
+    const std::string barrierLines = lines.empty() ? MMseqsNode::waitForRunFile(doneFile) : MMseqsNode::barrier(doneFile, lines);
+    if (barrierLines.find(kmerExchange.settings + "\n") == std::string::npos) {
+        Debug(Debug::ERROR) << "Cannot go on after " << doneFile << ": the earlier run had other settings, memory or number of nodes. Delete " << kmerExchange.pref << ".* to start again\n";
+        EXIT(EXIT_FAILURE);
+    }
     sources.resize(MMseqsNode::nodeCount);
     char *line = const_cast<char *>(barrierLines.c_str());
     for (size_t node = 0; node < sources.size(); node++) {
@@ -1853,7 +1867,19 @@ void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatr
     localTmp.recordFileName = par.localTmp + "/" + FileUtil::baseName(kmerExchange.pref) + ".records." + SSTR(rank);
 
     const size_t passCount = std::max(static_cast<size_t>(4), (totalKmers * sizeof(PackedKmerPosition) / nodeCount + smallestMemoryLimit / 3 - 1) / (smallestMemoryLimit / 3));
-    if (kmerExchange.hasSeedMembers) {
+    size_t firstPhase = 1;
+    if (S3Client::isEnabled()) {
+        kmerExchange.settings = "\t" + SSTR(nodeCount) + "\t" + SSTR(roundCount) + "\t" + SSTR(passCount) + "\t" + SSTR(targetSplitCount) + "\t" + SSTR(totalKmers) + "\t" + par.createParameterString(par.kmermatcher);
+        if (MMseqsNode::isMaster() && MMseqsNode::republishRunFile(kmerExchange.pref + ".reps.done") && MMseqsNode::republishRunFile(kmerExchange.pref + ".candidates.done")) {
+            firstPhase = MMseqsNode::republishRunFile(kmerExchange.pref + ".partition_counts.done") ? 4 : 3;
+        }
+        // the line of the master comes first
+        firstPhase = Util::fast_atoi<size_t>(MMseqsNode::barrier(kmerExchange.pref + ".first_phase", SSTR(firstPhase) + "\n").c_str());
+        if (firstPhase > 1) {
+            printPhase(kmerExchange, std::min(firstPhase, static_cast<size_t>(3) + kmerExchange.hasSizeClasses), "go on after the finished phases of an earlier run");
+        }
+    }
+    if (kmerExchange.hasSeedMembers && firstPhase == 1) {
         printPhase(kmerExchange, 0, "send the seed members of the representatives");
         sendSeedMembers(kmerExchange, seqDbr, localTmp, memoryLimit, par.threads);
         MMseqsNode::barrier(kmerExchange.pref + ".seed_members.done");
@@ -1930,7 +1956,7 @@ void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatr
     std::vector<KeySplit> keySplits;
     SendSplit sendSplit;
     std::vector<ExchangeSource> candidateSources;
-    {
+    if (firstPhase == 1) {
         printPhase(kmerExchange, 1, ("extract the k-mers of " + SSTR(representativeCount) + " representatives and send the representative candidates of each k-mer").c_str());
         std::vector<std::vector<char> > columns(hashRangeCount);
         std::string keySplitLines;
@@ -2015,6 +2041,9 @@ void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatr
         Util::releasePages(records + keptEnd, (recordCapacity - keptEnd) * sizeof(PackedKmerPosition));
         readExchangeSources(kmerExchange, closeExchangeWriter(kmerExchange, candidateWriter) + keySplitLines, EXCHANGE_CANDIDATES, candidateSources, localTmp);
         MMseqsNode::printPhaseTime("sending candidates", timer);
+    } else {
+        kmerExchange.batchWriter = new BatchWriter(memoryLimit / 16, par.threads, S3Client::OBJECT_FD);
+        readExchangeSources(kmerExchange, "", EXCHANGE_CANDIDATES, candidateSources, localTmp);
     }
 
     for (size_t node = 0; node < nodeCount; node++) {
@@ -2024,6 +2053,12 @@ void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatr
     kmerExchange.nodeKeySplitOffsets.push_back(kmerExchange.keySplitNodes.size());
     const size_t keySplitCount = kmerExchange.keySplitNodes.size();
     const size_t firstKeySplit = kmerExchange.nodeKeySplitOffsets[rank];
+    // key splits of an earlier run
+    for (size_t i = firstKeySplit + keySplits.size(); i < kmerExchange.nodeKeySplitOffsets[rank + 1]; i++) {
+        const size_t firstKey = kmerExchange.keySplitKeys[2 * i];
+        const size_t split = std::upper_bound(kmerExchange.sendSplitOffsets.begin(), kmerExchange.sendSplitOffsets.end(), firstKey) - kmerExchange.sendSplitOffsets.begin() - 1;
+        keySplits.push_back(KeySplit(firstKey, kmerExchange.keySplitKeys[2 * i + 1], split));
+    }
     // pref files in first key order
     std::vector<std::pair<size_t, size_t> > keySplitOrder;
     for (size_t keySplit = 0; keySplit < keySplitCount; keySplit++) {
@@ -2046,15 +2081,17 @@ void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatr
     }
 
     std::vector<ExchangeSource> repSources;
-    {
+    if (firstPhase == 1) {
         printPhase(kmerExchange, 2, "pick the representatives of each k-mer");
         readExchangeSources(kmerExchange, writeHashRangeReps(kmerExchange, localTmp, candidateSources, memoryLimit / 16, threads), EXCHANGE_REPS, repSources, localTmp);
         removeExchange(kmerExchange, candidateSources[rank]);
         MMseqsNode::printPhaseTime("picking representatives", timer);
+    } else {
+        readExchangeSources(kmerExchange, "", EXCHANGE_REPS, repSources, localTmp);
     }
 
     std::vector<ExchangeSource> partitionSources;
-    {
+    if (firstPhase <= 3) {
         printPhase(kmerExchange, 3, "write the candidate pairs");
         progress = MMseqsNode::PrintedProgress();
         size_t pairMemorySize = std::max(static_cast<size_t>(1), std::min(maxRecordCount * kmerExchange.maxRepCount, memoryLimit / 4 / sizeof(uint128))) * sizeof(uint128);
@@ -2153,6 +2190,9 @@ void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatr
         readExchangeSources(kmerExchange, closeExchangeWriter(kmerExchange, partitionWriter), EXCHANGE_PARTITION_COUNTS, partitionSources, localTmp);
         removeExchange(kmerExchange, repSources[rank]);
         MMseqsNode::printPhaseTime("writing candidate pairs", timer);
+    } else {
+        free(records);
+        readExchangeSources(kmerExchange, "", EXCHANGE_PARTITION_COUNTS, partitionSources, localTmp);
     }
 
     // empty without size classes
@@ -2185,7 +2225,10 @@ void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatr
         writeSizeClasses(kmerExchange, partitionSources, nodePartitionOffsets[rank], nodePartitionOffsets[rank + 1], memoryLimit / 16, threads);
         MMseqsNode::barrier(kmerExchange.pref + ".size_classes");
     }
-    removeExchange(kmerExchange, partitionSources[rank]);
+    // a restart in this phase reads the objects again
+    if (S3Client::isEnabled() == false) {
+        removeExchange(kmerExchange, partitionSources[rank]);
+    }
     if (kmerExchange.hasSeedMembers) {
         kmerExchange.batchWriter->remove(getSeedMemberName(kmerExchange, rank), std::vector<std::string>());
     }
@@ -2214,7 +2257,8 @@ void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatr
         }
         FileUtil::publishFile(kmerExchange.pref + ".partitions", partitions);
         DBWriter::writeDbtypeFile(kmerExchange.pref.c_str(), DBReader<DBKeyType>::setExtendedDbtype(Parameters::DBTYPE_PREFILTER_RES, Parameters::DBTYPE_EXTENDED_LINFINITY), false);
-        const char *barriers[] = { ".memory", ".seed_members.done", ".candidates.done", ".reps.done", ".partition_counts.done", ".partition_sizes", ".size_classes" };
+        // no restart without the reps file
+        const char *barriers[] = { ".reps.done", ".memory", ".first_phase", ".seed_members.done", ".candidates.done", ".partition_counts.done", ".partition_sizes", ".size_classes" };
         for (size_t i = 0; i < ARRAY_SIZE(barriers); i++) {
             FileUtil::remove((kmerExchange.pref + barriers[i]).c_str());
         }

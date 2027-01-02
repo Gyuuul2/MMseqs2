@@ -18,7 +18,7 @@
 #include <omp.h>
 #endif
 
-static const size_t PAIR_LINE_WORDS = 6;
+static const size_t PAIR_LINE_WORDS = 7;
 static const int THREADS_PER_FETCH = 16;
 // the last requests of a read overlap with the next reads
 static const size_t SEGMENT_READERS = 4;
@@ -563,6 +563,8 @@ struct NodeState {
     std::string assignedName;
     size_t assignedFiles = 0;
     size_t removedAssignedFiles = 0;
+    // the assigned files stay until the end
+    bool isRestartable = false;
     PairFileReader assignedReader;
     std::vector<uint64_t> assignedWords;
     bool isAssignedRead = false;
@@ -813,7 +815,7 @@ static void copyMisses(NodeState &s, const std::vector<DBKeyType> &keys, const s
 }
 
 static void writePairFile(const std::string &name, size_t &count, const char *data, size_t size, uint64_t order, bool isLast, uint64_t readFiles) {
-    std::vector<uint64_t> line = { count, size, order, isLast, readFiles, 0 };
+    std::vector<uint64_t> line = { count, size, order, isLast, readFiles, 0, 0 };
     MMseqsNode::writeExchangeFile(name + "." + SSTR(count), count, data, size, name, line);
     count++;
 }
@@ -824,10 +826,16 @@ static bool readPairFile(PairFileReader &reader, std::vector<uint64_t> &words, b
         return false;
     }
     std::string file = reader.index.file + "." + SSTR(reader.count);
-    int fd = MMseqsNode::waitForExchangeFile(file, MMseqsNode::EXCHANGE_FILE_HEADER_SIZE + line[1], reader.count);
+    int fd = MMseqsNode::waitForExchangeFile(file, MMseqsNode::EXCHANGE_FILE_HEADER_SIZE + line[1], reader.count, line[5]);
     size_t begin = words.size();
     words.resize(begin + line[1] / sizeof(uint64_t));
-    FileUtil::preadAll(fd, file.c_str(), reinterpret_cast<char *>(words.data() + begin), line[1], MMseqsNode::EXCHANGE_FILE_HEADER_SIZE);
+    char *data = reinterpret_cast<char *>(words.data() + begin);
+    const size_t partSize = 1024 * 1024;
+    // a restart reads all files of the earlier run
+#pragma omp taskloop grainsize(1) shared(line, file)
+    for (size_t pos = 0; pos < line[1]; pos += partSize) {
+        FileUtil::preadAll(fd, file.c_str(), data + pos, std::min(partSize, line[1] - pos), MMseqsNode::EXCHANGE_FILE_HEADER_SIZE + pos);
+    }
     close(fd);
     if (removeFile) {
         FileUtil::remove(file.c_str());
@@ -1118,7 +1126,7 @@ static void splitPrefBySizeClass(NodeState &s) {
 }
 
 static bool isRepExchangeNext(const NodeState &s) {
-    return s.batchCount > 1 && s.pref.batch + 1 < s.batchCount && s.getTargetRange(s.pref.batch + 1) % s.groupBatches == 0
+    return s.batchCount > 1 && s.pref.batch + 1 < s.batchCount && (s.segmentReaders.empty() || s.getTargetRange(s.pref.batch + 1) % s.groupBatches == 0)
            && s.pref.nextPartition == s.pref.partitionEnd && s.nextPrefRecord == s.prefRecords.size();
 }
 
@@ -1451,8 +1459,8 @@ static void startGroup(NodeState &s, size_t firstBatch) {
     const size_t targetRangeCount = s.targetKeyOffsets.size() - 1;
     s.nextGroup = RepGroup();
     s.nextGroup.firstBatch = firstBatch;
-    // no group follows the last batch
-    s.nextGroup.batchEnd = std::min(firstBatch + s.groupBatches, (firstBatch / targetRangeCount + 1) * targetRangeCount);
+    // a restart can begin inside a group, no group follows the last batch
+    s.nextGroup.batchEnd = std::min(firstBatch + s.groupBatches - s.getTargetRange(firstBatch) % s.groupBatches, (firstBatch / targetRangeCount + 1) * targetRangeCount);
     if (firstBatch < s.batchCount) {
         __atomic_store_n(&s.nextGroupState, NodeState::WAITING, __ATOMIC_RELEASE);
     }
@@ -1984,8 +1992,34 @@ static void writeAssigned(NodeState &s, ClusterPair *pairs, size_t pairCount, bo
     for (size_t part = 0; part < parts.size(); part++) {
         std::copy(parts[part].begin(), parts[part].end(), reinterpret_cast<char *>(data) + header[1 + part]);
     }
-    writePairFile(s.assignedName, s.assignedFiles, reinterpret_cast<const char *>(data), words * sizeof(uint64_t), s.clusteredOrder, isLast, 0);
+    // a restart needs all files of a step
+    const bool isStepEnd = pairs + pairCount == s.stepPairs + s.stepPairCount;
+    writePairFile(s.assignedName, s.assignedFiles, reinterpret_cast<const char *>(data), words * sizeof(uint64_t), s.clusteredOrder, isLast, isStepEnd);
     delete[] data;
+}
+
+// takes over the complete steps of an earlier run, returns the order they reach
+static uint64_t reuseAssigned(NodeState &s) {
+    const std::string index = FileUtil::readFile(s.assignedName);
+    std::vector<uint64_t> lines(index.size() / sizeof(uint64_t));
+    memcpy(lines.data(), index.data(), lines.size() * sizeof(uint64_t));
+    // stop at a line of another run
+    size_t count = 0;
+    uint64_t order = 0;
+    for (uint64_t *line = lines.data(); (count + 1) * PAIR_LINE_WORDS <= lines.size() && line[0] == count && line[6] == lines[6]; line += PAIR_LINE_WORDS) {
+        count++;
+        s.assignedFiles = line[4] ? count : s.assignedFiles;
+        order = line[4] ? line[2] : order;
+        // this run writes the end again
+        line[3] = 0;
+    }
+    // also a file without a line
+    for (size_t file = s.assignedFiles; file <= count; file++) {
+        FileUtil::remove((s.assignedName + "." + SSTR(file)).c_str());
+    }
+    lines.resize(s.assignedFiles * PAIR_LINE_WORDS);
+    MMseqsNode::republishExchangeIndex(s.assignedName, PAIR_LINE_WORDS, lines);
+    return order;
 }
 
 static void writeStepPairs(NodeState &s, bool isLast) {
@@ -2448,7 +2482,7 @@ static bool clusterAccepted(NodeState &s) {
         }
         readFiles = std::min(readFiles, static_cast<size_t>(log.reader.readFiles));
     }
-    for (; s.removedAssignedFiles < std::min(readFiles, s.assignedFiles); s.removedAssignedFiles++) {
+    for (; s.isRestartable == false && s.removedAssignedFiles < std::min(readFiles, s.assignedFiles); s.removedAssignedFiles++) {
         FileUtil::remove((s.assignedName + "." + SSTR(s.removedAssignedFiles)).c_str());
     }
 
@@ -4410,7 +4444,9 @@ int align2clustLinfinity(Parameters &par) {
         FileUtil::makeDir(requestsName.c_str());
         FileUtil::makeDir(servedName.c_str());
     }
-    if (MMseqsNode::isMaster() && MMseqsNode::nodeCount > 1) {
+    const std::string settingsFile = s.clu + ".settings";
+    const bool hasEarlierRun = MMseqsNode::isMaster() && S3Client::isEnabled() && MMseqsNode::republishRunFile(settingsFile);
+    if (MMseqsNode::isMaster() && MMseqsNode::nodeCount > 1 && hasEarlierRun == false) {
         FileUtil::publishFile(s.assignedName, "");
     }
     size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
@@ -4592,6 +4628,29 @@ int align2clustLinfinity(Parameters &par) {
         s.endOrder += (s.batchCount - 1) * s.paddedSize;
         Debug(Debug::INFO) << "The sequences of a node do not fit in memory. Aligning them in " << s.batchCount << " batches\n";
     }
+    // a restart needs the same batches and pairs
+    std::string settings = SSTR(MMseqsNode::nodeCount);
+    for (size_t targetRange = 1; targetRange <= targetRangeCount; targetRange++) {
+        settings += "\t" + SSTR(s.targetKeyOffsets[targetRange]);
+    }
+    settings += "\t" + par.db2 + "\t" + par.createParameterString(par.align2clust);
+    if (hasEarlierRun && MMseqsNode::waitForRunFile(settingsFile) != settings) {
+        Debug(Debug::ERROR) << "Cannot go on after " << s.assignedName << ": the earlier run had other settings, memory or number of nodes. Delete " << settingsFile << " and "
+                            << s.assignedName << "* to start again\n";
+        EXIT(EXIT_FAILURE);
+    }
+    s.isRestartable = S3Client::isEnabled() && MMseqsNode::nodeCount > 1 && s.batchCount > 1;
+    if (s.isRestartable) {
+        const uint64_t order = hasEarlierRun ? reuseAssigned(s) : 0;
+        if (MMseqsNode::isMaster() && hasEarlierRun == false) {
+            MMseqsNode::publishRunFile(settingsFile, settings);
+        }
+        // the line of the master comes first
+        std::vector<size_t> row;
+        parseNumbers(MMseqsNode::barrier(s.clu + ".first_batch", SSTR((order + s.paddedSize - s.dbSize) / s.paddedSize) + "\t" + SSTR(s.assignedFiles) + "\n").c_str(), row);
+        s.pref.batch = row[0] - 1;
+        s.assignedFiles = row[1];
+    }
     std::string pairsName = s.clu + "_cluster_pairs";
     // assigned keys are not read during a flush
     s.pairWriter = new MMseqsNode::ClusterPairWriter(pairsName, (s.batchCount > 1) ? s.maxFilePairs / 16 : s.maxFilePairs, ClusterPair::compareByRep, nodeKeyOffsets, &balancedKeyOffsets);
@@ -4649,6 +4708,15 @@ int align2clustLinfinity(Parameters &par) {
     }
     const char *sequenceType = isSubset ? " representatives" : " sequences";
     Debug(Debug::INFO) << "Aligning the candidate pairs of " << representatives << sequenceType << " on " << s.alignNodes << " of " << MMseqsNode::nodeCount << " nodes and clustering the accepted pairs on node 0\n";
+    if (s.assignedFiles > 0) {
+        Debug(Debug::INFO) << "Going on after " << s.pref.batch + 1 << " of " << s.batchCount << " batches of an earlier run\n";
+#pragma omp parallel
+#pragma omp single
+        while (s.assignedReader.count < s.assignedFiles) {
+            readAssigned(s);
+        }
+        s.clusteredMembers = Util::countSetBits(s.covered.bits, 0, s.dbSize);
+    }
     if (isAligning && s.classCount > 1) {
         // the threads decode the pref partitions as tasks
 #pragma omp parallel
@@ -4789,12 +4857,15 @@ int align2clustLinfinity(Parameters &par) {
     FileUtil::remove((s.clu + ".cluster_samples." + SSTR(MMseqsNode::rank)).c_str());
     if (MMseqsNode::isMaster()) {
         DBWriter::writeDbtypeFile(s.clu.c_str(), DBReader<DBKeyType>::setExtendedDbtype(Parameters::DBTYPE_CLUSTER_RES, Parameters::DBTYPE_EXTENDED_LINFINITY), false);
+        // no restart without the settings
+        FileUtil::remove(settingsFile.c_str());
         for (; s.removedAssignedFiles < s.assignedFiles; s.removedAssignedFiles++) {
             FileUtil::remove((s.assignedName + "." + SSTR(s.removedAssignedFiles)).c_str());
         }
         FileUtil::remove(s.assignedName.c_str());
         FileUtil::remove((s.clu + ".memory").c_str());
         FileUtil::remove((s.clu + ".block_cache").c_str());
+        FileUtil::remove((s.clu + ".first_batch").c_str());
         rmdir(requestsName.c_str());
         rmdir(servedName.c_str());
     }

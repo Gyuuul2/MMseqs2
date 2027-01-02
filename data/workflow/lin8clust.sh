@@ -38,13 +38,26 @@ removeLeftovers() {
     removeFiles "$@"
 }
 
+# kmermatcher with --s3-tmp goes on after its finished phases
+removePrefLeftovers() {
+    case "$RMDB_PAR" in
+        *"--s3-tmp "*) [ ! -s "$1.reps.done" ] || return 0 ;;
+    esac
+    removeLeftovers "$1" "$1."*
+}
+
 removeClusterDb() {
     rm -rf "$1_sequence_requests" "$1_served_sequences"
     removeLeftovers "$1" "$1.dbtype" "$1.index" "$1.index."[0-9] "$1.index."[0-9][0-9] "$1.index."[0-9][0-9][0-9] "$1."[0-9] "$1."[0-9][0-9] "$1."[0-9][0-9][0-9]
-    for FILE in "$1.memory" "$1.block_cache" "$1.merged" "$1.cluster_samples" "$1.cluster_key_offsets" "$1_by_member" "$1_by_rep" "$1_accepted" "$1_assigned_keys" \
+    for FILE in "$1.memory" "$1.block_cache" "$1.merged" "$1.cluster_samples" "$1.cluster_key_offsets" "$1.first_batch" "$1_by_member" "$1_by_rep" "$1_accepted" \
         "$1_clustered_sets" "$1_cluster_pairs" "$1_sequence_requests" "$1_served_sequences" "$1_rep_lists" "$1_reps"; do
         removeFiles "$FILE" "$FILE."[0-9]* "$FILE.read."[0-9]* "$FILE.index" "$FILE.index."[0-9]* "$FILE.bins" "$FILE.bins."[0-9]* "$FILE.bins.read."[0-9]* "$FILE.bits."[0-9]*
     done
+    # align2clust with --s3-tmp goes on after its finished batches
+    case "$RMDB_PAR" in
+        *"--s3-tmp "*) [ ! -s "$1.settings" ] || return 0 ;;
+    esac
+    removeFiles "$1.settings" "$1_assigned_keys" "$1_assigned_keys."[0-9]*
 }
 
 [ "$#" -ne 3 ] && echo "Please provide <sequenceDB> <outDB> <tmp>" && exit 1;
@@ -95,7 +108,7 @@ fi
 # 1. k-mer matching
 if notExists "${TMP_PATH}/pref.dbtype" && notExistsBeforeRefinement "${CLUDB}.dbtype"; then
     printStep "round 1 of ${LINCLUST_ITERATIONS}, kmermatcher, find candidate pairs that share k-mers"
-    removeLeftovers "${TMP_PATH}/pref" "${TMP_PATH}/pref."*
+    removePrefLeftovers "${TMP_PATH}/pref"
     # shellcheck disable=SC2086
     $RUNNER "$MMSEQS" kmermatcher "$INPUT" "${TMP_PATH}/pref" ${KMERMATCHER_PAR} \
         || fail "kmermatcher died"
@@ -116,6 +129,7 @@ else
 fi
 # remove leftover S3 exchange objects
 removeDb "$RMDB_PAR" "${CLUDB}_reps" "${CLUDB}_rep_lists" "${CLUDB}_cluster_pairs"
+removeFiles "${CLUDB}.settings" "${CLUDB}_assigned_keys" "${CLUDB}_assigned_keys."[0-9]*
 if [ -n "$REMOVE_TMP" ]; then
     removeDb "$RMDB_PAR" "${TMP_PATH}/pref"
 fi
@@ -160,7 +174,7 @@ if [ "$LINCLUST_ITERATIONS" -ge 2 ]; then
 
     if notExists "${TMP_PATH}/pref_rep.dbtype" && notExists "${TMP_PATH}/clu_rep.dbtype"; then
         printStep "round 2 of ${LINCLUST_ITERATIONS}, kmermatcher, find candidate pairs that share k-mers"
-        removeLeftovers "${TMP_PATH}/pref_rep" "${TMP_PATH}/pref_rep."*
+        removePrefLeftovers "${TMP_PATH}/pref_rep"
         # shellcheck disable=SC2086
         $RUNNER "$MMSEQS" kmermatcher "${TMP_PATH}/input_rep" "${TMP_PATH}/pref_rep" ${KMERMATCHER_PAR2} \
             || fail "kmermatcher (representatives) died"
@@ -202,6 +216,7 @@ if [ "$LINCLUST_ITERATIONS" -ge 2 ]; then
     fi
     # remove leftover S3 exchange objects
     removeDb "$RMDB_PAR" "${TMP_PATH}/clu_rep_reps" "${TMP_PATH}/clu_rep_rep_lists" "${TMP_PATH}/clu_rep_cluster_pairs"
+    removeFiles "${TMP_PATH}/clu_rep.settings" "${TMP_PATH}/clu_rep_assigned_keys" "${TMP_PATH}/clu_rep_assigned_keys."[0-9]*
     if [ -n "$REMOVE_TMP" ]; then
         removeDb "$RMDB_PAR" "${TMP_PATH}/pref_rep"
         removeDb "$VERBOSITY" "${TMP_PATH}/input_rep"

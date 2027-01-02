@@ -55,6 +55,7 @@ public:
     };
 
     static void publishRunFile(const std::string &file, const std::string &content);
+    static bool republishRunFile(const std::string &file);
     static std::string waitForRunFile(const std::string &file);
     static std::string gatherRunFiles(const std::string &prefix, unsigned int firstNode = MASTER);
 
@@ -80,9 +81,11 @@ public:
     static FILE *createExchangeFile(const std::string &fileName, uint64_t fileNumber);
     static void writeExchangeFile(const std::string &fileName, uint64_t fileNumber, const char *data, size_t size, const std::string &indexFile,
                                   const std::vector<uint64_t> &line);
+    static void republishExchangeIndex(const std::string &indexFile, size_t wordsPerLine, std::vector<uint64_t> &lines);
     static int tryOpenExchangeFile(const std::string &file, size_t expectedSize, uint64_t fileNumber,
-                                   size_t &observedSize, uint64_t &observedFileNumber, int &lastError, int openFlags = 0);
-    static int waitForExchangeFile(const std::string &file, size_t size, uint64_t fileNumber);
+                                   size_t &observedSize, uint64_t &observedFileNumber, int &lastError, int openFlags = 0, uint64_t magic = 0);
+    // without a magic the file is of this run
+    static int waitForExchangeFile(const std::string &file, size_t size, uint64_t fileNumber, uint64_t magic = 0);
     static uint64_t getRecordChecksum(const char *data, size_t size);
     static std::string describeExchangeFile(size_t size, size_t observedSize, uint64_t fileNumber, uint64_t observedFileNumber, int error);
     static void checkRecordChecksum(const char *data, size_t size, uint64_t checksum, const char *fileName, size_t fileOffset);
