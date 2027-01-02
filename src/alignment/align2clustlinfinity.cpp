@@ -111,6 +111,10 @@ struct PrefRecord {
     static bool compareByRep(const PrefRecord &first, const PrefRecord &second) {
         return first.rep < second.rep;
     }
+
+    static bool compareByTargetCount(const PrefRecord &first, const PrefRecord &second) {
+        return first.targetCount > second.targetCount || (first.targetCount == second.targetCount && first.rep < second.rep);
+    }
 };
 
 // misses stay valid until the next loadData
@@ -125,6 +129,9 @@ struct Fetch {
     int state = FREE;
     size_t number = 0;
     uint64_t orderBase = 0;
+    // SIZE_MAX if the records are not deferred
+    size_t firstDeferredRecord = SIZE_MAX;
+    size_t firstDeferredTarget = 0;
     // rep key, target count, targets
     std::vector<uint64_t> records;
     std::vector<size_t> recordOffsets;
@@ -331,6 +338,7 @@ struct ThreadAligners {
     Aligners aligners;
     UngappedBatch ungappedLanes;
     std::vector<ClusterPair> pairs;
+    std::vector<SwipeSeed> swipeSeeds;
     // batches with targets in the SWIPE lanes
     std::vector<size_t> laneBatches;
     std::vector<size_t> repMemberCheckOffsets;
@@ -465,6 +473,19 @@ struct NodeState {
     size_t nextFilteredRecord = 0;
     size_t nextFilteredTarget = 0;
     size_t filterRecordCount;
+    // 2 with a second SWIPE pass per class
+    size_t swipePassCount = 1;
+    bool isRecordDeferred = false;
+    // the clustering still reads the records before deferredBegin
+    PrefRecord *deferredRecords = NULL;
+    size_t maxDeferredRecords = 0;
+    size_t deferredBegin = 0;
+    size_t deferredCount = 0;
+    // UINT64_MAX for a rejected target
+    uint64_t *deferredTargets = NULL;
+    size_t maxDeferredTargets = 0;
+    size_t deferredTargetCount = 0;
+    std::vector<std::pair<DBKeyType, DBKeyType> > repToRecord;
 
     std::vector<Fetch> fetches;
     std::vector<FetchMemberCheck> fetchMemberChecks;
@@ -545,6 +566,7 @@ struct NodeState {
     unsigned int setClassIdx;
     size_t setsMemory = 0;
     size_t setsMemoryLimit;
+    size_t maxSetSize = SIZE_MAX;
     std::string setsName;
     MMseqsNode::ClusterPairWriter *pairWriter;
     MMseqsNode::PrintedProgress progress;
@@ -1356,6 +1378,14 @@ static void exchangeReps(NodeState &s) {
     startGroup(s, s.group.batchEnd);
 }
 
+static bool isDeferredPass(const NodeState &s, uint64_t order) {
+    return s.swipePassCount > 1 && order / s.paddedSize % 2 == 1;
+}
+
+static bool isDeferredPassNext(const NodeState &s) {
+    return s.nextPrefRecord == s.prefRecords.size() && s.deferredBegin < s.deferredCount && s.deferredRecords[s.deferredBegin].sizeClass >= s.nextClass;
+}
+
 static bool isFetchInFlight(NodeState &s) {
     bool isInFlight = false;
 #pragma omp critical (fetch)
@@ -1392,11 +1422,40 @@ static bool readNextPrefRecords(NodeState &s) {
         s.prefOrderBase = s.pref.batch * s.paddedSize;
         return true;
     }
+    if (isDeferredPassNext(s)) {
+        // remove the rejected targets and sort by target count
+        size_t kept = s.deferredBegin;
+        for (size_t i = s.deferredBegin; i < s.deferredCount; i++) {
+            PrefRecord record = s.deferredRecords[i];
+            uint64_t *targets = s.deferredTargets + record.targetOffset;
+            record.targetCount = std::remove(targets, targets + record.targetCount, UINT64_MAX) - targets;
+            if (record.targetCount > 0) {
+                s.deferredRecords[kept++] = record;
+            }
+        }
+        s.deferredCount = kept;
+        s.deferredTargetCount = 0;
+        SORT_SERIAL(s.deferredRecords + s.deferredBegin, s.deferredRecords + s.deferredCount, PrefRecord::compareByTargetCount);
+        s.repToRecord.clear();
+        for (; s.deferredBegin < s.deferredCount; s.deferredBegin++) {
+            PrefRecord record = s.deferredRecords[s.deferredBegin];
+            const uint64_t *targets = s.deferredTargets + record.targetOffset;
+            record.targetOffset = s.prefTargets.size();
+            s.prefTargets.insert(s.prefTargets.end(), targets, targets + record.targetCount);
+            s.prefRecords.push_back(record);
+            s.repToRecord.push_back(std::make_pair(record.rep, static_cast<DBKeyType>(s.deferredBegin)));
+        }
+        SORT_SERIAL(s.repToRecord.begin(), s.repToRecord.end());
+        if (s.prefRecords.empty() == false) {
+            s.prefOrderBase += s.paddedSize;
+            return true;
+        }
+    }
     if (s.nextClass == 0) {
         return false;
     }
     unsigned int sizeClass = s.nextClass - 1;
-    s.prefOrderBase = static_cast<uint64_t>(s.classCount - 1 - sizeClass) * s.paddedSize;
+    s.prefOrderBase = static_cast<uint64_t>(s.swipePassCount * (s.classCount - 1 - sizeClass)) * s.paddedSize;
     s.classReader->waitForReads();
     // records of rep, target count, targets
     s.prefTargets.swap(s.classWords);
@@ -1642,12 +1701,14 @@ static bool buildFetch(NodeState &s, Fetch &fetch, bool &isPrefRead) {
     fetch.records.clear();
     fetch.recordOffsets.clear();
     fetch.keys.clear();
+    fetch.firstDeferredRecord = SIZE_MAX;
     size_t size = 0;
     size_t range = SIZE_MAX;
     size_t blockRecords = 0;
     while (isPrefRead == false) {
         if (s.nextFilteredRecord == s.filteredRecords.size()) {
-            if (isRepExchangeNext(s) && (fetch.recordOffsets.empty() == false || isFetchInFlight(s))) {
+            // deferred targets are known after the first pass
+            if ((isDeferredPassNext(s) || isRepExchangeNext(s)) && (fetch.recordOffsets.empty() == false || isFetchInFlight(s))) {
                 break;
             }
             if (s.nextPrefRecord == s.prefRecords.size()) {
@@ -1670,6 +1731,15 @@ static bool buildFetch(NodeState &s, Fetch &fetch, bool &isPrefRead) {
             s.nextFilteredTarget = 0;
             continue;
         }
+        // a cut record keeps its decision
+        size_t firstTarget = s.nextFilteredTarget;
+        if (firstTarget == 0) {
+            s.isRecordDeferred = isDeferredPass(s, s.prefOrderBase) == false && s.deferredCount < s.maxDeferredRecords
+                                 && record.targetCount <= s.maxDeferredTargets - s.deferredTargetCount;
+        }
+        if (fetch.recordOffsets.empty() == false && (fetch.firstDeferredRecord != SIZE_MAX) != s.isRecordDeferred) {
+            break;
+        }
         size_t recordOffset = fetch.records.size();
         size_t recordSize = s.seqDbr.getSeqLenFromRange(range, record.rep) + 2;
         fetch.records.push_back(record.rep);
@@ -1688,6 +1758,15 @@ static bool buildFetch(NodeState &s, Fetch &fetch, bool &isPrefRead) {
         if (fetch.records.size() == recordOffset + 2) {
             fetch.records.resize(recordOffset);
         } else {
+            if (s.isRecordDeferred && firstTarget == 0) {
+                s.deferredRecords[s.deferredCount++] = { record.rep, record.sizeClass, s.deferredTargetCount, record.targetCount };
+                std::fill_n(s.deferredTargets + s.deferredTargetCount, record.targetCount, UINT64_MAX);
+                s.deferredTargetCount += record.targetCount;
+            }
+            if (s.isRecordDeferred && fetch.recordOffsets.empty()) {
+                fetch.firstDeferredRecord = s.deferredCount - 1;
+                fetch.firstDeferredTarget = firstTarget;
+            }
             fetch.orderBase = s.prefOrderBase;
             fetch.records[recordOffset + 1] = fetch.records.size() - recordOffset - 2;
             fetch.recordOffsets.push_back(recordOffset);
@@ -2042,6 +2121,14 @@ static void writeSetBlocks(NodeState &s) {
     setClass.wordCount = 0;
 }
 
+// deferred passes log the record index
+static DBKeyType getLogKey(const NodeState &s, const Fetch &fetch, DBKeyType rep) {
+    if (isDeferredPass(s, fetch.orderBase) == false) {
+        return rep;
+    }
+    return std::lower_bound(s.repToRecord.begin(), s.repToRecord.end(), std::make_pair(rep, static_cast<DBKeyType>(0)))->second;
+}
+
 // joins the unassigned members of each rep
 static void buildSets(NodeState &s, uint64_t doneOrder) {
     std::vector<AcceptedChunk> chunks;
@@ -2057,7 +2144,9 @@ static void buildSets(NodeState &s, uint64_t doneOrder) {
             if (i > 0 && records[i].order == records[i - 1].order) {
                 continue;
             }
-            set.assign(2, records[i].words[0] % s.paddedSize);
+            uint64_t order = records[i].words[0];
+            uint64_t rep = isDeferredPass(s, order) ? s.deferredRecords[order % s.paddedSize].rep : order % s.paddedSize;
+            set.assign(2, rep);
             for (size_t j = i; j < recordCount && records[j].order == records[i].order; j++) {
                 set.insert(set.end(), records[j].words + 2, records[j].words + 2 + records[j].words[1]);
             }
@@ -2077,12 +2166,12 @@ static uint64_t getClassOrder(const NodeState &s, const uint64_t *set) {
 }
 
 // same result as one set after the other
-static void clusterSets(NodeState &s) {
+static void clusterSets(NodeState &s, size_t minSetSize) {
     SetClass &setClass = s.setClasses[s.setClassIdx];
     std::string name = s.setsName + "." + SSTR(s.setClassIdx);
-    uint128 minOrder = static_cast<uint128>(1) << (64 + s.setClassIdx - 1);
+    uint128 minOrder = static_cast<uint128>(std::max(static_cast<size_t>(1) << (s.setClassIdx - 1), minSetSize)) << 64;
     std::vector<SetBlock> blocks;
-    for (size_t words = 0; setClass.blocks.empty() == false && words <= s.setsMemoryLimit / 4 / sizeof(uint64_t); words += blocks.back().size) {
+    for (size_t words = 0; setClass.blocks.empty() == false && setClass.blocks.top().order >= minOrder && words <= s.setsMemoryLimit / 4 / sizeof(uint64_t); words += blocks.back().size) {
         blocks.push_back(setClass.blocks.top());
         setClass.blocks.pop();
     }
@@ -2246,7 +2335,12 @@ static bool clusterAccepted(NodeState &s) {
         }
     }
 
-    size_t maxSetSize = (isSetCover == false || doneOrder == s.endOrder) ? 0 : (static_cast<size_t>(1) << (s.classCount - doneOrder / s.paddedSize));
+    size_t maxSetSize = (isSetCover == false || doneOrder == s.endOrder) ? 0 : (static_cast<size_t>(1) << (s.classCount - doneOrder / s.paddedSize / s.swipePassCount));
+    if (doneOrder < s.endOrder && isDeferredPass(s, doneOrder)) {
+        // deferred records are sorted by target count
+        const PrefRecord &record = s.deferredRecords[doneOrder % s.paddedSize];
+        maxSetSize = std::max(static_cast<size_t>(1) << record.sizeClass, record.targetCount + 1);
+    }
     // largest set first, ties by rep key
     while (isSetCover) {
         if (s.setsMemory > s.setsMemoryLimit) {
@@ -2258,7 +2352,7 @@ static bool clusterAccepted(NodeState &s) {
         }
         SetClass &setClass = s.setClasses[s.setClassIdx];
         if (setClass.chunks.empty() == false || setClass.blocks.empty() == false) {
-            clusterSets(s);
+            clusterSets(s, maxSetSize);
             continue;
         }
         if (setClass.fd >= 0) {
@@ -2267,6 +2361,11 @@ static bool clusterAccepted(NodeState &s) {
         setClass = SetClass();
         s.setClassIdx--;
     }
+    // sets that no unfinished set can exceed
+    if (s.swipePassCount > 1 && s.setClassIdx > 0 && maxSetSize < std::min(s.maxSetSize, static_cast<size_t>(1) << s.setClassIdx)) {
+        clusterSets(s, maxSetSize);
+    }
+    s.maxSetSize = maxSetSize;
 
     bool isLast = doneOrder == s.endOrder && (isSetCover == false || s.setClassIdx == 0);
     for (unsigned int node = s.firstAlignNode; node < MMseqsNode::nodeCount; node++) {
@@ -3090,7 +3189,7 @@ static void logAccepted(NodeState &s, const Fetch &fetch, const std::vector<Batc
         s.loggedBatches++;
     }
     bool isFetchDone = s.loggedBatches == fetchBatches;
-    DBKeyType nextRep = fetch.records[fetch.recordOffsets[isFetchDone ? fetch.recordOffsets.size() - 1 : batches[s.loggedBatches].record]];
+    DBKeyType nextRep = getLogKey(s, fetch, fetch.records[fetch.recordOffsets[isFetchDone ? fetch.recordOffsets.size() - 1 : batches[s.loggedBatches].record]]);
     // waiting pairs first, sort only the logged ones
     size_t waiting = 0;
     for (size_t i = 0; i < s.donePairs.size() && isFetchDone == false; i++) {
@@ -3119,6 +3218,9 @@ static bool alignRecords(NodeState &s, const Fetch &fetch, const BatchBegin &beg
         }
         int repLen = fetch.offsets[repIdx + 1] - fetch.offsets[repIdx] - 2;
         bool isRepMapped = false;
+        PrefRecord *deferred = (fetch.firstDeferredRecord == SIZE_MAX) ? NULL : s.deferredRecords + fetch.firstDeferredRecord + r;
+        uint64_t *deferredTargets = (deferred == NULL) ? NULL : s.deferredTargets + deferred->targetOffset + ((r == 0) ? fetch.firstDeferredTarget : 0);
+        bool hasSeeds = false;
         for (size_t targetIdx = firstTarget; targetIdx < targetCount && s.covered(repKey) == false; targetIdx++) {
             DBKeyType targetKey = targets[targetIdx] >> s.targetBits;
             if (s.assigned(targetKey)) {
@@ -3175,9 +3277,26 @@ static bool alignRecords(NodeState &s, const Fetch &fetch, const BatchBegin &beg
             }
             bool alignForward = s.scoring.isNucleotide == false || (targets[targetIdx] & FORWARD_STRAND);
             bool alignReverse = s.scoring.isNucleotide && (targets[targetIdx] & REVERSE_STRAND);
-            if (alignTargetStrands(par, t.aligners, *laneTarget, diagonal, alignForward, alignReverse, NULL, targetKey, NULL, NULL, ungappedResult)) {
+            bool isAccepted = alignTargetStrands(par, t.aligners, *laneTarget, diagonal, alignForward, alignReverse, NULL, targetKey, NULL,
+                                                 (deferred != NULL) ? &t.swipeSeeds : NULL, ungappedResult);
+            if (deferred != NULL) {
+                if (isAccepted || t.swipeSeeds.empty() == false) {
+                    deferredTargets[targetIdx] = targets[targetIdx];
+                }
+                hasSeeds = hasSeeds || t.swipeSeeds.empty() == false;
+                t.swipeSeeds.clear();
+            } else if (isAccepted) {
                 t.pairs.push_back({ repKey, targetKey });
             }
+        }
+        // a record without seeds is done
+        if (deferred != NULL && hasSeeds == false && targetCount - firstTarget == deferred->targetCount) {
+            for (size_t i = firstTarget; i < targetCount; i++) {
+                if (deferredTargets[i] != UINT64_MAX) {
+                    t.pairs.push_back({ repKey, static_cast<DBKeyType>(deferredTargets[i] >> s.targetBits) });
+                }
+            }
+            deferred->targetCount = 0;
         }
     }
     return hasFlushed;
@@ -3217,6 +3336,11 @@ static void finishBatches(NodeState &s, const Fetch &fetch, const std::vector<Ba
     std::vector<uint64_t> words;
     uint64_t doneOrder = 0;
     bool isWriting = false;
+    if (isDeferredPass(s, fetch.orderBase)) {
+        for (size_t i = 0; i < t.pairs.size(); i++) {
+            t.pairs[i].repKey = getLogKey(s, fetch, t.pairs[i].repKey);
+        }
+    }
 #pragma omp critical (accepted)
     {
         s.donePairs.insert(s.donePairs.end(), t.pairs.begin(), t.pairs.end());
@@ -4008,7 +4132,11 @@ int align2clustLinfinity(Parameters &par) {
     s.firstAlignNode = MMseqsNode::getFirstAlignNode();
     s.alignNodes = MMseqsNode::nodeCount - s.firstAlignNode;
     const bool isAligning = MMseqsNode::rank >= s.firstAlignNode;
-    s.endOrder = static_cast<uint64_t>(s.classCount - 1) * s.paddedSize + s.dbSize;
+    // one node sees whole sets, nucleotide SWIPE is slow
+    if (MMseqsNode::nodeCount == 1 && s.classCount > 1 && scoring.isNucleotide && par.filterCluDBFile.empty()) {
+        s.swipePassCount = 2;
+    }
+    s.endOrder = static_cast<uint64_t>(s.swipePassCount * s.classCount - 1) * s.paddedSize + s.dbSize;
     s.targetBits = scoring.isNucleotide ? STRAND_BITS + ((par.diagonalMode == Parameters::DIAGONAL_MODE_KMER) ? getDiagonalBits(seqDbr.getMaxSeqLen()) : 0) : 0;
     s.filterRecordCount = par.threads;
     std::fill_n(packCodes, sizeof(packCodes), RAW_ENTRY);
@@ -4068,6 +4196,17 @@ int align2clustLinfinity(Parameters &par) {
     if (reservedMemory > freeMemory) {
         Debug(Debug::ERROR) << "Not enough memory to align. The buffers need " << ByteParser::formatBytes(assignedSize + reservedMemory) << ". Raise --split-memory-limit\n";
         EXIT(EXIT_FAILURE);
+    }
+    if (s.swipePassCount > 1) {
+        size_t deferredSize = std::min(s.pref.bufferSize, freeMemory - reservedMemory);
+        s.maxDeferredRecords = deferredSize / 2 / (sizeof(PrefRecord) + sizeof(std::pair<DBKeyType, DBKeyType>));
+        s.maxDeferredTargets = deferredSize / 2 / sizeof(uint64_t);
+        s.deferredRecords = new(std::nothrow) PrefRecord[s.maxDeferredRecords];
+        Util::checkAllocation(s.deferredRecords, "Can not allocate deferred record memory in Align2Clust");
+        s.repToRecord.reserve(s.maxDeferredRecords);
+        s.deferredTargets = new(std::nothrow) uint64_t[s.maxDeferredTargets];
+        Util::checkAllocation(s.deferredTargets, "Can not allocate deferred target memory in Align2Clust");
+        reservedMemory += deferredSize;
     }
     s.blockCacheSize = isAligning ? freeMemory - reservedMemory : 0;
     seqDbr.setBlockCacheSize(s.blockCacheSize);
@@ -4304,6 +4443,8 @@ int align2clustLinfinity(Parameters &par) {
     }
     delete[] s.stepPairs;
     delete[] s.firstReps;
+    delete[] s.deferredRecords;
+    delete[] s.deferredTargets;
     for (size_t i = 0; i < s.fetches.size(); i++) {
         free(s.fetches[i].data);
     }
