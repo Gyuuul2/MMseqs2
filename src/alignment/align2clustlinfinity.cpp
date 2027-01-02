@@ -574,6 +574,7 @@ struct NodeState {
     // round 2
     std::vector<size_t> cluKeyOffsets;
     std::vector<ClusterIndex> cluIndexes;
+    // written by createseqfiledb
     bool hasMemberFiles = false;
     ClusterMember *loadedMembers = NULL;
     size_t loadedMemberCount = 0;

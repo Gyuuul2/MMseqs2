@@ -1026,8 +1026,37 @@ template <typename T> size_t DBReader<T>::getSeqLenFromRange(size_t &range, size
     return index[range].length - 2;
 }
 
+template <typename T> size_t DBReader<T>::findEntryByIndexColumn(size_t column, size_t value) {
+    size_t entry = 0;
+    for (size_t indexPairCount = size + 1; indexPairCount > 0;) {
+        size_t half = indexPairCount / 2;
+        uint64_t indexPair[2];
+        readIndexPairs(entry + half, entry + half + 1, indexPair);
+        if (indexPair[column] < value) {
+            entry += half + 1;
+            indexPairCount -= half + 1;
+        } else {
+            indexPairCount = half;
+        }
+    }
+    return entry;
+}
+
+template <typename T> typename DBReader<T>::Index DBReader<T>::getIndexEntry(size_t id) {
+    uint64_t indexPairs[4];
+    readIndexPairs(id, id + 2, indexPairs);
+    Index entry = { T(), indexPairs[1], indexPairs[3] - indexPairs[1] };
+    entry.id += indexPairs[0];
+    return entry;
+}
+
 template <typename T> void DBReader<T>::readIndexPairs(size_t first, size_t end, uint64_t *indexPairs) {
     FileUtil::preadAll(bufferedFds[dataFileNames.size()], indexFileName, (char *) indexPairs, (end - first) * 2 * sizeof(uint64_t), first * 2 * sizeof(uint64_t));
+}
+
+template <typename T> void DBReader<T>::readData(size_t offset, size_t bytes, char *destination) {
+    BatchReader::ReadRequest request = { bufferedFds[0], dataFileNames[0].c_str(), destination, offset, bytes, bytes };
+    batchReader->readSync(std::vector<BatchReader::ReadRequest>(1, request));
 }
 
 template <typename T> size_t DBReader<T>::findLoadedEntryOffsetsPos(size_t id) {
@@ -2248,7 +2277,7 @@ void DBReader<T>::readSource(char *data, size_t dataSize, DBReader::SourceEntry 
 // TODO: Move to DbUtils?
 
 // linfinity node files
-static const char *LINFINITY_NODE_SUFFIXES[] = { ".index", ".bits" };
+static const char *LINFINITY_NODE_SUFFIXES[] = { ".index", ".bits", ".member_sizes", ".seed_member_requests" };
 
 template<typename T>
 void DBReader<T>::moveDatafiles(const std::vector<std::string>& files, const std::string& destination) {
@@ -2338,6 +2367,8 @@ void copyLinkDb(const std::string &databaseName, const std::string &outDb, DBFil
     const DBSuffix suffices[] = {
         { DBFiles::DATA_INDEX,    ".index"            },
         { DBFiles::DATA_INDEX,    ".bits"             },
+        { DBFiles::DATA_INDEX,    ".member_sizes"     },
+        { DBFiles::DATA_INDEX,    ".seed_member_requests" },
         { DBFiles::DATA_INDEX,    ".partitions"       },
         { DBFiles::DATA_DBTYPE,   ".dbtype"           },
         { DBFiles::HEADER,        "_h"                },

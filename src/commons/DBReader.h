@@ -341,7 +341,15 @@ public:
     int writeLoadedData(const std::vector<int> &fds);
 
     // linfinity databases with a binary index
+    size_t findEntryByOffset(size_t offset) {
+        return findEntryByIndexColumn(1, offset);
+    }
+    size_t findEntryByKey(size_t key) {
+        return findEntryByIndexColumn(0, key);
+    }
+    Index getIndexEntry(size_t id);
     void readIndexPairs(size_t first, size_t end, uint64_t *indexPairs);
+    void readData(size_t offset, size_t bytes, char *destination);
     // data files, then index files
     std::vector<int> &getBufferedFds() { return bufferedFds; }
     char *getDataFromLoadedBuffer(size_t id);
@@ -619,6 +627,7 @@ public:
     size_t getRangeRepresentativeCount(size_t range) const {
         return rangeRepresentativeCounts[range];
     }
+    // seventh index column of a createsubdb subset
     size_t getRangeSeedMemberCount(size_t range) const {
         return rangeSeedMemberCounts[range];
     }
@@ -633,6 +642,7 @@ private:
         return id - indexFirst;
     }
     size_t findEntryInDataFile(const Index &entry, size_t &fileOffset, size_t &readLength);
+    size_t findEntryByIndexColumn(size_t column, size_t value);
     size_t planReadRequests(size_t idBegin, size_t idEnd, bool isReadingOffsets, std::vector<BatchReader::ReadRequest> &readRequests,
                             std::vector<size_t> &entryOffsets, std::vector<size_t> &keys,
                             std::vector<BatchReader::ReadRequest> &compressedReadRequests, std::vector<size_t> &requestFirstIds);
@@ -710,7 +720,7 @@ private:
     std::vector<std::vector<size_t> > frameOffsets;
     std::vector<size_t> uncompressedFrameSizes;
     std::vector<int> dataFds;
-    // without O_DIRECT for key loads
+    // without O_DIRECT for key loads and index searches
     std::vector<int> bufferedFds;
     BatchReader * batchReader = NULL;
     struct EntryReadBuffer {

@@ -154,6 +154,8 @@ public:
             }
             pairs[pairCount++] = { repKey, memberKey };
         }
+
+        void add(const ClusterPair *newPairs, size_t newPairCount);
         void flush();
         std::string close(const uint64_t *singletonBits, size_t firstKey, size_t keyCount);
 

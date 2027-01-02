@@ -1,6 +1,11 @@
+#include "BatchReader.h"
 #include "DBReader.h"
 #include "DBWriter.h"
 #include "Debug.h"
+#include "FileUtil.h"
+#include "LinfinityUtil.h"
+#include "MMseqsNode.h"
+#include "Timer.h"
 
 #include "Util.h"
 
@@ -9,18 +14,90 @@
 #endif
 
 int createseqfiledb(int argc, const char **argv, const Command &command) {
+    MMseqsNode::init();
     Parameters &par = Parameters::getInstance();
     par.parseParameters(argc, argv, command, true, 0, 0);
+    const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db1.c_str())) & Parameters::DBTYPE_EXTENDED_LINFINITY;
+    DBReader<DBKeyType> seqDb(par.db1.c_str(), par.db1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_LINFINITY);
+    seqDb.open(DBReader<DBKeyType>::NOSORT);
+    if (isLinfinity) {
+        size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
+        size_t smallestMemoryLimit = MMseqsNode::getSmallestMemoryLimit(par.db3 + ".memory", memoryLimit, 0);
+        size_t alignNodes = MMseqsNode::nodeCount - MMseqsNode::getFirstAlignNode();
+        std::string splitLines;
+        // align2clust keeps the sequences in half of its memory, on one node in a quarter
+        if (seqDb.getDataSize() / alignNodes > smallestMemoryLimit / ((MMseqsNode::nodeCount == 1) ? 4 : 2)) {
+            Timer timer;
+            Debug(Debug::INFO) << "The sequences of a node do not fit in memory. Writing the cluster members next to each other\n";
+            std::vector<size_t> nodeKeyOffsets = seqDb.getFileKeyOffsets(MMseqsNode::nodeCount);
+            std::string sortedByMember = par.db3 + "_by_member";
+            std::string sortedByMemberIndex = LinfinityUtil::writeClusterPairs(par.db2, false, ClusterPair::compareByMember, nodeKeyOffsets, sortedByMember);
+            std::vector<MMseqsNode::ExchangeReader> memberReaders;
+            std::vector<int> memberFds;
+            MMseqsNode::openExchange(sortedByMemberIndex, sortedByMember, memberReaders, memberFds);
+
+            std::vector<size_t> splitKeyOffsets = LinfinityUtil::setupTargetSplits(par.db1, seqDb, smallestMemoryLimit);
+            std::vector<size_t> splitSizes(splitKeyOffsets.size() - 1, 0);
+
+            std::string dataFileName = par.db3 + "." + SSTR(MMseqsNode::rank);
+            FILE *dataFile = FileUtil::openAndDelete(dataFileName.c_str(), "w");
+            BatchWriter batchWriter(memoryLimit / 16, par.threads, fileno(dataFile));
+            std::vector<size_t> flushOffsets;
+            size_t dataSize = 0;
+            std::vector<char> receivedPairs;
+            std::vector<ClusterPair> pairs;
+            // two loads and the sorted sequences in memory
+            std::vector<size_t> loadKeyOffsets = seqDb.getSplitKeyOffsets(nodeKeyOffsets[MMseqsNode::rank], nodeKeyOffsets[MMseqsNode::rank + 1], memoryLimit / 6, (sizeof(ClusterPair) + sizeof(ClusterMember)) / 2);
+            MMseqsNode::PrintedProgress progress;
+            for (size_t load = 0; load + 1 < loadKeyOffsets.size() && loadKeyOffsets[load] < loadKeyOffsets[load + 1]; load++) {
+                seqDb.loadData(loadKeyOffsets[load], loadKeyOffsets[load + 1]);
+                if (load + 2 < loadKeyOffsets.size()) {
+                    seqDb.prefetchData(loadKeyOffsets[load + 1], loadKeyOffsets[load + 2]);
+                }
+                size_t loadPairCount = 0;
+                ClusterPair lastPair = { DB_KEY_INVALID, static_cast<DBKeyType>(loadKeyOffsets[load + 1] - 1) };
+                size_t pairCount;
+                while ((pairCount = MMseqsNode::readExchangeRecordsUpTo(memberReaders, memoryLimit / 64, ClusterPair::compareByMember, lastPair, receivedPairs)) > 0) {
+                    const ClusterPair *received = reinterpret_cast<const ClusterPair *>(receivedPairs.data());
+                    pairs.resize(std::max(pairs.size(), loadPairCount + pairCount));
+#pragma omp parallel for schedule(static)
+                    for (size_t i = 0; i < pairCount; i++) {
+                        pairs[loadPairCount + i] = received[i];
+                    }
+                    loadPairCount += pairCount;
+                }
+                LinfinityUtil::writeMemberSequences(seqDb, pairs.data(), loadPairCount, splitKeyOffsets, batchWriter, dataFile, dataFileName, flushOffsets, dataSize, &splitSizes);
+                MMseqsNode::printProgress(progress, load, load + 1, loadKeyOffsets.size() - 1);
+            }
+            MMseqsNode::closeExchangeFiles(memberFds, sortedByMember);
+            batchWriter.waitForWrites();
+            MMseqsNode::closeExchangeTableFile(dataFile, dataFileName, flushOffsets, splitKeyOffsets.size(), dataSize);
+
+            // first key and bytes of every target split
+            for (size_t split = 0; split < splitSizes.size(); split++) {
+                splitLines += SSTR(splitKeyOffsets[split]) + "\t" + SSTR(splitSizes[split]) + "\n";
+            }
+            MMseqsNode::removeExchanges(par.db3, std::vector<std::string>(1, sortedByMember));
+            MMseqsNode::printPhaseTime("writing the cluster members", timer);
+        } else {
+            Debug(Debug::INFO) << "The sequences of a node fit in memory. No cluster members are written\n";
+        }
+        seqDb.close();
+        // the lines of all nodes
+        splitLines = MMseqsNode::removeOnceRead(par.db3 + ".memory", splitLines);
+        if (MMseqsNode::isMaster()) {
+            if (splitLines.empty() == false) {
+                FileUtil::publishFile(par.db3Index, splitLines);
+            }
+            DBWriter::writeDbtypeFile(par.db3.c_str(), DBReader<DBKeyType>::setExtendedDbtype(Parameters::DBTYPE_GENERIC_DB, Parameters::DBTYPE_EXTENDED_LINFINITY), false);
+        }
+        return EXIT_SUCCESS;
+    }
 
     DBReader<DBKeyType> headerDb(par.hdr1.c_str(), par.hdr1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
     headerDb.open(DBReader<DBKeyType>::NOSORT);
     if (par.preloadMode != Parameters::PRELOAD_MODE_MMAP) {
         headerDb.readMmapedDataInMemory();
-    }
-
-    DBReader<DBKeyType> seqDb(par.db1.c_str(), par.db1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
-    seqDb.open(DBReader<DBKeyType>::NOSORT);
-    if (par.preloadMode != Parameters::PRELOAD_MODE_MMAP) {
         seqDb.readMmapedDataInMemory();
     }
 

@@ -1123,6 +1123,20 @@ MMseqsNode::ClusterPairWriter::~ClusterPairWriter() {
     free(pairs);
 }
 
+void MMseqsNode::ClusterPairWriter::add(const ClusterPair *newPairs, size_t newPairCount) {
+    for (size_t begin = 0, end; begin < newPairCount; begin = end) {
+        if (pairCount == pairCapacity) {
+            flush();
+        }
+        end = std::min(newPairCount, begin + pairCapacity - pairCount);
+#pragma omp parallel for schedule(static)
+        for (size_t i = begin; i < end; i++) {
+            pairs[pairCount + i - begin] = newPairs[i];
+        }
+        pairCount += end - begin;
+    }
+}
+
 void MMseqsNode::ClusterPairWriter::flush() {
     SORT_PARALLEL(pairs, pairs + pairCount, compare);
     if (balancedKeyOffsets != NULL) {

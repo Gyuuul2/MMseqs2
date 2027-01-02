@@ -4,6 +4,8 @@
 #include "Util.h"
 #include "itoa.h"
 #include "FileUtil.h"
+#include "LinfinityUtil.h"
+#include "MMseqsNode.h"
 #include "MemoryMapped.h"
 #include "AlignmentSymmetry.h"
 
@@ -14,8 +16,63 @@
 #endif
 
 int mergeclusters(int argc, const char **argv, const Command &command) {
+    MMseqsNode::init();
     Parameters &par = Parameters::getInstance();
     par.parseParameters(argc, argv, command, true, true, 0);
+    const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db1.c_str())) & Parameters::DBTYPE_EXTENDED_LINFINITY;
+    if (isLinfinity) {
+        DBReader<DBKeyType> headerReader(par.hdr1.c_str(), (par.db1 + ".file_keys").c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_LINFINITY);
+        headerReader.open(DBReader<DBKeyType>::NOSORT);
+        std::vector<size_t> evenKeyOffsets = headerReader.getEvenNodeKeyOffsets(MMseqsNode::nodeCount);
+        bool hasSecondClu = par.filenames.size() > 3;
+        // clusthashfast keeps its singletons in representative bits
+        std::string repDb = par.filenames[2] + "_redundancy";
+        bool hasRepresentativeBits = FileUtil::statSharedFile(repDb + ".dbtype");
+        std::vector<size_t> firstCluKeyOffsets;
+        if (hasSecondClu || hasRepresentativeBits) {
+            std::string firstKeyFile = hasRepresentativeBits ? repDb + ".bits." + SSTR(MMseqsNode::rank) : "";
+            firstCluKeyOffsets = LinfinityUtil::getClusterKeyOffsets(par.db2 + ".cluster_key_offsets", par.filenames[2], headerReader.getSize(), firstKeyFile);
+        }
+        headerReader.close();
+
+        bool keepCluFiles = hasSecondClu && hasRepresentativeBits == false;
+        const std::vector<size_t> &nodeKeyOffsets = keepCluFiles ? firstCluKeyOffsets : evenKeyOffsets;
+        size_t firstKey = nodeKeyOffsets[MMseqsNode::rank];
+        size_t keyCount = nodeKeyOffsets[MMseqsNode::rank + 1] - firstKey;
+        uint64_t *representativeBits = hasRepresentativeBits ? LinfinityUtil::readRepBits(repDb, firstCluKeyOffsets, firstKey, keyCount) : NULL;
+        Timer timer;
+
+        std::string sortedByMember = par.db2 + "_by_member";
+        std::string sortedByMemberIndex;
+        if (hasSecondClu) {
+            Debug(Debug::INFO) << "Sending the cluster pairs to the nodes of their members\n";
+            sortedByMemberIndex = LinfinityUtil::writeClusterPairs(par.filenames[3], false, ClusterPair::compareByMember, nodeKeyOffsets, sortedByMember);
+        }
+        std::string sortedByRep = par.db2 + "_by_rep";
+        std::vector<size_t> repKeyOffsets = nodeKeyOffsets;
+        Debug(Debug::INFO) << "Sending the cluster pairs to the nodes of their " << (hasSecondClu ? "final " : "") << "representatives\n";
+        std::string sortedByRepIndex = LinfinityUtil::writeClusterPairs(par.filenames[2], true, ClusterPair::compareByRep, nodeKeyOffsets, sortedByRep,
+                                                                        sortedByMemberIndex, hasSecondClu ? sortedByMember : "", representativeBits,
+                                                                        firstCluKeyOffsets, firstKey, keyCount, keepCluFiles ? NULL : &repKeyOffsets);
+        delete[] representativeBits;
+        MMseqsNode::printPhaseTime("sending cluster pairs", timer);
+        FileUtil::remove((sortedByMember + "." + SSTR(MMseqsNode::rank)).c_str());
+
+        size_t repFirstKey = repKeyOffsets[MMseqsNode::rank];
+        size_t repKeyCount = repKeyOffsets[MMseqsNode::rank + 1] - repFirstKey;
+        Debug(Debug::INFO) << "Writing the merged clusters on all nodes\n";
+        uint64_t *singletonBits = hasRepresentativeBits ? LinfinityUtil::readRepBits(sortedByRep, evenKeyOffsets, repFirstKey, repKeyCount) : NULL;
+        LinfinityUtil::writeClustering(sortedByRepIndex, sortedByRep, par.db2, singletonBits, repFirstKey, repKeyCount);
+        delete[] singletonBits;
+        MMseqsNode::printPhaseTime("writing clusters", timer);
+
+        MMseqsNode::removeExchanges(par.db2, {sortedByMember, sortedByRep});
+        FileUtil::remove((sortedByRep + ".bits." + SSTR(MMseqsNode::rank)).c_str());
+        if (MMseqsNode::isMaster()) {
+            DBWriter::writeDbtypeFile(par.db2.c_str(), DBReader<DBKeyType>::setExtendedDbtype(Parameters::DBTYPE_CLUSTER_RES, Parameters::DBTYPE_EXTENDED_LINFINITY), false);
+        }
+        return EXIT_SUCCESS;
+    }
 
     MemoryMapped sourceIndex(par.db1Index, MemoryMapped::WholeFile, MemoryMapped::SequentialScan);
     size_t sourceSize = Util::ompCountLines((char *) sourceIndex.getData(), sourceIndex.size(), par.threads);

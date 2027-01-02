@@ -1807,7 +1807,7 @@ void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatr
         kmerExchange.sendSplitOffsets[split] = index[range].id + ((rangeCost == 0) ? 0 : static_cast<size_t>((static_cast<uint128>(cost - costOffsets[range]) * rangeKeys + rangeCost - 1) / rangeCost));
     }
 
-    kmerExchange.targetSplitOffsets = LinfinityUtil::setupTargetSplits(seqDbr, smallestMemoryLimit);
+    kmerExchange.targetSplitOffsets = LinfinityUtil::setupTargetSplits(par.db1, seqDbr, smallestMemoryLimit);
     const size_t targetSplitCount = kmerExchange.targetSplitOffsets.size() - 1;
 
     // keys a rep of a range can cover
