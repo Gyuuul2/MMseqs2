@@ -7,17 +7,13 @@
 #include "SubstitutionMatrix.h"
 #include "BlockAligner.h"
 #include "SwipeAligner.h"
+#include "MMseqsNode.h"
 #include "Util.h"
 #include <atomic>
 #include <string>
 #include <vector>
 
 typedef std::atomic<DBLocalId> ClusterAssignment;
-
-struct ClusterPair {
-    DBKeyType repKey;
-    DBKeyType memberKey;
-};
 
 struct AlignmentScoring {
     bool isNucleotide;

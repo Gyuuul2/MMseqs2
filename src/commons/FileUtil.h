@@ -60,6 +60,7 @@ public:
     static void preadAll(int fd, const char *fileName, char *data, size_t size, size_t offset);
     static void pwriteAll(int fd, const char *fileName, const char *data, size_t size, size_t offset);
     static void pwriteSynced(int &fd, const std::string &file, int flags, const char *data, size_t size, size_t offset);
+    static void setDirectIo(int fd, bool isDirect);
     static void punchHole(int fd, size_t offset, size_t size);
 
     static std::string dirName(const std::string &file);
@@ -78,6 +79,8 @@ public:
     static size_t getFreeSpace(const char *dir);
     // without the blocks reserved for root
     static size_t getAvailableSpace(const char *dir);
+
+    static int tryReserve(int fd, size_t offset, size_t size);
 
     static std::string getCurrentWorkingDirectory();
 

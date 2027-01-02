@@ -344,6 +344,13 @@ void FileUtil::pwriteAll(int fd, const char *fileName, const char *data, size_t 
     }
 }
 
+void FileUtil::setDirectIo(int MAYBE_UNUSED(fd), bool MAYBE_UNUSED(isDirect)) {
+#ifdef O_DIRECT
+    const int flags = fcntl(fd, F_GETFL);
+    fcntl(fd, F_SETFL, isDirect ? flags | O_DIRECT : flags & ~O_DIRECT);
+#endif
+}
+
 void FileUtil::punchHole(int MAYBE_UNUSED(fd), size_t MAYBE_UNUSED(offset), size_t MAYBE_UNUSED(size)) {
 #ifdef FALLOC_FL_PUNCH_HOLE
     static int warned = 0;
@@ -508,6 +515,18 @@ size_t FileUtil::getFreeSpace(const char *path) {
 
     // the available size is f_bsize * f_bavail
     return stat.f_bfree * stat.f_frsize;
+}
+
+int FileUtil::tryReserve(int MAYBE_UNUSED(fd), size_t MAYBE_UNUSED(offset), size_t MAYBE_UNUSED(size)) {
+#ifdef __linux__
+    int failed;
+    do {
+        failed = fallocate(fd, 0, offset, size);
+    } while (failed != 0 && errno == EINTR);
+    return (failed == 0 || errno == EOPNOTSUPP || errno == ENOSYS) ? 0 : errno;
+#else
+    return 0;
+#endif
 }
 
 size_t FileUtil::getAvailableSpace(const char *path) {

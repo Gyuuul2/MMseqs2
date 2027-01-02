@@ -141,6 +141,11 @@ public:
         return bytes;
     }
 
+    static inline void putVarint(std::vector<char> &data, uint64_t value) {
+        char buffer[10];
+        data.insert(data.end(), buffer, buffer + putVarint(buffer, value));
+    }
+
     static inline uint64_t getVarint(const char *&data) {
         uint64_t value = 0;
         for (unsigned int shift = 0;; shift += 7) {

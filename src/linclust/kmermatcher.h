@@ -93,13 +93,17 @@ struct __attribute__((__packed__)) PackedKmerPosition {
     static unsigned int idShift;
     // 0 for amino acids
     static unsigned int strandBits;
+    // low k-mer bits left out of the record
+    static unsigned int kmerLowBits;
     static size_t posMask;
     static size_t maxSeqLen;
     typedef uint128 KmerType;
     uint128 value;
 
-    static void setFieldBits(unsigned int posBits, unsigned int strandBits, unsigned int idBits, unsigned int seqLenBits, unsigned int adjKeyBits, size_t maxSeqLen) {
+    static void setFieldBits(unsigned int posBits, unsigned int strandBits, unsigned int idBits, unsigned int seqLenBits, unsigned int adjKeyBits, unsigned int kmerLowBits,
+                             size_t maxSeqLen) {
         PackedKmerPosition::strandBits = strandBits;
+        PackedKmerPosition::kmerLowBits = kmerLowBits;
         PackedKmerPosition::posMask = (static_cast<size_t>(1) << posBits) - 1;
         PackedKmerPosition::idShift = posBits + strandBits;
         PackedKmerPosition::seqLenShift = PackedKmerPosition::idShift + idBits;
@@ -110,18 +114,21 @@ struct __attribute__((__packed__)) PackedKmerPosition {
 
     void set(size_t kmer, unsigned int adjKey, size_t seqLen, DBKeyType id, size_t pos, unsigned int strands, bool isWholeSequence) {
         value = (static_cast<uint128>(isWholeSequence) << WHOLE_SEQUENCE_SHIFT)
-                | (static_cast<uint128>(maxSeqLen - seqLen) << seqLenShift)
                 | (static_cast<uint128>(id) << idShift);
+        // linfinity records have no length
+        if (adjKeyShift > seqLenShift) {
+            value |= static_cast<uint128>(maxSeqLen - seqLen) << seqLenShift;
+        }
         if (isWholeSequence) {
             value |= static_cast<uint128>(kmer) << adjKeyShift;
         } else {
-            value |= (static_cast<uint128>(kmer) << kmerShift) | (static_cast<uint128>(adjKey) << adjKeyShift);
+            value |= (static_cast<uint128>(kmer >> kmerLowBits) << kmerShift) | (static_cast<uint128>(adjKey) << adjKeyShift);
         }
         value |= (pos & posMask) | (static_cast<size_t>(strands) << (idShift - strandBits));
     }
 
     bool isWholeSequence() const { return (value >> WHOLE_SEQUENCE_SHIFT) != 0; }
-    KmerType getKmer() const { return isWholeSequence() ? value >> adjKeyShift : value >> kmerShift; }
+    KmerType getKmer() const { return isWholeSequence() ? value >> adjKeyShift : (value >> kmerShift) << kmerLowBits; }
     unsigned int getAdjKey() const { return getBits(adjKeyShift, kmerShift); }
     static unsigned char getAdjacentSeq(unsigned int adjKey, int index) { return (adjKey >> (RESIDUE_BITS * index)) & ((1u << RESIDUE_BITS) - 1); }
     size_t getSeqLen() const { return maxSeqLen - getBits(seqLenShift, adjKeyShift); }
@@ -129,6 +136,7 @@ struct __attribute__((__packed__)) PackedKmerPosition {
     size_t getPos() const { return static_cast<size_t>(value) & posMask; }
     bool hasPos() const { return getPos() != posMask; }
     unsigned int getStrands() const { return (static_cast<size_t>(value) >> (idShift - strandBits)) & ((1u << strandBits) - 1); }
+    size_t getIdStrandsAndPos() const { return getBits(0, seqLenShift); }
 
     bool operator<(const PackedKmerPosition &other) const {
         uint64_t upper = static_cast<uint64_t>(value >> 64);
@@ -478,7 +486,27 @@ struct SeedMember {
     static bool compareByMemberId(const SeedMember &first, const SeedMember &second) {
         return first.memberId < second.memberId;
     }
+
+    static bool compareByRep(const SeedMember &first, const SeedMember &second) {
+        return first.repKey < second.repKey;
+    }
 };
+
+struct KmerSource {
+    // representatives from firstKey on, NULL for all sequences
+    const uint64_t *representativeBits;
+    size_t firstKey;
+    const SeedMember *seedMembers;
+    size_t seedMemberCount;
+    // sequences read during the last chunk
+    size_t nextBegin;
+    size_t nextEnd;
+};
+
+static inline unsigned int getDiagonalBits(size_t maxSeqLen) {
+    // at least 16 bits for nucleotide pairs
+    return std::max(16u, MathUtil::getBitWidth(maxSeqLen) + 1);
+}
 
 static inline unsigned int getKmerBits(const BaseMatrix *subMat, const Parameters &par, int seqType) {
     const int kmerSize = (par.adjustKmerLength && Parameters::isEqualDbtype(seqType, Parameters::DBTYPE_NUCLEOTIDES)) ? std::min(par.kmerSize + 5, 23) : par.kmerSize;
@@ -536,6 +564,15 @@ static inline void selectGroupRepSeqs(std::vector<size_t> &reps, size_t maxRepSe
         repAdjKey = bestAdjKey;
     }
 }
+
+template <int TYPE, typename T, bool includeAdjacency, typename L, typename KmerPositionType>
+std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, size_t kmerArraySize, DBReader<DBKeyType> &seqDbr,
+                                                Parameters & par, BaseMatrix * subMat, bool hashWholeSequence,
+                                                size_t hashStartRange, size_t hashEndRange, size_t * hashDistribution,
+                                                const std::vector<size_t> &readChunkOffsets, const KmerSource &source, bool onlyCountTableKmers);
+
+template <bool includeAdjacency>
+void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatrix *subMat, size_t memoryLimit, float kmersPerSequenceScale);
 
 #undef SIZE_T_MAX
 

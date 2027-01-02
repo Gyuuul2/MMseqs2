@@ -75,6 +75,9 @@ public:
     void copy(const CopyRequest &copyRequest);
 
     void waitForWrites();
+    // a writer closes the file after its last write, one file at a time
+    void close(FILE *file, const std::string &fileName);
+    void remove(const std::string &fileName);
     size_t getWrittenSize();
 
 private:
@@ -100,6 +103,7 @@ private:
     };
     void queueCopiedBuffer(Buffer *buffer);
     void queueCurrentBuffer();
+    bool canCloseFile();
     void writeBuffers(char *joinedWrites);
 
     size_t bufferSize;
@@ -108,6 +112,11 @@ private:
     std::vector<Buffer> buffers;
     std::vector<Buffer *> freeBuffers;
     std::deque<Buffer *> fullBuffers;
+    // bytes left to write by file descriptor
+    std::vector<size_t> pendingSizes;
+    std::deque<std::pair<FILE *, std::string> > closings;
+    size_t activeClosingCount;
+    std::deque<std::string> removals;
     Buffer *currentBuffer;
     bool isClosing;
     std::mutex bufferMutex;

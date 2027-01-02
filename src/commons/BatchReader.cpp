@@ -200,7 +200,7 @@ const size_t BatchWriter::BUFFER_SIZE;
 const size_t BatchWriter::STRIPE_SIZE;
 
 BatchWriter::BatchWriter(size_t memorySize, int maxIoThreads, int fd)
-    : currentBuffer(NULL), isClosing(false), writtenSize(0) {
+    : activeClosingCount(0), currentBuffer(NULL), isClosing(false), writtenSize(0) {
 
     size_t threads = std::max((size_t) 1, std::min(static_cast<size_t>(getStorageThreads(getStorageType(fd), maxIoThreads)), memorySize / STRIPE_SIZE / 2));
     // little memory gives smaller buffers, not fewer writers
@@ -249,6 +249,14 @@ void BatchWriter::queueCurrentBuffer() {
     }
 }
 
+bool BatchWriter::canCloseFile() {
+    if (closings.empty()) {
+        return false;
+    }
+    const size_t fd = fileno(closings.front().first);
+    return fd >= pendingSizes.size() || pendingSizes[fd] == 0;
+}
+
 void BatchWriter::write(int fd, const char *fileName, const char *data, size_t size, size_t fileOffset) {
     copy(reserve(fd, fileName, data, size, fileOffset));
 }
@@ -286,6 +294,8 @@ BatchWriter::CopyRequest BatchWriter::reserve(int fd, const char *fileName, cons
         }
         WriteRequest request = { fd, fileName, bufferOffset, copySize, fileOffset + done };
         buffer->writeRequests.push_back(request);
+        pendingSizes.resize(std::max(pendingSizes.size(), static_cast<size_t>(fd) + 1), 0);
+        pendingSizes[fd] += copySize;
         buffer->size += copySize;
         buffer->activeCopyCount++;
         lock.unlock();
@@ -312,9 +322,26 @@ void BatchWriter::copy(const CopyRequest &copyRequest) {
 void BatchWriter::waitForWrites() {
     std::unique_lock<std::mutex> lock(bufferMutex);
     queueCurrentBuffer();
-    while (freeBuffers.size() != buffers.size()) {
+    while (freeBuffers.size() != buffers.size() || activeClosingCount > 0) {
         freeCondition.wait(lock);
     }
+}
+
+void BatchWriter::close(FILE *file, const std::string &fileName) {
+    std::unique_lock<std::mutex> lock(bufferMutex);
+    queueCurrentBuffer();
+    while (activeClosingCount > 0) {
+        freeCondition.wait(lock);
+    }
+    closings.push_back(std::make_pair(file, fileName));
+    activeClosingCount++;
+    fullCondition.notify_one();
+}
+
+void BatchWriter::remove(const std::string &fileName) {
+    std::lock_guard<std::mutex> lock(bufferMutex);
+    removals.push_back(fileName);
+    fullCondition.notify_one();
 }
 
 size_t BatchWriter::getWrittenSize() {
@@ -325,11 +352,30 @@ size_t BatchWriter::getWrittenSize() {
 void BatchWriter::writeBuffers(char *joinedWrites) {
     std::unique_lock<std::mutex> lock(bufferMutex);
     while (true) {
-        while (fullBuffers.empty()) {
+        while (fullBuffers.empty() && canCloseFile() == false && removals.empty()) {
             if (isClosing) {
                 return;
             }
             fullCondition.wait(lock);
+        }
+        if (canCloseFile()) {
+            std::pair<FILE *, std::string> closing = closings.front();
+            closings.pop_front();
+            lock.unlock();
+            FileUtil::closeSharedFile(closing.first, closing.second);
+            lock.lock();
+            activeClosingCount--;
+            freeCondition.notify_all();
+            continue;
+        }
+        if (fullBuffers.empty()) {
+            std::string removal;
+            removal.swap(removals.front());
+            removals.pop_front();
+            lock.unlock();
+            FileUtil::remove(removal.c_str());
+            lock.lock();
+            continue;
         }
         Buffer *buffer = fullBuffers.front();
         fullBuffers.pop_front();
@@ -356,6 +402,9 @@ void BatchWriter::writeBuffers(char *joinedWrites) {
             FileUtil::pwriteAll(firstRequest.fd, firstRequest.fileName, writeData, joinedSize, firstRequest.fileOffset);
         }
         lock.lock();
+        for (size_t i = 0; i < writeRequests.size(); i++) {
+            pendingSizes[writeRequests[i].fd] -= writeRequests[i].size;
+        }
         writeRequests.clear();
         writtenSize += buffer->size;
         buffer->size = 0;

@@ -2,14 +2,112 @@
 #include "BatchReader.h"
 #include "DBReader.h"
 #include "Debug.h"
+#include "FastSort.h"
 #include "FileUtil.h"
+#include "Parameters.h"
 #include "Util.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <numeric>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#ifdef OPENMP
+#include <omp.h>
+#endif
+
+std::string LinfinityUtil::getSeedMemberRequestsFileName(const std::string &db, size_t node) {
+    return db + ".seed_member_requests." + SSTR(node);
+}
+
+// about eight splits per memory limit, equal in bytes
+std::vector<size_t> LinfinityUtil::setupTargetSplits(DBReader<DBKeyType> &seqDbr, size_t smallestMemoryLimit) {
+    seqDbr.setBlockIdOffsets();
+    const std::vector<size_t> &blockIdOffsets = seqDbr.getBlockIdOffsets();
+    const size_t blockCount = blockIdOffsets.size() - 1;
+    std::vector<size_t> blockSizes(blockCount, seqDbr.getDataSize() / blockCount);
+    const size_t dataSize = std::accumulate(blockSizes.begin(), blockSizes.end(), static_cast<size_t>(0));
+    const size_t alignNodes = MMseqsNode::nodeCount - MMseqsNode::getFirstAlignNode();
+    const size_t splitSize = dataSize / (8 * (dataSize / alignNodes / smallestMemoryLimit + 1) * alignNodes);
+    std::vector<size_t> keyOffsets(1, blockIdOffsets[0]);
+    for (size_t block = 0, size = 0; block + 1 < blockCount; block++) {
+        size += blockSizes[block];
+        if (size >= splitSize) {
+            keyOffsets.push_back(blockIdOffsets[block + 1]);
+            size = 0;
+        }
+    }
+    keyOffsets.push_back(blockIdOffsets.back());
+    return keyOffsets;
+}
+
+// sequences sorted by representative, then their members
+void LinfinityUtil::writeMemberSequences(DBReader<DBKeyType> &seqDbr, ClusterPair *pairs, size_t pairCount, const std::vector<size_t> &splitKeyOffsets, BatchWriter &batchWriter,
+                                         FILE *file, const std::string &fileName, std::vector<size_t> &flushOffsets, size_t &writtenSize) {
+    SORT_PARALLEL(pairs, pairs + pairCount, ClusterPair::compareByRep);
+    ClusterMember *members = new(std::nothrow) ClusterMember[pairCount + 1];
+    Util::checkAllocation(members, "Can not allocate members memory in writeMemberSequences");
+    std::vector<size_t> threadOffsets(Parameters::getInstance().threads + 1, 0);
+    threadOffsets[0] = writtenSize;
+#pragma omp parallel
+    {
+        unsigned int thread_idx = 0;
+#ifdef OPENMP
+        thread_idx = static_cast<unsigned int>(omp_get_thread_num());
+#endif
+        size_t range = SIZE_MAX;
+        size_t threadSize = 0;
+#pragma omp for schedule(static)
+        for (size_t i = 0; i < pairCount; i++) {
+            members[i] = { pairs[i].repKey, pairs[i].memberKey, threadSize };
+            threadSize += seqDbr.getSeqLenFromRange(range, pairs[i].memberKey);
+        }
+        threadOffsets[thread_idx + 1] = threadSize;
+#pragma omp barrier
+#pragma omp single
+        std::partial_sum(threadOffsets.begin(), threadOffsets.end(), threadOffsets.begin());
+        // the same members per thread
+#pragma omp for schedule(static)
+        for (size_t i = 0; i < pairCount; i++) {
+            members[i].offset += threadOffsets[thread_idx];
+        }
+    }
+    // the last one ends the last sequence
+    const size_t offset = threadOffsets.back();
+    members[pairCount] = { DB_KEY_INVALID, DB_KEY_INVALID, offset };
+    const size_t size = offset - writtenSize;
+    const size_t membersSize = (pairCount + 1) * sizeof(ClusterMember);
+    char *data = new(std::nothrow) char[size];
+    Util::checkAllocation(data, "Can not allocate data memory in writeMemberSequences");
+#pragma omp parallel
+    {
+#pragma omp for schedule(static)
+        for (size_t i = 0; i < pairCount; i++) {
+            memcpy(data + (members[i].offset - writtenSize), seqDbr.getDataFromLoadedBuffer(members[i].memberKey), members[i + 1].offset - members[i].offset);
+        }
+#pragma omp for schedule(dynamic, 1)
+        for (size_t pos = 0; pos < size; pos += BatchReader::MAX_READ_REQUEST_SIZE) {
+            batchWriter.write(fileno(file), fileName.c_str(), data + pos, std::min(BatchReader::MAX_READ_REQUEST_SIZE, size - pos), writtenSize + pos);
+        }
+#pragma omp for schedule(dynamic, 1)
+        for (size_t pos = 0; pos < membersSize; pos += BatchReader::MAX_READ_REQUEST_SIZE) {
+            batchWriter.write(fileno(file), fileName.c_str(), reinterpret_cast<const char *>(members) + pos, std::min(BatchReader::MAX_READ_REQUEST_SIZE, membersSize - pos), offset + pos);
+        }
+    }
+    Util::releasePages(data, size);
+    delete[] data;
+    for (size_t split = 0; split < splitKeyOffsets.size(); split++) {
+        ClusterMember splitFirstMember = { static_cast<DBKeyType>(splitKeyOffsets[split]), 0, 0 };
+        size_t pos = std::lower_bound(members, members + pairCount, splitFirstMember, ClusterMember::compareByRep) - members;
+        flushOffsets.push_back(offset + pos * sizeof(ClusterMember));
+    }
+    Util::releasePages(members, membersSize);
+    delete[] members;
+    writtenSize = offset + membersSize;
+}
 
 static void writeKeyBits(const std::string &bitsFile, const uint64_t *bits, size_t firstKey, size_t keyCount) {
     FILE *file = FileUtil::openAndDelete(bitsFile.c_str(), "w");
@@ -20,6 +118,50 @@ static void writeKeyBits(const std::string &bitsFile, const uint64_t *bits, size
         EXIT(EXIT_FAILURE);
     }
     FileUtil::closeSharedFile(file, bitsFile);
+}
+
+static void readKeyBits(int fd, const std::string &fileName, size_t fileOffset, size_t fileFirstKey, size_t from, size_t to, size_t firstKey, uint64_t *bits) {
+    size_t firstWord = (from - fileFirstKey) / 64;
+    std::vector<uint64_t> fileBits((to - 1 - fileFirstKey) / 64 + 1 - firstWord);
+    FileUtil::preadAll(fd, fileName.c_str(), (char *) fileBits.data(), fileBits.size() * sizeof(uint64_t), fileOffset + firstWord * sizeof(uint64_t));
+    for (size_t word = 0; word < fileBits.size(); word++) {
+        size_t wordKey = fileFirstKey + (firstWord + word) * 64;
+        uint64_t value = fileBits[word];
+        value &= (wordKey < from) ? ~0ULL << (from - wordKey) : ~0ULL;
+        value &= (to - wordKey < 64) ? (1ULL << (to - wordKey)) - 1 : ~0ULL;
+        if (wordKey < firstKey) {
+            value >>= firstKey - wordKey;
+        }
+        size_t bit = (wordKey < firstKey) ? 0 : wordKey - firstKey;
+        bits[bit / 64] |= value << (bit % 64);
+        if (bit % 64 != 0) {
+            bits[bit / 64 + 1] |= value >> (64 - bit % 64);
+        }
+    }
+}
+
+uint64_t *LinfinityUtil::readRepBits(const std::string &db, const std::vector<size_t> &fileKeyOffsets, size_t firstKey, size_t keyCount) {
+    size_t words = (keyCount + 63) / 64 + 1;
+    uint64_t *bits = new(std::nothrow) uint64_t[words]();
+    Util::checkAllocation(bits, "Can not allocate representative bit memory");
+    for (size_t node = 0; node + 1 < fileKeyOffsets.size(); node++) {
+        size_t from = std::max(firstKey, fileKeyOffsets[node]);
+        size_t to = std::min(firstKey + keyCount, fileKeyOffsets[node + 1]);
+        if (from >= to) {
+            continue;
+        }
+        std::string bitsFile = db + ".bits." + SSTR(node);
+        int fd = FileUtil::openSharedFd(bitsFile, O_RDONLY);
+        uint64_t keyRange[2];
+        FileUtil::preadAll(fd, bitsFile.c_str(), (char *) keyRange, sizeof(keyRange), 0);
+        if (keyRange[0] > from || keyRange[0] + keyRange[1] < to) {
+            Debug(Debug::ERROR) << bitsFile << " does not hold the keys " << from << " to " << to << ". Run all steps on the same number of nodes\n";
+            EXIT(EXIT_FAILURE);
+        }
+        readKeyBits(fd, bitsFile, sizeof(keyRange), keyRange[0], from, to, firstKey, bits);
+        close(fd);
+    }
+    return bits;
 }
 
 void LinfinityUtil::writeRepBits(const std::string &db, DBReader<DBKeyType> &seqDbr, const uint64_t *bits, size_t firstKey, size_t keyCount) {

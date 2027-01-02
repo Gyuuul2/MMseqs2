@@ -320,6 +320,12 @@ public:
     void startLoadData(size_t idBegin, size_t idEnd, size_t readSize);
     size_t waitForLoadedData();
     size_t getPrefetchBufferSize(size_t idBegin, size_t idEnd);
+    void setBlockIdOffsets();
+    const std::vector<size_t> &getBlockIdOffsets() const { return blockIdOffsets; }
+    // linfinity local copy
+    void setLocalCopyFiles(const std::vector<int> &fds, const std::vector<std::string> *names) { localCopyFds = fds; localCopyNames = names; }
+    int writeLoadedData(const std::vector<int> &fds);
+
     char *getDataFromLoadedBuffer(size_t id);
 
     struct LoadedBufferCursor {
@@ -592,6 +598,9 @@ public:
     size_t getRangeRepresentativeCount(size_t range) const {
         return rangeRepresentativeCounts[range];
     }
+    size_t getRangeSeedMemberCount(size_t range) const {
+        return rangeSeedMemberCounts[range];
+    }
 
 private:
     void checkClosed() const;
@@ -670,6 +679,7 @@ private:
     // header offsets or binary cluster index
     std::vector<std::string> entryOffsetsFileNames;
     std::vector<size_t> rangeRepresentativeCounts;
+    std::vector<size_t> rangeSeedMemberCounts;
     // range of every 2^idRangeShift-th key
     std::vector<size_t> idRangeTable;
     size_t idRangeShift = 0;
@@ -715,6 +725,9 @@ private:
     size_t readChunkIdEnd = 0;
     size_t readChunkSize = 0;
 
+    std::vector<size_t> blockIdOffsets;
+    std::vector<int> localCopyFds;
+    const std::vector<std::string> *localCopyNames = NULL;
     bool prepareBufferToLoad(EntryReadBuffer &buffer, size_t idBegin, size_t idEnd, const std::vector<DBKeyType> *ids,
                              const std::vector<BatchReader::ReadRequest> *entryRequests);
 

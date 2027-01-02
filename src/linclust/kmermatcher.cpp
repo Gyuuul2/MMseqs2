@@ -18,6 +18,7 @@
 #include "SequenceWeights.h"
 #include "Masker.h"
 #include "MemoryMapped.h"
+#include "MMseqsNode.h"
 
 #include <sys/stat.h>
 #include <sys/mman.h>
@@ -42,6 +43,7 @@ unsigned int PackedKmerPosition::adjKeyShift = 0;
 unsigned int PackedKmerPosition::seqLenShift = 0;
 unsigned int PackedKmerPosition::idShift = 0;
 unsigned int PackedKmerPosition::strandBits = 0;
+unsigned int PackedKmerPosition::kmerLowBits = 0;
 size_t PackedKmerPosition::posMask = 0;
 size_t PackedKmerPosition::maxSeqLen = 0;
 unsigned int PackedDiagonalKmerPosition::posShift = 0;
@@ -148,28 +150,30 @@ static void flushKmerBuffer(KmerPositionType *kmerArray,
 }
 
 template <typename T, bool includeAdjacency, typename L>
-static void encodeKmerPosition(KmerPosition<T, includeAdjacency, L> *, KmerPosition<T, includeAdjacency, L> *, size_t, bool, unsigned int) {
+static void encodeKmerPosition(KmerPosition<T, includeAdjacency, L> *, KmerPosition<T, includeAdjacency, L> *, size_t, bool, size_t, unsigned int) {
 }
 
 template <typename T, bool includeAdjacency, typename L>
-static void encodeKmerPosition(KmerPositionRev<T, includeAdjacency, L> *, KmerPosition<T, includeAdjacency, L> *threadKmerBuffer, size_t bufferPos, bool, unsigned int strands) {
+static void encodeKmerPosition(KmerPositionRev<T, includeAdjacency, L> *, KmerPosition<T, includeAdjacency, L> *threadKmerBuffer, size_t bufferPos, bool, size_t, unsigned int strands) {
     if (strands == FORWARD_STRAND) {
         threadKmerBuffer[bufferPos].kmer = BIT_SET(threadKmerBuffer[bufferPos].kmer, 63);
     }
 }
 
 template <typename KmerPositionType, typename T, bool includeAdjacency, typename L>
-static void encodeKmerPosition(KmerPositionType *, KmerPosition<T, includeAdjacency, L> *threadKmerBuffer, size_t bufferPos, bool isWholeSequence, unsigned int strands) {
+static void encodeKmerPosition(KmerPositionType *, KmerPosition<T, includeAdjacency, L> *threadKmerBuffer, size_t bufferPos, bool isWholeSequence, size_t firstKey,
+                               unsigned int strands) {
     KmerPosition<T, includeAdjacency, L> &kmer = threadKmerBuffer[bufferPos];
     KmerPositionType packedKmer;
-    packedKmer.set(kmer.kmer, kmer.getAdjKey(), static_cast<size_t>(kmer.seqLen), kmer.id, static_cast<size_t>(kmer.pos), strands, isWholeSequence);
+    packedKmer.set(kmer.kmer, kmer.getAdjKey(), static_cast<size_t>(kmer.seqLen), kmer.id - firstKey, static_cast<size_t>(kmer.pos), strands, isWholeSequence);
     memcpy((char *) threadKmerBuffer + bufferPos * sizeof(packedKmer), &packedKmer, sizeof(packedKmer));
 }
 
 template <int TYPE, typename T, bool includeAdjacency, typename L, typename KmerPositionType>
 std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, size_t kmerArraySize, DBReader<DBKeyType> &seqDbr,
                                                 Parameters & par, BaseMatrix * subMat, bool hashWholeSequence,
-                                                size_t hashStartRange, size_t hashEndRange, size_t * hashDistribution, bool onlyCountTableKmers){
+                                                size_t hashStartRange, size_t hashEndRange, size_t * hashDistribution,
+                                                const std::vector<size_t> &readChunkOffsets, const KmerSource &source, bool onlyCountTableKmers){
     size_t offset = 0;
     int querySeqType  =  seqDbr.getDbtype();
     size_t longestKmer = par.kmerSize;
@@ -195,16 +199,18 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
         Debug(Debug::ERROR) << "--adjust-kmer-len cannot be combined with spaced k-mers for nucleotide databases\n";
         EXIT(EXIT_FAILURE);
     }
-    const bool isStrandless = TYPE == Parameters::DBTYPE_NUCLEOTIDES && par.diagonalMode != Parameters::DIAGONAL_MODE_KMER;
-    std::vector<size_t> readChunkOffsets = splitReadChunkOffsets;
-    if (readChunkOffsets.empty()) {
-        const size_t flushSize = 100000000;
-        for (size_t start = 0; start < seqDbr.getSize(); start += flushSize) {
-            readChunkOffsets.push_back(start);
+    const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(querySeqType) & Parameters::DBTYPE_EXTENDED_LINFINITY;
+    unsigned int kmerBits = isLinfinity ? getKmerBits(subMat, par, querySeqType) : 0;
+    const bool isStrandless = TYPE == Parameters::DBTYPE_NUCLEOTIDES && (isLinfinity || par.diagonalMode != Parameters::DIAGONAL_MODE_KMER);
+    size_t firstKey = readChunkOffsets.front();
+    // skip chunks without representatives
+    std::vector<size_t> readChunks;
+    for (size_t i = 0; i + 1 < readChunkOffsets.size(); i++) {
+        if (source.representativeBits == NULL
+            || Util::countSetBits(source.representativeBits, readChunkOffsets[i] - source.firstKey, readChunkOffsets[i + 1] - source.firstKey) > 0) {
+            readChunks.push_back(i);
         }
-        readChunkOffsets.push_back(seqDbr.getSize());
     }
-    const size_t readChunkCount = readChunkOffsets.size() - 1;
 
     ScoreMatrix two;
     ScoreMatrix three;
@@ -213,7 +219,7 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
         three = ExtendedSubstitutionMatrix::calcScoreMatrix(*subMat, 3);
     }
 
-    Debug::Progress progress(seqDbr.getSize());
+    Debug::Progress progress(readChunkOffsets.back() - readChunkOffsets.front());
     // shrink oversized k-mer buffers after each sequence
     size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
     size_t threadMemory = memoryLimit / par.threads;
@@ -286,40 +292,49 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
         SequencePosition * kmers = (SequencePosition *) malloc(defaultKmerBytes);
         Util::checkAllocation(kmers, "Can not allocate kmers memory in fillKmerPositionArray");
         size_t kmersArraySize = par.maxSeqLen;
-        for (size_t readChunk = 0; readChunk < readChunkCount + (seedMembers.empty() ? 0 : 1); readChunk++) {
-            const bool isSeedMember = readChunk == readChunkCount;
-            size_t start = isSeedMember ? 0 : readChunkOffsets[readChunk];
-            size_t bucketSize = isSeedMember ? seedMembers.size() : readChunkOffsets[readChunk + 1] - start;
+        for (size_t readChunk = 0; readChunk < readChunks.size() + (source.seedMemberCount == 0 ? 0 : 1); readChunk++) {
+            const bool isSeedMember = readChunk == readChunks.size();
+            size_t start = isSeedMember ? 0 : readChunkOffsets[readChunks[readChunk]];
+            size_t bucketSize = isSeedMember ? source.seedMemberCount : readChunkOffsets[readChunks[readChunk] + 1] - start;
             if (thread_idx == 0 && isSeedMember == false) {
                 seqDbr.loadData(start, start + bucketSize);
-                if (readChunk + 1 < readChunkCount) {
-                    seqDbr.prefetchData(readChunkOffsets[readChunk + 1], readChunkOffsets[readChunk + 2]);
+                if (readChunk + 1 < readChunks.size()) {
+                    size_t nextChunk = readChunks[readChunk + 1];
+                    seqDbr.prefetchData(readChunkOffsets[nextChunk], readChunkOffsets[nextChunk + 1]);
+                } else if (source.nextBegin < source.nextEnd) {
+                    seqDbr.prefetchData(source.nextBegin, source.nextEnd);
                 }
             }
 #pragma omp barrier
-            if (thread_idx == 0 && splitReadChunkOffsets.empty() == false && readChunk + 1 < readChunkCount) {
-                size_t indexStart = readChunkOffsets[readChunk + 1] * sizeof(DBReader<DBKeyType>::Index) / Util::getPageSize() * Util::getPageSize();
-                size_t indexEnd = readChunkOffsets[readChunk + 2] * sizeof(DBReader<DBKeyType>::Index);
+            if (thread_idx == 0 && splitReadChunkOffsets.empty() == false && readChunk + 1 < readChunks.size()) {
+                size_t nextChunk = readChunks[readChunk + 1];
+                size_t indexStart = readChunkOffsets[nextChunk] * sizeof(DBReader<DBKeyType>::Index) / Util::getPageSize() * Util::getPageSize();
+                size_t indexEnd = readChunkOffsets[nextChunk + 1] * sizeof(DBReader<DBKeyType>::Index);
                 Util::touchMemory((const char *) seqDbr.getIndex() + indexStart, indexEnd - indexStart);
             }
 
+            DBReader<DBKeyType>::LoadedBufferCursor cursor;
 #pragma omp for schedule(dynamic, 100)
             for (size_t id = start; id < (start + bucketSize); id++) {
-                if (isSeedMember == false) {
+                if (isLinfinity == false && isSeedMember == false) {
                     progress.updateProgress();
+                }
+                if (isSeedMember == false && source.representativeBits != NULL
+                    && ((source.representativeBits[(id - source.firstKey) / 64] >> ((id - source.firstKey) % 64)) & 1) == 0) {
+                    continue;
                 }
                 memset(hierarchicalScoreDist, 0, sizeof(unsigned int) * 128);
 
                 const char *seqData;
                 if (isSeedMember) {
-                    const SeedMember &seedMember = seedMembers[id];
+                    const SeedMember &seedMember = source.seedMembers[id];
                     seqData = seedMember.seqData;
                     seq.mapSequence(seedMember.memberId, seedMember.repKey, seqData, seedMember.seqLen);
                 } else {
-                    seqData = seqDbr.getData(id, thread_idx);
-                    seq.mapSequence(id, seqDbr.getDbKey(id), seqData, seqDbr.getSeqLen(id));
+                    seqData = isLinfinity ? seqDbr.getDataFromLoadedBuffer(id, cursor) : seqDbr.getData(id, thread_idx);
+                    seq.mapSequence(id, seqDbr.getDbKey(id), seqData, isLinfinity ? seqDbr.getSeqLenFromRange(cursor.range, id) : seqDbr.getSeqLen(id));
                 }
-                const L recordSeqLen = static_cast<L>(isSeedMember ? seedMembers[id].repLen : seq.L);
+                const L recordSeqLen = static_cast<L>(isSeedMember ? source.seedMembers[id].repLen : seq.L);
 
                 size_t seqHash =  SIZE_T_MAX;
                 // seed member strand is unknown
@@ -339,6 +354,10 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                             seqStrands = (revSeqHash < seqHash) ? REVERSE_STRAND : FORWARD_STRAND;
                         }
                         seqHash = (revSeqHash < seqHash || isStrandless) ? std::min(revSeqHash, seqHash) : BIT_SET(seqHash, 63);
+                        // linfinity splits use high hash bits
+                        if (isLinfinity) {
+                            seqHash = hashUInt64(BIT_CLEAR(seqHash, 63), par.hashShift);
+                        }
                     }
                 }
                 if(masker != NULL){
@@ -548,7 +567,7 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                                 threadKmerBuffer[bufferPos].setAdjacentSeq(i, xIndex);
                             }
                         }
-                        encodeKmerPosition(kmerArray, threadKmerBuffer, bufferPos, true, seqStrands);
+                        encodeKmerPosition(kmerArray, threadKmerBuffer, bufferPos, true, firstKey, seqStrands);
                         bufferPos++;
                         if (bufferPos >= BUFFER_SIZE) {
                             flushKmerBuffer(kmerArray, kmerArraySize, threadKmerBuffer, bufferPos, &offset);
@@ -627,7 +646,8 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                             if (isStrandless && isSeedMember == false) {
                                 strands = BIT_CHECK((kmers + kmerIdx)->kmer, 63) ? FORWARD_STRAND : REVERSE_STRAND;
                             }
-                            threadKmerBuffer[bufferPos].kmer = kmer;
+                            // linfinity splits use high k-mer bits
+                            threadKmerBuffer[bufferPos].kmer = isLinfinity ? (kmer * 0x9E3779B97F4A7C15ULL) << (64 - kmerBits) : kmer;
                             threadKmerBuffer[bufferPos].id = seqId;
                             threadKmerBuffer[bufferPos].pos = isSeedMember ? static_cast<T>(-1) : static_cast<T>((kmers + kmerIdx)->pos);
                             threadKmerBuffer[bufferPos].seqLen = recordSeqLen;
@@ -652,7 +672,7 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                                     }
                                 }
                             }
-                            encodeKmerPosition(kmerArray, threadKmerBuffer, bufferPos, false, strands);
+                            encodeKmerPosition(kmerArray, threadKmerBuffer, bufferPos, false, firstKey, strands);
                             bufferPos++;
 
                             if (bufferPos >= BUFFER_SIZE) {
@@ -672,11 +692,13 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
                     Util::releaseMemory(reservedBytes);
                 }
             }
-            // keep the prefetched chunk
-            if (thread_idx == 0 && (splitReadChunkOffsets.empty() || readChunk + 1 >= readChunkCount)) {
-                seqDbr.releaseDataPages();
-            }
+            if (isLinfinity == false) {
+                // keep the prefetched chunk
+                if (thread_idx == 0 && (splitReadChunkOffsets.empty() || readChunk + 1 >= readChunks.size())) {
+                    seqDbr.releaseDataPages();
+                }
 #pragma omp barrier
+            }
         }
         if (masker != NULL) {
             delete masker;
@@ -708,6 +730,22 @@ std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, si
     }
 
     return std::make_pair(offset, longestKmer);
+}
+
+template <int TYPE, typename T, bool includeAdjacency, typename L, typename KmerPositionType>
+std::pair<size_t, size_t> fillKmerPositionArray(KmerPositionType * kmerArray, size_t kmerArraySize, DBReader<DBKeyType> &seqDbr,
+                                                Parameters & par, BaseMatrix * subMat, bool hashWholeSequence,
+                                                size_t hashStartRange, size_t hashEndRange, size_t * hashDistribution, bool onlyCountTableKmers){
+    const size_t flushSize = 100000000;
+    std::vector<size_t> readChunkOffsets;
+    for (size_t start = 0; start < seqDbr.getSize(); start += flushSize) {
+        readChunkOffsets.push_back(start);
+    }
+    readChunkOffsets.push_back(seqDbr.getSize());
+    KmerSource source = { NULL, 0, seedMembers.data(), seedMembers.size(), 0, 0 };
+    return fillKmerPositionArray<TYPE, T, includeAdjacency, L>(kmerArray, kmerArraySize, seqDbr, par, subMat, hashWholeSequence,
+                                                               hashStartRange, hashEndRange, hashDistribution,
+                                                               splitReadChunkOffsets.empty() ? readChunkOffsets : splitReadChunkOffsets, source, onlyCountTableKmers);
 }
 
 template <int TYPE, typename KmerPositionType>
@@ -1823,7 +1861,7 @@ static void runKmermatcherWithoutDiagonal(Parameters &par, DBReader<DBKeyType> &
     unsigned int recordBits = 1 + std::max(kmerBits + adjKeyBits, 64u) + seqLenBits + idBits + strandBits;
     const bool isPosPacked = recordBits + posBits <= 128;
     posBits = isPosPacked ? posBits : 0;
-    PackedKmerPosition::setFieldBits(posBits, strandBits, idBits, seqLenBits, adjKeyBits, maxSeqLen);
+    PackedKmerPosition::setFieldBits(posBits, strandBits, idBits, seqLenBits, adjKeyBits, 0, maxSeqLen);
     if (isPosPacked) {
         kmermatcherWithoutDiagonalInner<PackedKmerPosition, T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, totalKmers);
         return;
@@ -2024,6 +2062,7 @@ int kmermatcherInner(Parameters& par, DBReader<DBKeyType>& seqDbr) {
     diagCovScale = (par.linclustVersion == Parameters::LINCLUST_VERSION2 && par.kmerPosFilter)
                    ? Parameters::CLUST_LINEAR_DIAG_COV_SCALE : 0.0f;
 
+    const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(querySeqType) & Parameters::DBTYPE_EXTENDED_LINFINITY;
     size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
     memoryLimit -= seedMembers.capacity() * sizeof(SeedMember) + seedMemberDataSize;
     size_t countTableMemory = par.includeCountTable ? (seqDbr.getLastKey() + 1) * sizeof(unsigned char) : 0;
@@ -2038,14 +2077,18 @@ int kmermatcherInner(Parameters& par, DBReader<DBKeyType>& seqDbr) {
     Debug(Debug::INFO) << "\n";
     float kmersPerSequenceScale = (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES)) ?
                                         par.kmersPerSequenceScale.values.nucleotide() : par.kmersPerSequenceScale.values.aminoacid();
-    size_t totalKmers = computeKmerCount(seqDbr, par.kmerSize, par.kmersPerSequence, kmersPerSequenceScale);
-    for (size_t i = 0; i < seedMembers.size(); i++) {
-        totalKmers += computeSeqKmerCount(static_cast<int>(seedMembers[i].seqLen), par.kmerSize, par.kmersPerSequence, kmersPerSequenceScale);
-    }
-    if (par.diagonalMode != Parameters::DIAGONAL_MODE_KMER) {
-        runKmermatcherWithoutDiagonal<T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, totalKmers);
+    if (isLinfinity) {
+        kmermatcherLinfinity<includeAdjacency>(par, seqDbr, subMat, memoryLimit, kmersPerSequenceScale);
     } else {
-        runKmermatcherWithDiagonal<T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, totalKmers);
+        size_t totalKmers = computeKmerCount(seqDbr, par.kmerSize, par.kmersPerSequence, kmersPerSequenceScale);
+        for (size_t i = 0; i < seedMembers.size(); i++) {
+            totalKmers += computeSeqKmerCount(static_cast<int>(seedMembers[i].seqLen), par.kmerSize, par.kmersPerSequence, kmersPerSequenceScale);
+        }
+        if (par.diagonalMode != Parameters::DIAGONAL_MODE_KMER) {
+            runKmermatcherWithoutDiagonal<T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, totalKmers);
+        } else {
+            runKmermatcherWithDiagonal<T, includeAdjacency, L>(par, seqDbr, subMat, memoryLimit, totalKmers);
+        }
     }
     if (adjSubMat != subMat) {
         delete adjSubMat;
@@ -2197,29 +2240,54 @@ static DBReader<DBKeyType> *openReaderWithMappedIndex(Parameters &par, MemoryMap
 
 int kmermatcher(int argc, const char **argv, const Command &command) {
     MMseqsMPI::init(argc, argv);
+    MMseqsNode::init();
 
     Parameters &par = Parameters::getInstance();
     setLinearFilterDefault(&par);
     par.parseParameters(argc, argv, command, true, 0, MMseqsParameter::COMMAND_CLUSTLINEAR);
 
     MemoryMapped indexMap;
-    DBReader<DBKeyType> *seqDbrPtr = openReaderWithMappedIndex(par, indexMap,
-                                                               par.db2 + "_index_" + SSTR(MMseqsMPI::rank));
+    const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db1.c_str())) & Parameters::DBTYPE_EXTENDED_LINFINITY;
+    DBReader<DBKeyType> *seqDbrPtr;
+    if (isLinfinity) {
+        seqDbrPtr = new DBReader<DBKeyType>(par.db1.c_str(), par.db1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_LINFINITY);
+        seqDbrPtr->open(DBReader<DBKeyType>::NOSORT);
+    } else {
+        seqDbrPtr = openReaderWithMappedIndex(par, indexMap,
+                                              par.db2 + "_index_" + SSTR(MMseqsMPI::rank));
+    }
     DBReader<DBKeyType> &seqDbr = *seqDbrPtr;
-    if (seqDbr.isSortedByOffset()) {
+    if (isLinfinity == false && seqDbr.isSortedByOffset()) {
         seqDbr.setSequentialAdvice();
     }
     int querySeqType = seqDbr.getDbtype();
 
+    size_t aminoAcidDBSize = seqDbr.getAminoAcidDBSize();
+    if (isLinfinity) {
+        // residues of clusthashfast representatives only
+        const DBReader<DBKeyType>::Index *index = seqDbr.getIndex();
+        aminoAcidDBSize = 0;
+        for (size_t range = 0; range < seqDbr.getIndexSize(); range++) {
+            aminoAcidDBSize += seqDbr.getRangeRepresentativeCount(range) * (index[range].length - 2);
+        }
+    }
     bool autoKmerSize = (par.kmerSize == 0);
-    setKmerLengthAndAlphabet(par, seqDbr.getAminoAcidDBSize(), querySeqType);
+    setKmerLengthAndAlphabet(par, aminoAcidDBSize, querySeqType);
     if (autoKmerSize && par.linclustVersion == Parameters::LINCLUST_VERSION2
         && Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES) == false
         && par.seqIdThr < 0.5) {
         par.alphabetSize = 11;
     }
-    std::vector<MMseqsParameter *> *params = command.params;
-    par.printParameters(command.cmd, argc, argv, *params);
+    if (isLinfinity) {
+        Debug(Debug::INFO) << "K-mer length " << par.kmerSize
+                           << ", alphabet size " << ((Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES))
+                                                     ? par.alphabetSize.values.nucleotide()
+                                                     : par.alphabetSize.values.aminoacid())
+                           << ", k-mers per sequence " << par.kmersPerSequence << "\n";
+    } else {
+        std::vector<MMseqsParameter *> *params = command.params;
+        par.printParameters(command.cmd, argc, argv, *params);
+    }
     Debug(Debug::INFO) << "Database size: " << seqDbr.getSize() << " type: " << seqDbr.getDbTypeName() << "\n";
 
     
@@ -2249,27 +2317,43 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
         }
     }
     
-    if (par.linclustVersion != Parameters::LINCLUST_VERSION2
-        || (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS) == false && Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES) == false)) {
+    if (isLinfinity) {
+        if (par.includeCountTable && par.PARAM_INCLUDE_COUNTTABLE.wasSet && MMseqsNode::isMaster()) {
+            Debug(Debug::WARNING) << "--include-count-table cannot be combined with linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";
+            Debug(Debug::WARNING) << "We recompute with --include-count-table 0\n";
+        }
+        par.includeCountTable = false;
+        par.countTableIteration = 0;
+        par.kmerPosFilter = false;
+        if (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES) && par.kmerSize > 31) {
+            Debug(Debug::ERROR) << "The k-mer size " << par.kmerSize << " is not valid for nucleotide linfinity databases, use -k 31 or less\n";
+            EXIT(EXIT_FAILURE);
+        }
+        // amino acid linfinity k-mer matches have no diagonal
+        if (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES) == false) {
+            par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
+        }
+    } else if (par.linclustVersion != Parameters::LINCLUST_VERSION2
+               || (Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_AMINO_ACIDS) == false && Parameters::isEqualDbtype(querySeqType, Parameters::DBTYPE_NUCLEOTIDES) == false)) {
         // linclust 1 and profiles need k-mer diagonals
         par.diagonalMode = Parameters::DIAGONAL_MODE_KMER;
     }
 
     const bool withoutDiagonal = par.diagonalMode != Parameters::DIAGONAL_MODE_KMER;
     if (withoutDiagonal) {
-        if (par.includeOnlyExtendable && par.PARAM_INCLUDE_ONLY_EXTENDABLE.wasSet) {
+        if (par.includeOnlyExtendable && par.PARAM_INCLUDE_ONLY_EXTENDABLE.wasSet && MMseqsNode::isMaster()) {
             Debug(Debug::WARNING) << "--include-only-extendable needs k-mer diagonals\n";
             Debug(Debug::WARNING) << "We recompute with --include-only-extendable 0\n";
         }
         par.includeOnlyExtendable = false;
-        if (par.PARAM_WEIGHT_FILE.wasSet) {
+        if (par.PARAM_WEIGHT_FILE.wasSet && MMseqsNode::isMaster()) {
             Debug(Debug::WARNING) << "--weights needs k-mer diagonals and is ignored\n";
         }
         par.needWriteBuffer = false;
     }
 
     // seed members have no k-mer positions
-    if (par.filterCluDBFile.empty() == false && withoutDiagonal) {
+    if (par.filterCluDBFile.empty() == false && withoutDiagonal && isLinfinity == false) {
         DBReader<DBKeyType> cluSeqDbr(par.filterSeqDBFile.c_str(), (par.filterSeqDBFile + ".index").c_str(), par.threads,
                                       DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA);
         cluSeqDbr.open(DBReader<DBKeyType>::NOSORT);
@@ -2879,6 +2963,11 @@ void setKmerLengthAndAlphabet(Parameters &parameters, size_t aaDbSize, int seqTy
 template std::pair<size_t, size_t> fillKmerPositionArray<0, short, false, short>(KmerPosition<short, false> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, bool);
 template std::pair<size_t, size_t> fillKmerPositionArray<1, short, false, short>(KmerPosition<short, false> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, bool);
 template std::pair<size_t, size_t> fillKmerPositionArray<2, short, false, short>(KmerPosition<short, false> *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, bool);
+
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, int, true, int, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, const KmerSource &, bool);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_AMINO_ACIDS, int, false, int, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, const KmerSource &, bool);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, int, true, int, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, const KmerSource &, bool);
+template std::pair<size_t, size_t> fillKmerPositionArray<Parameters::DBTYPE_NUCLEOTIDES, int, false, int, PackedKmerPosition>(PackedKmerPosition *, size_t, DBReader<DBKeyType> &, Parameters &, BaseMatrix *, bool, size_t, size_t, size_t *, const std::vector<size_t> &, const KmerSource &, bool);
 
 template KmerPosition<short, false> *initKmerPositionMemory<KmerPosition<short, false> >(size_t size);
 template std::vector<std::pair<size_t, size_t>> setupKmerSplits<short, false, short>(Parameters &, BaseMatrix *, DBReader<DBKeyType> &, size_t, size_t, size_t, size_t *);
