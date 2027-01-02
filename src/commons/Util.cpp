@@ -88,6 +88,16 @@ int Util::readMappingDBKey(std::string mappingFilename, std::vector<std::pair<DB
     return isSorted;
 }
 
+size_t Util::countSetBits(const uint64_t *bits, size_t from, size_t to) {
+    size_t count = 0;
+    for (size_t bit = from; bit < to; bit = bit / 64 * 64 + 64) {
+        size_t wordBits = std::min(64 - bit % 64, to - bit);
+        uint64_t word = bits[bit / 64] >> (bit % 64);
+        count += __builtin_popcountll((wordBits == 64) ? word : word & ((1ULL << wordBits) - 1));
+    }
+    return count;
+}
+
 size_t Util::countLines(const char *data, size_t length) {
     size_t newlines = 0;
     for (size_t i = 0; i < length; i++ ) {

@@ -340,14 +340,14 @@ template <typename T> bool DBReader<T>::open(int accessType){
             Util::checkAllocation(index2dbfile, "Cannot allocate index memory in DBReader");
             incrementMemory(indexSize * sizeof(unsigned int));
 
-            const char *cols[5];
+            const char *cols[6];
             fileSizes.assign(dataFileNames.size() + (isHeader ? indexSize : 0), 0);
             size = 0;
             dataSize = 0;
             maxSeqLen = 0;
             sortedByOffset = false;
             for (size_t i = 0; i < indexSize; i++) {
-                Util::getWordsOfLine(indexDataChar, cols, 5);
+                size_t columns = Util::getWordsOfLine(indexDataChar, cols, 6);
                 readIndexId(&index[i].id, indexDataChar, cols);
                 index[i].offset = isHeader ? 0 : Util::fast_atoi<size_t>(cols[1]);
                 index[i].length = isHeader ? 0 : Util::fast_atoi<size_t>(cols[2]);
@@ -368,6 +368,7 @@ template <typename T> bool DBReader<T>::open(int accessType){
                 if (dataMode & USE_DATA) {
                     fileSizes[index2dbfile[i]] += count * index[i].length;
                 }
+                rangeRepresentativeCounts.push_back((columns > 5) ? Util::fast_atoi<size_t>(cols[5]) : count);
                 size += count;
                 dataSize += count * index[i].length;
                 maxSeqLen = std::max(maxSeqLen, index[i].length);
@@ -588,6 +589,7 @@ template <typename T> void DBReader<T>::close(){
     indexFirst = 0;
     closeDataFiles(dataFds, bufferedFds);
     entryOffsetsFileNames.clear();
+    rangeRepresentativeCounts.clear();
     idRangeTable.clear();
     idRangeShift = 0;
     for (size_t fileIdx = 0; fileIdx < frameOffsets.size(); fileIdx++) {
@@ -1469,6 +1471,71 @@ template <typename T> void DBReader<T>::readMarkedEntries(bool isReadingIndex) {
 #pragma omp barrier
 }
 
+template <typename T> void DBReader<T>::startLoadData(size_t idBegin, size_t idEnd, size_t readSize) {
+    readChunkIdEnd = idEnd;
+    readChunkSize = readSize;
+    if (prefetchBuffer.isPrefetched && prefetchBuffer.idBegin == idBegin && prefetchBuffer.idEnd == idEnd) {
+        loadData(idBegin, idEnd);
+    } else if (prepareBufferToLoad(loadedBuffer, idBegin, idEnd, NULL, NULL)) {
+        readChunkIdEnd = idBegin;
+        waitForLoadedData();
+    }
+}
+
+template <typename T> size_t DBReader<T>::waitForLoadedData() {
+    if (batchReader != NULL) {
+        batchReader->waitForReads();
+    }
+    size_t readIdEnd = readChunkIdEnd;
+    if (readIdEnd >= loadedBuffer.idEnd) {
+        return readIdEnd;
+    }
+
+    size_t idBegin = readIdEnd;
+    size_t idEnd = idBegin;
+    size_t bytes = 0;
+    size_t beginRange = findIdRange(idBegin);
+    for (size_t range = beginRange; idEnd < loadedBuffer.idEnd && bytes < readChunkSize; range++) {
+        size_t rangeEnd = std::min(getRangeEndId(range), loadedBuffer.idEnd);
+        size_t keyCount = std::min(rangeEnd - idEnd, (readChunkSize - bytes + index[range].length - 1) / index[range].length);
+        idEnd += keyCount;
+        bytes += keyCount * index[range].length;
+    }
+
+    size_t pageSize = Util::getPageSize();
+    size_t beginOffset = MathUtil::roundUp(getIdOffset(beginRange, idBegin), pageSize);
+    size_t endRange = (idEnd < loadedBuffer.idEnd) ? findIdRange(idEnd) : beginRange;
+    size_t endOffset = MathUtil::roundUp(getIdOffset(endRange, idEnd), pageSize);
+
+    std::vector<BatchReader::ReadRequest> chunkReadRequests;
+    for (size_t i = 0; i < loadedBuffer.readRequests.size(); i++) {
+        const BatchReader::ReadRequest &request = loadedBuffer.readRequests[i];
+        size_t requestIdBegin = loadedBuffer.requestFirstIds[i];
+        size_t requestIdEnd = (i + 1 < loadedBuffer.requestFirstIds.size()) ? loadedBuffer.requestFirstIds[i + 1] : loadedBuffer.idEnd;
+        if (requestIdEnd <= idBegin || requestIdBegin >= idEnd) {
+            continue;
+        }
+        size_t begin = (idBegin <= requestIdBegin) ? request.fileOffset : beginOffset;
+        size_t end = (idEnd >= requestIdEnd) ? request.fileOffset + request.size : endOffset;
+        size_t minEnd = std::min(end, request.fileOffset + request.minSize);
+        if (begin < minEnd) {
+            BatchReader::ReadRequest chunkReadRequest = { request.fd, request.fileName, request.destination + (begin - request.fileOffset),
+                                                         begin, end - begin, minEnd - begin };
+            chunkReadRequests.push_back(chunkReadRequest);
+        }
+    }
+
+    readChunkIdEnd = idEnd;
+    batchReader->readAsync(chunkReadRequests);
+    return readIdEnd;
+}
+
+template <typename T> size_t DBReader<T>::getPrefetchBufferSize(size_t idBegin, size_t idEnd) {
+    EntryReadBuffer plan = EntryReadBuffer();
+    const size_t bytes = planReadRequests(idBegin, idEnd, false, plan.readRequests, plan.entryOffsets, plan.keys, plan.compressedReadRequests, plan.requestFirstIds);
+    return loadedBuffer.allocatedSize + std::max(prefetchBuffer.allocatedSize, bytes);
+}
+
 template <typename T> void DBReader<T>::loadData(const std::vector<DBKeyType> &ids) {
     if (ids.empty() == false) {
         loadData(ids.front(), ids.back() + 1, &ids);
@@ -1962,7 +2029,7 @@ void DBReader<T>::readSource(char *data, size_t dataSize, DBReader::SourceEntry 
 // TODO: Move to DbUtils?
 
 // linfinity node files
-static const char *LINFINITY_NODE_SUFFIXES[] = { ".index" };
+static const char *LINFINITY_NODE_SUFFIXES[] = { ".index", ".bits" };
 
 template<typename T>
 void DBReader<T>::moveDatafiles(const std::vector<std::string>& files, const std::string& destination) {
@@ -2051,6 +2118,7 @@ void copyLinkDb(const std::string &databaseName, const std::string &outDb, DBFil
 
     const DBSuffix suffices[] = {
         { DBFiles::DATA_INDEX,    ".index"            },
+        { DBFiles::DATA_INDEX,    ".bits"             },
         { DBFiles::DATA_DBTYPE,   ".dbtype"           },
         { DBFiles::HEADER,        "_h"                },
         { DBFiles::HEADER_INDEX,  "_h.index"          },
@@ -2095,6 +2163,23 @@ void DBReader<T>::softlinkDb(const std::string &databaseName, const std::string 
 template<typename T>
 void DBReader<T>::copyDb(const std::string &databaseName, const std::string &outDb, DBFiles::Files dbFilesFlags) {
     copyLinkDb(databaseName, outDb, dbFilesFlags, FileUtil::copyFile);
+}
+
+template<typename T>
+std::vector<size_t> DBReader<T>::getFileKeyOffsets(size_t fileCount) {
+    size_t dataFileCount = FileUtil::findDatafiles(dataFileName).size();
+    if (dataFileCount != fileCount) {
+        Debug(Debug::ERROR) << "Database " << dataFileName << " was created on " << dataFileCount << " nodes, but this step runs on " << fileCount << ". Use the same number of nodes\n";
+        EXIT(EXIT_FAILURE);
+    }
+    std::vector<size_t> offsets(fileCount + 1, 0);
+    for (size_t range = 0; range < indexSize; range++) {
+        offsets[index2dbfile[range] + 1] = getRangeEndId(range);
+    }
+    for (size_t fileIdx = 0; fileIdx < fileCount; fileIdx++) {
+        offsets[fileIdx + 1] = std::max(offsets[fileIdx + 1], offsets[fileIdx]);
+    }
+    return offsets;
 }
 
 template<typename T>

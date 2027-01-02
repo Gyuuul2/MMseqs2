@@ -316,6 +316,10 @@ public:
     size_t getMarkedEntriesMemory() const { return (size / 64 + 1) * (sizeof(uint64_t) + sizeof(LoadedEntries)); }
 
     static const size_t MARKED_READ_SIZE = 1024 * 1024;
+    // linfinity
+    void startLoadData(size_t idBegin, size_t idEnd, size_t readSize);
+    size_t waitForLoadedData();
+    size_t getPrefetchBufferSize(size_t idBegin, size_t idEnd);
     char *getDataFromLoadedBuffer(size_t id);
 
     struct LoadedBufferCursor {
@@ -451,6 +455,14 @@ public:
         return index;
     }
 
+    size_t getIndexSize() const {
+        return indexSize;
+    }
+
+    unsigned int getRangeDataFile(size_t range) const {
+        return index2dbfile[range];
+    }
+
     Index* getIndex(size_t id) {
         if (local2id != NULL) {
             return index + local2id[id];
@@ -569,10 +581,17 @@ public:
     void releaseDataPages();
     void decomposeDomainByAminoAcid(size_t worldRank, size_t worldSize, size_t *startEntry, size_t *numEntries);
 
+    // linfinity
+    std::vector<size_t> getFileKeyOffsets(size_t fileCount);
+
     std::vector<size_t> getSplitKeyOffsets(size_t idBegin, size_t idEnd, size_t splitSize, size_t keySize);
     size_t findIdRange(size_t id);
     size_t getRangeEndId(size_t range);
     size_t getSeqLenFromRange(size_t &range, size_t id);
+
+    size_t getRangeRepresentativeCount(size_t range) const {
+        return rangeRepresentativeCounts[range];
+    }
 
 private:
     void checkClosed() const;
@@ -650,6 +669,7 @@ private:
     unsigned int * index2dbfile = NULL;
     // header offsets or binary cluster index
     std::vector<std::string> entryOffsetsFileNames;
+    std::vector<size_t> rangeRepresentativeCounts;
     // range of every 2^idRangeShift-th key
     std::vector<size_t> idRangeTable;
     size_t idRangeShift = 0;
@@ -690,6 +710,10 @@ private:
     LoadedEntries *loadedEntries = NULL;
     int markedIndexFd = -1;
     std::string markedIndexFile;
+
+    // startLoadData
+    size_t readChunkIdEnd = 0;
+    size_t readChunkSize = 0;
 
     bool prepareBufferToLoad(EntryReadBuffer &buffer, size_t idBegin, size_t idEnd, const std::vector<DBKeyType> *ids,
                              const std::vector<BatchReader::ReadRequest> *entryRequests);

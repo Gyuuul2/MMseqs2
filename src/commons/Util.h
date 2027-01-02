@@ -130,6 +130,8 @@ public:
 
     static size_t countLines(const char *data, size_t length);
 
+    static size_t countSetBits(const uint64_t *bits, size_t from, size_t to);
+
     static inline size_t putVarint(char *buffer, uint64_t value) {
         size_t bytes = 0;
         for (; value >= 0x80; value >>= 7) {
