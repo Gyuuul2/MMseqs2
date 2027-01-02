@@ -1,6 +1,7 @@
 #include "DBReader.h"
 #include "ClusterDelta.h"
 #include "FastSort.h"
+#include "S3Client.h"
 #include <algorithm>
 #include <climits>
 #include <cstring>
@@ -26,7 +27,7 @@
 #endif
 
 static void openDataFile(const std::string &fileName, size_t MAYBE_UNUSED(dataSize), std::vector<int> &fds, std::vector<int> &bufferedFds) {
-    bufferedFds.push_back(FileUtil::openSharedFd(fileName, O_RDONLY));
+    bufferedFds.push_back(S3Client::openFile(fileName, O_RDONLY));
     int fd = -1;
 #ifdef O_DIRECT
     // O_DIRECT only for large data on local devices
@@ -182,7 +183,7 @@ template <typename T> bool DBReader<T>::open(int accessType){
         }
     }
     if (dataMode & USE_DATA) {
-        dataFileNames = FileUtil::findDatafiles(dataFileName);
+        dataFileNames = (dataMode & USE_S3) ? std::vector<std::string>(1, dataFileName) : FileUtil::findDatafiles(dataFileName);
         if (dataFileNames.empty()) {
             Debug(Debug::ERROR) << "No datafile could be found for " << dataFileName << "!\n";
             EXIT(EXIT_FAILURE);
@@ -264,7 +265,7 @@ template <typename T> bool DBReader<T>::open(int accessType){
     if (externalData == false && hasBinaryIndex) {
         // read only entry count and data size
         size_t indexFileSize;
-        int indexFd = FileUtil::openSharedFd(indexFileName, O_RDONLY, &indexFileSize);
+        int indexFd = S3Client::openFile(indexFileName, O_RDONLY, &indexFileSize);
         uint64_t lastIndexPair[2] = { 0, 0 };
         if (indexFileSize >= sizeof(lastIndexPair)) {
             FileUtil::preadAll(indexFd, indexFileName, (char *) lastIndexPair, sizeof(lastIndexPair), indexFileSize - sizeof(lastIndexPair));
@@ -399,6 +400,11 @@ template <typename T> bool DBReader<T>::open(int accessType){
     if (externalData == false && isLinfinity && (dataMode & USE_DATA)) {
         for (size_t fileIdx = 0; fileIdx < dataFileNames.size() + entryOffsetsFileNames.size(); fileIdx++) {
             const std::string &fileName = (fileIdx < dataFileNames.size()) ? dataFileNames[fileIdx] : entryOffsetsFileNames[fileIdx - dataFileNames.size()];
+            if ((dataMode & USE_S3) && fileIdx < dataFileNames.size()) {
+                dataFds.push_back(S3Client::OBJECT_FD);
+                bufferedFds.push_back(S3Client::OBJECT_FD);
+                continue;
+            }
             openDataFile(fileName, fileSizes[fileIdx], dataFds, bufferedFds);
         }
 
@@ -1178,7 +1184,7 @@ template <typename T> size_t DBReader<T>::planReadRequests(size_t idBegin, size_
         bool isCompressedHeaders = frameOffsets.empty() == false && isReadingOffsets == false;
         if (isCompressedHeaders && frameOffsets[fileIdx].empty()) {
             size_t fileSize;
-            int seekTableFd = FileUtil::openSharedFd(dataFileNames[fileIdx], O_RDONLY, &fileSize);
+            int seekTableFd = S3Client::openFile(dataFileNames[fileIdx], O_RDONLY, &fileSize);
             const size_t footerSize = ZSTD_seekTableFooterSize;
             char footer[footerSize];
             bool isValid = fileSize >= footerSize;
@@ -1265,6 +1271,15 @@ template <typename T> void DBReader<T>::locateIdEntry(size_t id, size_t &block, 
         }
         entry.fd = localBlocks[block] ? localDataFds[fileIdx] : entry.fd;
     }
+    // single entries are too small for S3
+    if (blockIdOffsets.empty() == false && entry.fd <= S3Client::OBJECT_FD) {
+        block = getIdBlock(id);
+        size_t lastId = blockIdOffsets[block + 1] - 1;
+        size_t lastRange = findIdRange(lastId);
+        entry.fileOffset = getIdOffset(findIdRange(blockIdOffsets[block]), blockIdOffsets[block]);
+        entry.minSize = getIdOffset(lastRange, lastId) + index[lastRange].length - entry.fileOffset;
+        entry.size = entry.minSize;
+    }
     entry.fileName = dataFileNames[fileIdx].c_str();
     entry.destination = NULL;
 }
@@ -1291,7 +1306,7 @@ template <typename T> size_t DBReader<T>::planIdReadRequests(const std::vector<D
             || begin > readRequests.back().fileOffset + readRequests.back().minSize + pageSize) {
             BatchReader::ReadRequest request = { entry.fd, entry.fileName, NULL, begin / pageSize * pageSize, 0, 0 };
             readRequests.push_back(request);
-            requestFirstIds.push_back(ids[i]);
+            requestFirstIds.push_back((blockIdOffsets.empty() == false && entry.fd <= S3Client::OBJECT_FD) ? blockIdOffsets[block] : ids[i]);
         }
         BatchReader::ReadRequest &request = readRequests.back();
         request.minSize = std::max(request.minSize, begin + entry.minSize - request.fileOffset);
@@ -1443,11 +1458,14 @@ template <typename T> void DBReader<T>::prefetchData(const std::vector<DBKeyType
     }
 }
 
-template <typename T> void DBReader<T>::cachePrefetchedBlocks() {
+template <typename T> std::vector<size_t> DBReader<T>::cachePrefetchedBlocks() {
+    std::vector<size_t> blocks;
     if (prefetchBuffer.isPrefetched) {
         prefetchBuffer.isPrefetched = false;
+        blocks = prefetchBuffer.blocks;
         cacheBlocks(prefetchBuffer);
     }
+    return blocks;
 }
 
 template <typename T> void DBReader<T>::openBatchReader() {
@@ -2340,9 +2358,14 @@ void DBReader<T>::moveDb(const std::string &srcDbName, const std::string &dstDbN
 template<typename T>
 void DBReader<T>::removeDb(const std::string &databaseName){
     std::vector<std::string> files = FileUtil::findDatafiles(databaseName.c_str());
-#pragma omp parallel for schedule(dynamic, 1)
+    // S3Client removes the segments of one file in parallel
+#pragma omp parallel for schedule(dynamic, 1) if (S3Client::isEnabled() == false)
     for (size_t i = 0; i < files.size(); ++i) {
-        FileUtil::remove(files[i].c_str());
+        S3Client::removeFile(files[i]);
+    }
+    // linfinity prefilter and exchange files in S3
+    if (S3Client::isEnabled()) {
+        S3Client::removeFiles(databaseName + ".");
     }
     for (size_t suffix = 0; suffix < ARRAY_SIZE(LINFINITY_NODE_SUFFIXES); suffix++) {
         std::vector<std::string> nodeFiles = FileUtil::findDatafiles((databaseName + LINFINITY_NODE_SUFFIXES[suffix]).c_str());

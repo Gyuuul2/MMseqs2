@@ -91,7 +91,10 @@ std::vector<Command> baseCommands = {
                 "# Lin8clust output, one part per node\n"
                 "#  - result_rep_seq.fasta.<node>: Representative sequences\n"
                 "#  - result_cluster.tsv.<node>:   Adjacency list of the clusters\n"
-                "#  A cluster and its representative sequence can be in the parts of different nodes\n",
+                "#  A cluster and its representative sequence can be in the parts of different nodes\n\n"
+                "# Move the result files to S3 with the AWS CLI, the nodes write them to --local-tmp first\n"
+                "# Faster for large files after: aws configure set default.s3.preferred_transfer_client crt\n"
+                "mmseqs easy-lin8clust examples/DB.fasta s3://bucket/run/result tmp --local-tmp /local/tmp\n",
                 "Gyuri Kim <gyuribio@snu.ac.kr>",
                 "<i:fastaFile1[.gz|.bz2|.zst]> ... <i:fastaFileN[.gz|.bz2|.zst]> <o:clusterPrefix> <tmpDir>",
                 CITATION_MMSEQS2|CITATION_LINCLUST, {{"fastaFile[.gz|.bz2|.zst]", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA|DbType::VARIADIC, &DbValidator::flatfile },
@@ -854,7 +857,7 @@ std::vector<Command> baseCommands = {
                 "<i:DB> <o:DB>",
                 CITATION_MMSEQS2, {{"DB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, &DbValidator::allDb },
                                                            {"DB", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::allDb }}},
-        {"rmdb",                 rmdb,                 &par.onlyverbosity,        COMMAND_STORAGE,
+        {"rmdb",                 rmdb,                 &par.rmdb,                 COMMAND_STORAGE,
                 "Remove one or more DBs",
                 NULL,
                 "Martin Steinegger <martin.steinegger@snu.ac.kr>",

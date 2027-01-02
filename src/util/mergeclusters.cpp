@@ -7,6 +7,7 @@
 #include "LinfinityUtil.h"
 #include "MMseqsNode.h"
 #include "MemoryMapped.h"
+#include "S3Client.h"
 #include "AlignmentSymmetry.h"
 
 #include <list>
@@ -21,6 +22,9 @@ int mergeclusters(int argc, const char **argv, const Command &command) {
     par.parseParameters(argc, argv, command, true, true, 0);
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db1.c_str())) & Parameters::DBTYPE_EXTENDED_LINFINITY;
     if (isLinfinity) {
+        S3Client::init(par);
+        // lin8clust removes the S3 objects
+        S3Client::stopRemoving();
         DBReader<DBKeyType> headerReader(par.hdr1.c_str(), (par.db1 + ".file_keys").c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_LINFINITY);
         headerReader.open(DBReader<DBKeyType>::NOSORT);
         std::vector<size_t> evenKeyOffsets = headerReader.getEvenNodeKeyOffsets(MMseqsNode::nodeCount);
@@ -56,7 +60,7 @@ int mergeclusters(int argc, const char **argv, const Command &command) {
                                                                         firstCluKeyOffsets, firstKey, keyCount, keepCluFiles ? NULL : &repKeyOffsets);
         delete[] representativeBits;
         MMseqsNode::printPhaseTime("sending cluster pairs", timer);
-        FileUtil::remove((sortedByMember + "." + SSTR(MMseqsNode::rank)).c_str());
+        S3Client::removeFile(sortedByMember + "." + SSTR(MMseqsNode::rank));
 
         size_t repFirstKey = repKeyOffsets[MMseqsNode::rank];
         size_t repKeyCount = repKeyOffsets[MMseqsNode::rank + 1] - repFirstKey;

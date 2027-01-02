@@ -3,6 +3,7 @@
 #include "Debug.h"
 #include "simd.h"
 #include "BatchReader.h"
+#include "S3Client.h"
 
 #include <cstddef>
 #include <cerrno>
@@ -276,6 +277,10 @@ bool FileUtil::waitBeforePreadRetry(int fd, const char *fileName, int readError,
 }
 
 void FileUtil::preadAll(int fd, const char *fileName, char *data, size_t size, size_t offset) {
+    if (fd <= S3Client::OBJECT_FD) {
+        S3Client::read(fileName, data, offset, size);
+        return;
+    }
     time_t failedSince = 0;
     unsigned int attempts = 0;
     int readError;
@@ -457,6 +462,7 @@ int FileUtil::tryCloseSharedFd(int fd, const std::string &fileName) {
 }
 
 void FileUtil::closeSharedFd(int fd, const std::string &fileName) {
+    // S3 objects have no fd
     if (fd < 0) {
         return;
     }

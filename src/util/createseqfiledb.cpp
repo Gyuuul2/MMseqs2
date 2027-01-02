@@ -5,6 +5,7 @@
 #include "FileUtil.h"
 #include "LinfinityUtil.h"
 #include "MMseqsNode.h"
+#include "S3Client.h"
 #include "Timer.h"
 
 #include "Util.h"
@@ -18,9 +19,12 @@ int createseqfiledb(int argc, const char **argv, const Command &command) {
     Parameters &par = Parameters::getInstance();
     par.parseParameters(argc, argv, command, true, 0, 0);
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db1.c_str())) & Parameters::DBTYPE_EXTENDED_LINFINITY;
+    S3Client::init(par);
     DBReader<DBKeyType> seqDb(par.db1.c_str(), par.db1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_LINFINITY);
     seqDb.open(DBReader<DBKeyType>::NOSORT);
     if (isLinfinity) {
+        // lin8clust removes the S3 objects
+        S3Client::stopRemoving();
         size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
         size_t smallestMemoryLimit = MMseqsNode::getSmallestMemoryLimit(par.db3 + ".memory", memoryLimit, 0);
         size_t alignNodes = MMseqsNode::nodeCount - MMseqsNode::getFirstAlignNode();
@@ -40,7 +44,7 @@ int createseqfiledb(int argc, const char **argv, const Command &command) {
             std::vector<size_t> splitSizes(splitKeyOffsets.size() - 1, 0);
 
             std::string dataFileName = par.db3 + "." + SSTR(MMseqsNode::rank);
-            FILE *dataFile = FileUtil::openAndDelete(dataFileName.c_str(), "w");
+            FILE *dataFile = S3Client::createFile(dataFileName);
             BatchWriter batchWriter(memoryLimit / 16, par.threads, fileno(dataFile));
             std::vector<size_t> flushOffsets;
             size_t dataSize = 0;

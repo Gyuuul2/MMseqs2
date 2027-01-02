@@ -326,8 +326,13 @@ public:
     // pinned blocks stay in the block cache
     void pinBlock(size_t block) { __sync_fetch_and_add(&blockPins[block], 1); }
     void unpinBlock(size_t block) { __sync_fetch_and_sub(&blockPins[block], 1); }
-    void cachePrefetchedBlocks();
+    std::vector<size_t> cachePrefetchedBlocks();
     void clearBlockCache() { freeBlocks(size, SIZE_MAX); }
+    // returns the free size
+    size_t freeBlockCache(size_t idEnd, size_t neededSize) {
+        freeBlocks(idEnd, neededSize);
+        return getFreeCacheSize(false);
+    }
     const std::vector<size_t> &getBlockIdOffsets() const { return blockIdOffsets; }
     // linfinity local copy
     void openLocalDataFiles(const std::string &localDataFileName);
@@ -410,6 +415,7 @@ public:
     static const unsigned int USE_SOURCE     = 32;
     static const unsigned int USE_SOURCE_REV = 64;
     static const unsigned int USE_LINFINITY  = 128;
+    static const unsigned int USE_S3         = 256;
     static const unsigned int USE_LAZY_INDEX = 512;
 
 

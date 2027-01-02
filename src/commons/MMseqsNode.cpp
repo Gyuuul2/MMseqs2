@@ -11,6 +11,7 @@
 #include "Timer.h"
 #include "BatchReader.h"
 #include "ByteParser.h"
+#include "S3Client.h"
 
 #include <zstd.h>
 #include <cerrno>
@@ -347,7 +348,7 @@ size_t MMseqsNode::readExchangeIndexLines(ProgressFile &index, size_t firstLine,
 }
 
 FILE *MMseqsNode::createExchangeFile(const std::string &fileName, uint64_t fileNumber) {
-    FILE *file = FileUtil::openAndDelete(fileName.c_str(), "w");
+    FILE *file = S3Client::createTmpFile(fileName);
     ExchangeFileHeader header = { getExchangeFileMagic(), fileNumber };
     if (fwrite(&header, sizeof(header), 1, file) != 1 || fflush(file) != 0) {
         Debug(Debug::ERROR) << "Cannot write " << fileName << ". Please check the free disk space\n";
@@ -606,7 +607,11 @@ size_t MMseqsNode::writeExchangeTable(int fd, const std::string &fileName, const
     }
     table.insert(table.end(), tail.begin(), tail.end());
     const size_t tableSize = table.size() * sizeof(size_t);
-    FileUtil::pwriteAll(fd, fileName.c_str(), (const char *) table.data(), tableSize, tableOffset);
+    // S3 uploads one segment per thread
+#pragma omp parallel for schedule(dynamic, 1)
+    for (size_t pos = 0; pos < tableSize; pos += S3Client::SEGMENT_SIZE) {
+        S3Client::write(fd, fileName.c_str(), (const char *) table.data() + pos, std::min(S3Client::SEGMENT_SIZE, tableSize - pos), tableOffset + pos);
+    }
     return tableOffset + tableSize;
 }
 
@@ -624,12 +629,12 @@ void MMseqsNode::readExchangeTableColumns(int fd, const std::string &fileName, s
 
 void MMseqsNode::closeExchangeTableFile(FILE *file, const std::string &fileName, const std::vector<size_t> &flushOffsets, size_t columnCount, size_t tableOffset) {
     writeExchangeTable(fileno(file), fileName, flushOffsets, columnCount, {tableOffset, flushOffsets.size() / columnCount}, tableOffset);
-    FileUtil::closeSharedFile(file, fileName);
+    S3Client::closeFile(file, fileName);
 }
 
 int MMseqsNode::openExchangeTableFile(const std::string &fileName, size_t columnBegin, size_t columnEnd, std::vector<size_t> &offsets, size_t *tableOffset) {
     size_t size;
-    int fd = FileUtil::openSharedFd(fileName, O_RDONLY, &size);
+    int fd = S3Client::openFile(fileName, O_RDONLY, &size);
     uint64_t tail[2];
     FileUtil::preadAll(fd, fileName.c_str(), (char *) tail, sizeof(tail), size - sizeof(tail));
     readExchangeTableColumns(fd, fileName, tail[0], tail[1], columnBegin, columnEnd, offsets);
@@ -662,7 +667,7 @@ std::string MMseqsNode::closeExchange(FILE *file, const std::string &fileName, c
     size_t flushCount = flushOffsets.size() / (nodeCount + 1);
     size_t writtenSize = (flushCount > 0) ? flushOffsets.back() : 0;
     writeExchangeTable(fileno(file), fileName, flushOffsets, nodeCount + 1, std::vector<size_t>(), writtenSize);
-    FileUtil::closeSharedFile(file, fileName);
+    S3Client::closeFile(file, fileName);
     return barrier(indexFile, SSTR(writtenSize) + "\t" + SSTR(flushCount) + "\n");
 }
 
@@ -686,7 +691,7 @@ void MMseqsNode::openExchange(const std::string &index, const std::string &excha
         }
         std::string file = exchange + "." + SSTR(node);
         // writable to punch holes
-        fds[node] = FileUtil::openSharedFd(file, O_RDWR);
+        fds[node] = S3Client::openFile(file, O_RDWR);
         readExchangeTableColumns(fds[node], file, writtenSizes[node], flushCounts[node], rank, rank + 1, flushOffsets[node]);
     }
     for (size_t node = 0; node < nodeCount; node++) {
@@ -1139,7 +1144,7 @@ void MMseqsNode::writeExchangeRecords(const char *records, const std::vector<siz
     }
 #pragma omp parallel for schedule(static)
     for (size_t thread = 0; thread < threads; thread++) {
-        FileUtil::pwriteAll(fileno(file), fileName.c_str(), threadRecords[thread].data(), threadRecords[thread].size(), fileOffset + encodedOffsets[thread]);
+        S3Client::write(fileno(file), fileName.c_str(), threadRecords[thread].data(), threadRecords[thread].size(), fileOffset + encodedOffsets[thread]);
     }
 }
 
@@ -1173,7 +1178,7 @@ static size_t writePairs(const ClusterPair *pairs, size_t pairCount, bool (*comp
 
 MMseqsNode::ClusterPairWriter::ClusterPairWriter(const std::string &exchange, size_t pairCapacity, bool (*compare)(const ClusterPair &, const ClusterPair &), const std::vector<size_t> &nodeKeyOffsets,
                                                  std::vector<size_t> *balancedKeyOffsets)
-    : exchange(exchange), fileName(exchange + "." + SSTR(rank)), file(FileUtil::openAndDelete(fileName.c_str(), "w")), pairs(static_cast<ClusterPair *>(malloc(pairCapacity * sizeof(ClusterPair)))),
+    : exchange(exchange), fileName(exchange + "." + SSTR(rank)), file(S3Client::createFile(fileName)), pairs(static_cast<ClusterPair *>(malloc(pairCapacity * sizeof(ClusterPair)))),
       pairCapacity(pairCapacity), pairCount(0), compare(compare), nodeKeyOffsets(nodeKeyOffsets), balancedKeyOffsets(balancedKeyOffsets), writtenSize(0), keptPairCount(0) {
     Util::checkAllocation(pairs, "Can not allocate pairs memory in ClusterPairWriter");
 }
@@ -1290,7 +1295,7 @@ std::string MMseqsNode::ClusterPairWriter::close(const uint64_t *singletonBits, 
 
 void MMseqsNode::removeExchanges(const std::string &db, const std::vector<std::string> &exchanges) {
     barrier(db + ".merged");
-    FileUtil::remove((exchanges.back() + "." + SSTR(rank)).c_str());
+    S3Client::removeFile(exchanges.back() + "." + SSTR(rank));
     for (size_t i = 0; isMaster() && i < exchanges.size(); i++) {
         FileUtil::remove((exchanges[i] + ".index").c_str());
     }

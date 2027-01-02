@@ -1,10 +1,22 @@
 #include "FileUtil.h"
 #include "Parameters.h"
 #include "DBReader.h"
+#include "S3Client.h"
+
+#include <fcntl.h>
+
+// openFile stops for files in S3
+static void checkDataFiles(const std::string &db) {
+    std::vector<std::string> files = FileUtil::findDatafiles(db.c_str());
+    for (size_t i = 0; i < files.size(); i++) {
+        FileUtil::closeSharedFd(S3Client::openFile(files[i], O_RDONLY), files[i]);
+    }
+}
 
 int rmdb(int argc, const char **argv, const Command &command) {
     Parameters &par = Parameters::getInstance();
     par.parseParameters(argc, argv, command, true, Parameters::PARSE_VARIADIC, 0);
+    S3Client::init(par, false);
     for (size_t i = 0; i < par.filenames.size(); i++) {
         DBReader<DBKeyType>::removeDb(par.filenames[i]);
     }
@@ -14,6 +26,7 @@ int rmdb(int argc, const char **argv, const Command &command) {
 int mvdb(int argc, const char **argv, const Command &command) {
     Parameters &par = Parameters::getInstance();
     par.parseParameters(argc, argv, command, true, 0, 0);
+    checkDataFiles(par.db1);
     DBReader<DBKeyType>::moveDb(par.db1.c_str(), par.db2.c_str());
     return EXIT_SUCCESS;
 }
@@ -21,6 +34,7 @@ int mvdb(int argc, const char **argv, const Command &command) {
 int cpdb(int argc, const char **argv, const Command &command) {
     Parameters &par = Parameters::getInstance();
     par.parseParameters(argc, argv, command, true, 0, 0);
+    checkDataFiles(par.db1);
     DBReader<DBKeyType>::copyDb(par.db1.c_str(), par.db2.c_str());
     return EXIT_SUCCESS;
 }

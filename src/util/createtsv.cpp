@@ -8,6 +8,7 @@
 #include "LinfinityUtil.h"
 #include "MMseqsNode.h"
 #include "FastSort.h"
+#include "S3Client.h"
 
 #include <numeric>
 
@@ -103,7 +104,7 @@ static std::string sendMemberAccessions(const std::string &sortedByMemberIndex, 
     LinfinityUtil::addHeaderSplits(headerReader, endKey, memoryLimit / 8, splitKeyOffsets);
 
     std::string repFileName = sortedByRep + "." + SSTR(MMseqsNode::rank);
-    FILE *repFile = FileUtil::openAndDelete(repFileName.c_str(), "w");
+    FILE *repFile = S3Client::createFile(repFileName);
     std::vector<size_t> repIndexData;
     size_t writtenSize = 0;
     MemberAccession *memberAccessions = NULL;
@@ -326,7 +327,7 @@ static std::vector<size_t> getBalancedClusterKeyOffsets(const std::string &file,
 #pragma omp parallel for schedule(dynamic, 1)
         for (size_t node = 0; node < MMseqsNode::nodeCount; node++) {
             std::string cluFile = clu + "." + SSTR(node);
-            FileUtil::closeSharedFd(FileUtil::openSharedFd(cluFile, O_RDONLY, &partOffsets[node + 1]), cluFile);
+            FileUtil::closeSharedFd(S3Client::openFile(cluFile, O_RDONLY, &partOffsets[node + 1]), cluFile);
         }
         std::partial_sum(partOffsets.begin(), partOffsets.end(), partOffsets.begin());
 
@@ -368,6 +369,11 @@ int createtsv(int argc, const char **argv, const Command &command) {
             EXIT(EXIT_FAILURE);
         }
 
+        if (par.s3Tmp.empty() == false) {
+            S3Client::init(par);
+            S3Client::stopRemoving();
+            Debug(Debug::INFO) << "easy-lin8clust removes the S3 objects of " << clu << "_tsv_by_member and _tsv_by_rep, otherwise remove them with rmdb\n";
+        }
         DBReader<DBKeyType> headerReader(par.hdr1.c_str(), (par.db1 + ".file_keys").c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX|DBReader<DBKeyType>::USE_DATA|DBReader<DBKeyType>::USE_LINFINITY);
         headerReader.open(DBReader<DBKeyType>::NOSORT);
         std::vector<size_t> nodeKeyOffsets = headerReader.getEvenNodeKeyOffsets(MMseqsNode::nodeCount);
@@ -386,7 +392,7 @@ int createtsv(int argc, const char **argv, const Command &command) {
                                                             Util::computeMemory(par.splitMemoryLimit), par.threads, sortedByRep);
         headerReader.close();
         MMseqsNode::printPhaseTime("sending member names", timer);
-        FileUtil::remove((sortedByMember + "." + SSTR(MMseqsNode::rank)).c_str());
+        S3Client::removeFile(sortedByMember + "." + SSTR(MMseqsNode::rank));
 
         Debug(Debug::INFO) << "Writing the cluster table to " << dataFile << ".<node>, one file per node\n";
         writeClusterTsv(sortedByRepIndex, sortedByRep, tsvKeyOffsets, dataFile, Util::computeMemory(par.splitMemoryLimit), par.threads);

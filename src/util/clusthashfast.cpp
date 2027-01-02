@@ -9,6 +9,7 @@
 #include "Orf.h"
 #include "Parameters.h"
 #include "ReducedMatrix.h"
+#include "S3Client.h"
 #include "SubstitutionMatrix.h"
 #include "Util.h"
 #include "itoa.h"
@@ -26,6 +27,21 @@ struct HashRecord {
     }
 };
 
+// sequences of one length, sorted by id
+struct CandidateSequences {
+    std::vector<DBKeyType> ids;
+    char *data;
+    size_t entryLen;
+};
+
+static const char *getSequence(DBReader<DBKeyType> &reader, const CandidateSequences &candidates, size_t id, unsigned int thread_idx) {
+    if (candidates.data == NULL) {
+        return reader.getData(id, thread_idx);
+    }
+    size_t candidate = std::lower_bound(candidates.ids.begin(), candidates.ids.end(), id) - candidates.ids.begin();
+    return candidates.data + candidate * candidates.entryLen;
+}
+
 static size_t findRep(const char **repSeqs, const size_t *repLens, size_t repCount, const char *seq, size_t seqLen, float seqIdThr) {
     for (size_t i = 0; i < repCount; i++) {
         if (repLens[i] != seqLen) {
@@ -39,7 +55,7 @@ static size_t findRep(const char **repSeqs, const size_t *repLens, size_t repCou
     return repCount;
 }
 
-static void clusterGroup(DBReader<DBKeyType> &reader, HashRecord *group, size_t size, float seqIdThr,
+static void clusterGroup(DBReader<DBKeyType> &reader, const CandidateSequences &candidateSeqs, HashRecord *group, size_t size, float seqIdThr,
                          std::vector<size_t> &unassigned, unsigned int thread_idx, int MAYBE_UNUSED(threads)) {
     unassigned.resize(size);
     for (size_t i = 0; i < size; i++) {
@@ -56,7 +72,7 @@ static void clusterGroup(DBReader<DBKeyType> &reader, HashRecord *group, size_t 
         for (size_t i = 0; i < candidateCount; i++) {
             DBKeyType id = group[unassigned[i]].id;
             size_t seqLen = reader.getSeqLen(id);
-            const char *seq = reader.getData(id, thread_idx);
+            const char *seq = getSequence(reader, candidateSeqs, id, thread_idx);
             size_t rep = findRep(repSeqs, repLens, repCount, seq, seqLen, seqIdThr);
             if (rep == repCount) {
                 if (hasPlainEntries == false) {
@@ -85,7 +101,7 @@ static void clusterGroup(DBReader<DBKeyType> &reader, HashRecord *group, size_t 
             for (size_t i = candidateCount; i < unassigned.size(); i++) {
                 DBKeyType id = group[unassigned[i]].id;
                 size_t seqLen = reader.getSeqLen(id);
-                const char *seq = reader.getData(id, thrIdx);
+                const char *seq = getSequence(reader, candidateSeqs, id, thrIdx);
                 size_t rep = findRep(repSeqs, repLens, repCount, seq, seqLen, seqIdThr);
                 if (rep < repCount) {
                     group[unassigned[i]].hash = repIds[rep];
@@ -106,6 +122,9 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     par.parseParameters(argc, argv, command, true, 0, 0);
 
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db1.c_str())) & Parameters::DBTYPE_EXTENDED_LINFINITY;
+    if (isLinfinity) {
+        S3Client::init(par);
+    }
     DBReader<DBKeyType> reader(par.db1.c_str(), par.db1Index.c_str(), par.threads,
                                DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_LINFINITY);
     reader.open(DBReader<DBKeyType>::NOSORT);
@@ -212,8 +231,8 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     size_t dataSize = 0;
     size_t indexSize = 0;
     if (isLinfinity) {
-        dataFile = FileUtil::openAndDelete(dataName.c_str(), "w");
-        indexFile = FileUtil::openAndDelete(indexName.c_str(), "w");
+        dataFile = S3Client::createFile(dataName);
+        indexFile = S3Client::createFile(indexName);
         FileUtil::writeFirstBlocks(dataFile, dataName, keyCount);
         FileUtil::writeFirstBlocks(indexFile, indexName, keyCount);
         batchWriter = new BatchWriter(writeSize, par.threads, fileno(dataFile));
@@ -230,7 +249,11 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
     std::vector<size_t> chunkOffsets;
     std::vector<size_t> groupOffsets;
     std::vector<std::vector<std::pair<size_t, size_t> > > threadLargeGroups(threads);
-    std::vector<DBKeyType> candidateIds;
+    CandidateSequences candidates = { std::vector<DBKeyType>(), NULL, 0 };
+    std::vector<DBKeyType> &candidateIds = candidates.ids;
+    // single entries are too small for S3
+    const bool isReadingGroups = isLinfinity && S3Client::isEnabled();
+    const size_t candidateOverhead = isReadingGroups ? sizeof(DBKeyType) : pageSize;
     std::vector<HashRecord> hashRangePairs;
     std::vector<Sequence *> threadSeqs(threads, NULL);
     for (size_t i = 0; isNucl == false && i < threads; i++) {
@@ -246,6 +269,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
         const size_t splitEnd = splitKeyOffsets[split + 1];
         const size_t splitKeys = splitEnd - splitBegin;
         const bool isWhole = isWholeSplit[split];
+        // four requests per S3 connection
         const size_t readSize = std::min(4 * par.threads * BatchReader::MAX_READ_REQUEST_SIZE, splitMemory / (isWhole ? 4 : 8));
         // hash in read chunks, reread shared hashes
         size_t recordCapacity = splitKeys;
@@ -257,7 +281,8 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
             // room for two read chunks
             size_t freeMemory = splitMemory - 2 * readSize;
             chunkOffsets = reader.getSplitKeyOffsets(splitBegin, splitEnd, readSize, 0);
-            candidateMemory = 2 * readSize;
+            candidateMemory = isReadingGroups ? freeMemory / 4 : 2 * readSize;
+            freeMemory -= isReadingGroups ? candidateMemory : 0;
             if (splitKeys * sizeof(HashRecord) <= freeMemory) {
                 candidateMemory += freeMemory - splitKeys * sizeof(HashRecord);
             } else {
@@ -392,13 +417,13 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                         size_t groupEnd = batchEnd;
                         size_t groupSize = 0;
                         do {
-                            groupSize += reader.getEntryLen(records[groupEnd].id) + pageSize;
+                            groupSize += reader.getEntryLen(records[groupEnd].id) + candidateOverhead;
                             groupEnd++;
                         } while (groupEnd < recordCount && records[groupEnd].hash == records[batchEnd].hash);
                         if (batchEnd > batchBegin && batchSize + groupSize > candidateMemory) {
                             break;
                         }
-                        if (groupSize - (groupEnd - batchEnd) * pageSize > candidateMemory) {
+                        if (groupSize - (groupEnd - batchEnd) * candidateOverhead > candidateMemory) {
                             Debug(Debug::ERROR) << "Not enough memory to hash " << groupEnd - batchEnd << " sequences with the same hash. Raise --split-memory-limit\n";
                             EXIT(EXIT_FAILURE);
                         }
@@ -410,7 +435,26 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                         candidateIds[i - batchBegin] = records[i].id;
                     }
                     SORT_PARALLEL(candidateIds.begin(), candidateIds.end());
-                    reader.loadData(candidateIds);
+                    if (isReadingGroups) {
+                        candidates.entryLen = reader.getEntryLen(splitBegin);
+                        candidates.data = static_cast<char *>(malloc(candidateIds.size() * candidates.entryLen));
+                        Util::checkAllocation(candidates.data, "Can not allocate candidate memory in clusthashfast");
+                        size_t candidateBegin = 0;
+                        for (size_t chunk = 1; chunk < chunkOffsets.size(); chunk++) {
+                            reader.loadData(chunkOffsets[chunk - 1], chunkOffsets[chunk]);
+                            if (chunk + 1 < chunkOffsets.size()) {
+                                reader.prefetchData(chunkOffsets[chunk], chunkOffsets[chunk + 1]);
+                            }
+                            size_t candidateEnd = std::lower_bound(candidateIds.begin(), candidateIds.end(), chunkOffsets[chunk]) - candidateIds.begin();
+#pragma omp parallel for schedule(static)
+                            for (size_t i = candidateBegin; i < candidateEnd; i++) {
+                                memcpy(candidates.data + i * candidates.entryLen, reader.getDataFromLoadedBuffer(candidateIds[i]), candidates.entryLen);
+                            }
+                            candidateBegin = candidateEnd;
+                        }
+                    } else {
+                        reader.loadData(candidateIds);
+                    }
                 }
                 const size_t chunkCount = (batchEnd - batchBegin + 1023) / 1024;
                 groupOffsets.resize(chunkCount + 1);
@@ -443,7 +487,7 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                             } else if (groupEnd - groupBegin > 4096) {
                                 threadLargeGroups[thread_idx].push_back(std::make_pair(groupBegin, groupEnd));
                             } else {
-                                clusterGroup(reader, records + groupBegin, groupEnd - groupBegin, par.seqIdThr, unassigned, thread_idx, 1);
+                                clusterGroup(reader, candidates, records + groupBegin, groupEnd - groupBegin, par.seqIdThr, unassigned, thread_idx, 1);
                             }
                         }
                     }
@@ -453,10 +497,12 @@ int clusthashfast(int argc, const char **argv, const Command &command) {
                 for (size_t thread = 0; thread < threads; thread++) {
                     std::vector<std::pair<size_t, size_t> > &largeGroups = threadLargeGroups[thread];
                     for (size_t i = 0; i < largeGroups.size(); i++) {
-                        clusterGroup(reader, records + largeGroups[i].first, largeGroups[i].second - largeGroups[i].first, par.seqIdThr, unassigned, 0, par.threads);
+                        clusterGroup(reader, candidates, records + largeGroups[i].first, largeGroups[i].second - largeGroups[i].first, par.seqIdThr, unassigned, 0, par.threads);
                     }
                     largeGroups.clear();
                 }
+                free(candidates.data);
+                candidates.data = NULL;
             }
 
             // keep the (representative, member) pairs

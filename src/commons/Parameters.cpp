@@ -69,6 +69,7 @@ Parameters::Parameters():
         PARAM_PRELOAD_MODE(PARAM_PRELOAD_MODE_ID, "--db-load-mode", "Preload mode", "Database preload mode 0: auto, 1: fread, 2: mmap, 3: mmap+touch", typeid(int), (void *) &preloadMode, "[0-3]{1}", MMseqsParameter::COMMAND_COMMON | MMseqsParameter::COMMAND_EXPERT),
         PARAM_SPACED_KMER_PATTERN(PARAM_SPACED_KMER_PATTERN_ID, "--spaced-kmer-pattern", "Spaced k-mer pattern", "User-specified spaced k-mer pattern", typeid(std::string), (void *) &spacedKmerPattern, "^1[01]*1$", MMseqsParameter::COMMAND_PREFILTER | MMseqsParameter::COMMAND_EXPERT),
         PARAM_LOCAL_TMP(PARAM_LOCAL_TMP_ID, "--local-tmp", "Local temporary path", "Path where some of the temporary files will be created. For linfinity databases use local flash of the node, one process per node and one job per folder", typeid(std::string), (void *) &localTmp, "", MMseqsParameter::COMMAND_PREFILTER | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_S3_TMP(PARAM_S3_TMP_ID, "--s3-tmp", "S3 temporary path", "s3://bucket/prefix for the data and exchange files of linfinity databases, written through --local-tmp. Credentials, region and endpoint come from the AWS environment variables (a session token is not renewed) or the instance role. A stopped run leaves its objects, remove them with a lifecycle rule", typeid(std::string), (void *) &s3Tmp, "", MMseqsParameter::COMMAND_EXPERT),
         // alignment
         PARAM_ALIGNMENT_MODE(PARAM_ALIGNMENT_MODE_ID, "--alignment-mode", "Alignment mode", "How to compute the alignment:\n0: automatic\n1: only score and end_pos\n2: also start_pos and cov\n3: also seq.id\n4: only ungapped alignment", typeid(int), (void *) &alignmentMode, "^[0-5]{1}$", MMseqsParameter::COMMAND_ALIGN),
         PARAM_ALIGNMENT_OUTPUT_MODE(PARAM_ALIGNMENT_OUTPUT_MODE_ID, "--alignment-output-mode", "Alignment mode", "How to compute the alignment:\n0: automatic\n1: only score and end_pos\n2: also start_pos and cov\n3: also seq.id\n4: only ungapped alignment\n5: score only (output) cluster format", typeid(int), (void *) &alignmentOutputMode, "^[0-1]{1}$", MMseqsParameter::COMMAND_ALIGN),
@@ -373,6 +374,9 @@ Parameters::Parameters():
         // onlyverbosity
     onlyverbosity.push_back(&PARAM_V);
 
+    rmdb.push_back(&PARAM_S3_TMP);
+    rmdb.push_back(&PARAM_V);
+
     // verbandcompression
     verbandcompression.push_back(&PARAM_COMPRESSED);
     verbandcompression.push_back(&PARAM_V);
@@ -388,6 +392,8 @@ Parameters::Parameters():
 
     // mergeclusters
     mergeclusters.push_back(&PARAM_SPLIT_MEMORY_LIMIT);
+    mergeclusters.push_back(&PARAM_LOCAL_TMP);
+    mergeclusters.push_back(&PARAM_S3_TMP);
     mergeclusters.push_back(&PARAM_THREADS);
     mergeclusters.push_back(&PARAM_COMPRESSED);
     mergeclusters.push_back(&PARAM_V);
@@ -488,6 +494,7 @@ Parameters::Parameters():
     align2clust.push_back(&PARAM_FILTER_CLUDB_FILE);
     align2clust.push_back(&PARAM_FILTER_SEQDB_FILE);
     align2clust.push_back(&PARAM_LOCAL_TMP);
+    align2clust.push_back(&PARAM_S3_TMP);
     align2clust.push_back(&PARAM_INCLUDE_ALIGN_FILES);
     align2clust.push_back(&PARAM_DIAGONAL_MODE);
 
@@ -672,6 +679,8 @@ Parameters::Parameters():
     createtsv.push_back(&PARAM_DB_OUTPUT);
     createtsv.push_back(&PARAM_PRELOAD_MODE);
     createtsv.push_back(&PARAM_SPLIT_MEMORY_LIMIT);
+    createtsv.push_back(&PARAM_LOCAL_TMP);
+    createtsv.push_back(&PARAM_S3_TMP);
     createtsv.push_back(&PARAM_THREADS);
     createtsv.push_back(&PARAM_COMPRESSED);
     createtsv.push_back(&PARAM_V);
@@ -929,6 +938,7 @@ Parameters::Parameters():
     createdb.push_back(&PARAM_ID_OFFSET);
     createdb.push_back(&PARAM_SPLIT_MEMORY_LIMIT);
     createdb.push_back(&PARAM_LOCAL_TMP);
+    createdb.push_back(&PARAM_S3_TMP);
     createdb.push_back(&PARAM_THREADS);
     createdb.push_back(&PARAM_COMPRESSED);
     createdb.push_back(&PARAM_MASK_RESIDUES);
@@ -956,6 +966,7 @@ Parameters::Parameters():
     // result2flat
     result2flat.push_back(&PARAM_USE_HEADER);
     result2flat.push_back(&PARAM_SPLIT_MEMORY_LIMIT);
+    result2flat.push_back(&PARAM_S3_TMP);
     result2flat.push_back(&PARAM_THREADS);
     result2flat.push_back(&PARAM_V);
 
@@ -1009,6 +1020,8 @@ Parameters::Parameters():
     createseqfiledb.push_back(&PARAM_HH_FORMAT);
     createseqfiledb.push_back(&PARAM_PRELOAD_MODE);
     createseqfiledb.push_back(&PARAM_SPLIT_MEMORY_LIMIT);
+    createseqfiledb.push_back(&PARAM_LOCAL_TMP);
+    createseqfiledb.push_back(&PARAM_S3_TMP);
     createseqfiledb.push_back(&PARAM_THREADS);
     createseqfiledb.push_back(&PARAM_COMPRESSED);
     createseqfiledb.push_back(&PARAM_V);
@@ -1119,6 +1132,8 @@ Parameters::Parameters():
     // clusthashfast
     clusthashfast = clusthash;
     clusthashfast.push_back(&PARAM_SPLIT_MEMORY_LIMIT);
+    clusthashfast.push_back(&PARAM_LOCAL_TMP);
+    clusthashfast.push_back(&PARAM_S3_TMP);
 
     // kmermatcher
     kmermatcher.push_back(&PARAM_SUB_MAT);
@@ -1140,6 +1155,7 @@ Parameters::Parameters():
     kmermatcher.push_back(&PARAM_HASH_SHIFT);
     kmermatcher.push_back(&PARAM_SPLIT_MEMORY_LIMIT);
     kmermatcher.push_back(&PARAM_LOCAL_TMP);
+    kmermatcher.push_back(&PARAM_S3_TMP);
     kmermatcher.push_back(&PARAM_INCLUDE_ONLY_EXTENDABLE);
     kmermatcher.push_back(&PARAM_IGNORE_MULTI_KMER);
     kmermatcher.push_back(&PARAM_THREADS);
@@ -1315,6 +1331,7 @@ Parameters::Parameters():
     createsubdb.push_back(&PARAM_ID_MODE);
     createsubdb.push_back(&PARAM_SPLIT_MEMORY_LIMIT);
     createsubdb.push_back(&PARAM_SEED_MEMBER_PER_REP);
+    createsubdb.push_back(&PARAM_S3_TMP);
     createsubdb.push_back(&PARAM_THREADS);
     createsubdb.push_back(&PARAM_V);
 
@@ -1564,6 +1581,7 @@ Parameters::Parameters():
     linclustworkflow = combineList(linclustworkflow, align2clust);
     linclustworkflow = combineList(linclustworkflow, clusthash);
     linclustworkflow = removeParameter(linclustworkflow, PARAM_LOCAL_TMP);
+    linclustworkflow = removeParameter(linclustworkflow, PARAM_S3_TMP);
     linclustworkflow.push_back(&PARAM_SWITCH_CONSENSUS_REP);
     linclustworkflow.push_back(&PARAM_CLUST_HASH);
     linclustworkflow.push_back(&PARAM_REMOVE_TMP_FILES);
@@ -2600,6 +2618,7 @@ void Parameters::setDefaults() {
     splitAA = false;
     spacedKmerPattern = "";
     localTmp = "";
+    s3Tmp = "";
 
     // search workflow
     numIterations = 1;

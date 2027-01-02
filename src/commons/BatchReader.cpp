@@ -2,6 +2,7 @@
 #include "Debug.h"
 #include "FastSort.h"
 #include "FileUtil.h"
+#include "S3Client.h"
 #include "Util.h"
 #include "simd.h"
 
@@ -18,6 +19,9 @@
 #endif
 
 StorageType getStorageType(int fd) {
+    if (fd <= S3Client::OBJECT_FD || S3Client::isUpload(fd)) {
+        return STORAGE_S3;
+    }
 #ifdef __linux__
     struct statfs fs;
     if (fstatfs(fd, &fs) != 0) {
@@ -56,7 +60,7 @@ StorageType getStorageType(int fd) {
 
 static int getStorageThreads(StorageType storage, int maxIoThreads) {
     switch (storage) {
-        case STORAGE_LOCAL_FLASH: case STORAGE_MEMORY: return maxIoThreads;
+        case STORAGE_LOCAL_FLASH: case STORAGE_MEMORY: case STORAGE_S3: return maxIoThreads;
         case STORAGE_PARALLEL_FS: return std::min(128, maxIoThreads);
         case STORAGE_LOCAL_DISK: return 1;
         default: return std::min(16, maxIoThreads);
@@ -105,12 +109,24 @@ void BatchReader::readAsync(const std::vector<ReadRequest> &requests, bool calli
     waitForReads();
     splitReadRequests.clear();
     nextSplitReadRequest = 0;
+    size_t objectSize = 0;
+    for (size_t i = 0; i < requests.size(); i++) {
+        objectSize += (requests[i].fd <= S3Client::OBJECT_FD) ? requests[i].minSize : 0;
+    }
+    // little data is read in smaller parts, each has a connection
+    const size_t minObjectRequestSize = MAX_READ_REQUEST_SIZE / 2;
+    const size_t objectRequestSize = (objectSize / minObjectRequestSize <= static_cast<size_t>(maxThreads)) ? minObjectRequestSize : MAX_READ_REQUEST_SIZE;
     for (size_t i = 0; i < requests.size(); i++) {
         const ReadRequest &request = requests[i];
+        const size_t requestSize = (request.fd <= S3Client::OBJECT_FD) ? objectRequestSize : MAX_READ_REQUEST_SIZE;
         size_t end = request.fileOffset + request.size;
         size_t minEnd = request.fileOffset + request.minSize;
         for (size_t at = request.fileOffset; at < minEnd;) {
-            size_t next = std::min((at / MAX_READ_REQUEST_SIZE + 1) * MAX_READ_REQUEST_SIZE, end);
+            size_t next = std::min((at / requestSize + 1) * requestSize, end);
+            // read a short rest with the last part
+            if (request.fd < S3Client::OBJECT_FD && minEnd < next + MAX_READ_REQUEST_SIZE / 16) {
+                next = end;
+            }
             ReadRequest split = request;
             split.destination += at - request.fileOffset;
             split.fileOffset = at;
@@ -154,6 +170,10 @@ void BatchReader::readBatches() {
 }
 
 bool BatchReader::preadRequest(const ReadRequest &request, int &error) {
+    if (request.fd <= S3Client::OBJECT_FD) {
+        S3Client::read(request.fileName, request.destination, request.fileOffset, request.minSize);
+        return true;
+    }
     size_t pageSize = Util::getPageSize();
     for (size_t done = 0; done < request.minSize;) {
         ssize_t count = pread(request.fd, request.destination + done, request.size - done, request.fileOffset + done);
@@ -286,7 +306,8 @@ BatchWriter::CopyRequest BatchWriter::reserve(int fd, const char *fileName, cons
             if (cut < start + (end - start) / 2) {
                 cut = end - end % Util::getPageSize();
             }
-            copySize = (cut > start) ? cut - start : 0;
+            // an object is written at once
+            copySize = (cut > start && fd != S3Client::OBJECT_FD) ? cut - start : 0;
             if (copySize == 0) {
                 queueCopiedBuffer(buffer);
                 continue;
@@ -294,8 +315,10 @@ BatchWriter::CopyRequest BatchWriter::reserve(int fd, const char *fileName, cons
         }
         WriteRequest request = { fd, fileName, bufferOffset, copySize, fileOffset + done };
         buffer->writeRequests.push_back(request);
-        pendingSizes.resize(std::max(pendingSizes.size(), static_cast<size_t>(fd) + 1), 0);
-        pendingSizes[fd] += copySize;
+        if (fd >= 0) {
+            pendingSizes.resize(std::max(pendingSizes.size(), static_cast<size_t>(fd) + 1), 0);
+            pendingSizes[fd] += copySize;
+        }
         buffer->size += copySize;
         buffer->activeCopyCount++;
         lock.unlock();
@@ -338,9 +361,9 @@ void BatchWriter::close(FILE *file, const std::string &fileName) {
     fullCondition.notify_one();
 }
 
-void BatchWriter::remove(const std::string &fileName) {
+void BatchWriter::remove(const std::string &fileName, const std::vector<std::string> &objectKeys) {
     std::lock_guard<std::mutex> lock(bufferMutex);
-    removals.push_back(fileName);
+    removals.emplace_back(fileName, objectKeys);
     fullCondition.notify_one();
 }
 
@@ -362,18 +385,22 @@ void BatchWriter::writeBuffers(char *joinedWrites) {
             std::pair<FILE *, std::string> closing = closings.front();
             closings.pop_front();
             lock.unlock();
-            FileUtil::closeSharedFile(closing.first, closing.second);
+            S3Client::closeTmpFile(closing.first, closing.second);
             lock.lock();
             activeClosingCount--;
             freeCondition.notify_all();
             continue;
         }
         if (fullBuffers.empty()) {
-            std::string removal;
+            std::pair<std::string, std::vector<std::string> > removal;
             removal.swap(removals.front());
             removals.pop_front();
             lock.unlock();
-            FileUtil::remove(removal.c_str());
+            if (removal.second.empty()) {
+                S3Client::removeFile(removal.first);
+            } else {
+                S3Client::removeObjects(removal.second);
+            }
             lock.lock();
             continue;
         }
@@ -399,11 +426,13 @@ void BatchWriter::writeBuffers(char *joinedWrites) {
                 }
                 writeData = joined;
             }
-            FileUtil::pwriteAll(firstRequest.fd, firstRequest.fileName, writeData, joinedSize, firstRequest.fileOffset);
+            S3Client::write(firstRequest.fd, firstRequest.fileName, writeData, joinedSize, firstRequest.fileOffset);
         }
         lock.lock();
         for (size_t i = 0; i < writeRequests.size(); i++) {
-            pendingSizes[writeRequests[i].fd] -= writeRequests[i].size;
+            if (writeRequests[i].fd >= 0) {
+                pendingSizes[writeRequests[i].fd] -= writeRequests[i].size;
+            }
         }
         writeRequests.clear();
         writtenSize += buffer->size;

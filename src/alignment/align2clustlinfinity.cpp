@@ -4,6 +4,7 @@
 #include "FastSort.h"
 #include "FileUtil.h"
 #include "LinfinityUtil.h"
+#include "S3Client.h"
 #include "Timer.h"
 #include "kmermatcher.h"
 
@@ -21,7 +22,6 @@ static const size_t PAIR_LINE_WORDS = 6;
 static const int THREADS_PER_FETCH = 16;
 // the last requests of a read overlap with the next reads
 static const size_t SEGMENT_READERS = 4;
-static const size_t SEGMENT_SIZE = 64 * 1024 * 1024;
 // one index sample per 4 KB
 static const size_t CLUSTER_SAMPLE_PAIRS = 256;
 // about 16 MiB, 37 bytes per member
@@ -43,6 +43,10 @@ struct LocalBlock {
     size_t file;
     size_t offset;
     size_t size;
+
+    bool operator<(size_t otherBlock) const {
+        return block < otherBlock;
+    }
 };
 
 struct AssignedKeys {
@@ -504,9 +508,17 @@ struct NodeState {
     size_t copiedBlocks = 0;
     std::vector<int> sourceFds;
     std::vector<int> copyFds;
+    std::vector<int> directCopyFds;
     std::vector<char> copyBuffer;
+    // S3 blocks in the copy
+    size_t copyLimit = 0;
+    size_t copySize = 0;
+    bool isCopyPartial = false;
+    size_t maxBlockSize = 0;
     // later fetches need no lower own keys
     size_t firstFetchKey = 0;
+    // lowest block that can be freed
+    size_t firstCopiedBlock = 0;
 
     // requests of this node
     size_t requestCount = 0;
@@ -523,6 +535,9 @@ struct NodeState {
     size_t servedFileSize;
     size_t packedFiles = 0;
     std::vector<size_t> filePartCounts;
+    // of received files, scheduleSteps deletes them
+    std::vector<std::string> finishedObjectKeys;
+    size_t removingTasks = 0;
     bool isServedProgressChanged = false;
     size_t nextRequestNode = 0;
     bool isServingDone = false;
@@ -681,6 +696,104 @@ static void unpinEntries(NodeState &s, const PinnedEntries &entries) {
     }
 }
 
+// a full copy frees its lowest blocks
+static void copyObjectBlocks(NodeState &s, DBReader<DBKeyType> &dbr, size_t batch, const std::vector<size_t> &objectBlocks) {
+    if (objectBlocks.empty() || s.copyLimit == 0) {
+        return;
+    }
+    // the last batches need the higher blocks
+    const bool freesBlocks = s.batchCount == 1 || batch >= s.batchCount / 2;
+    std::vector<size_t> newBlocks;
+    for (size_t i = 0; i < objectBlocks.size(); i++) {
+        if (s.getSplitNode(s.seqDbr.getBlockIdOffsets()[objectBlocks[i]]) != MMseqsNode::rank || s.seqDbr.isLocalBlock(objectBlocks[i])) {
+            continue;
+        }
+        // a partial copy leaves out the blocks in memory
+        if (s.isCopyPartial && s.seqDbr.isCachedBlock(objectBlocks[i])) {
+            continue;
+        }
+        size_t pos = std::lower_bound(s.localBlocks.begin(), s.localBlocks.end(), objectBlocks[i]) - s.localBlocks.begin();
+        size_t size = s.localBlocks[pos].size;
+        const size_t freeEnd = (s.batchCount == 1) ? s.localBlocks.size() : pos;
+        for (; freesBlocks && s.firstCopiedBlock < freeEnd && s.copySize + size > s.copyLimit; s.firstCopiedBlock++) {
+            const LocalBlock &lowest = s.localBlocks[s.firstCopiedBlock];
+            if (s.seqDbr.isLocalBlock(lowest.block)) {
+                s.seqDbr.setLocalBlock(lowest.block, false);
+                FileUtil::punchHole(s.copyFds[lowest.file], lowest.offset, lowest.size);
+                s.copySize -= lowest.size;
+            }
+        }
+        if (s.copySize + size > s.copyLimit) {
+            continue;
+        }
+        s.copySize += size;
+        newBlocks.push_back(pos);
+    }
+    std::vector<int> writeErrors(newBlocks.size(), 0);
+    size_t pageSize = Util::getPageSize();
+    __sync_fetch_and_add(&s.waitingFetchTasks, newBlocks.size());
+    // no other queued task runs under the lock
+#pragma omp task if (0) shared(s, dbr, newBlocks, writeErrors)
+#pragma omp taskloop grainsize(1) shared(s, dbr, newBlocks, writeErrors)
+    for (size_t i = 0; i < newBlocks.size(); i++) {
+        __sync_fetch_and_sub(&s.waitingFetchTasks, 1);
+        const LocalBlock &localBlock = s.localBlocks[newBlocks[i]];
+        DBReader<DBKeyType>::LoadedBufferCursor cursor;
+        const char *data = dbr.getDataFromLoadedBuffer(dbr.getBlockIdOffsets()[localBlock.block], cursor);
+        // buffered writes to one file wait for each other
+        size_t end = localBlock.offset + localBlock.size;
+        size_t pageBegin = std::min(MathUtil::roundUp(localBlock.offset, pageSize), end);
+        size_t pageEnd = std::max(end / pageSize * pageSize, pageBegin);
+        const size_t offsets[] = { localBlock.offset, pageBegin, pageEnd, end };
+        for (size_t part = 0; part < 3 && writeErrors[i] == 0; part++) {
+            int fd = (part == 1) ? s.directCopyFds[localBlock.file] : s.copyFds[localBlock.file];
+            FileUtil::tryPwriteAll(fd, data + (offsets[part] - localBlock.offset), offsets[part + 1] - offsets[part], offsets[part], writeErrors[i]);
+        }
+    }
+    for (size_t i = 0; i < newBlocks.size(); i++) {
+        const LocalBlock &localBlock = s.localBlocks[newBlocks[i]];
+        if (writeErrors[i] == 0) {
+            s.seqDbr.setLocalBlock(localBlock.block, true);
+            s.firstCopiedBlock = std::min(s.firstCopiedBlock, newBlocks[i]);
+            continue;
+        }
+        s.copySize -= localBlock.size;
+        // blocks beyond the file size limit stay in S3
+        if (writeErrors[i] != EFBIG && s.copyLimit > 0) {
+            Debug(Debug::WARNING) << "Cannot write to " << s.localDir << ": " << strerror(writeErrors[i]) << ", the copy ends there\n";
+            s.copyLimit = 0;
+        }
+    }
+}
+
+// later keys wait for the next loadData
+static void limitObjectBlocks(NodeState &s, std::vector<DBKeyType> &keys, std::vector<size_t> &objectBlocks) {
+    size_t loadSize = s.fetchSize;
+    if (s.batchCount > 1) {
+        // one block per thread if the cache has room
+        const size_t neededSize = s.par.threads * s.maxBlockSize;
+        loadSize = std::max(loadSize, std::min(neededSize, s.seqDbr.freeBlockCache(s.firstFetchKey, neededSize)));
+    }
+    objectBlocks.clear();
+    size_t blockIdEnd = 0;
+    for (size_t i = 0; s.maxBlockSize > 0 && i < keys.size(); i++) {
+        if (keys[i] < blockIdEnd) {
+            continue;
+        }
+        size_t block = s.seqDbr.getIdBlock(keys[i]);
+        blockIdEnd = s.seqDbr.getBlockIdOffsets()[block + 1];
+        // with several batches the cache also keeps the local blocks
+        if ((s.batchCount == 1 && s.seqDbr.isLocalBlock(block)) || s.seqDbr.isCachedBlock(block)) {
+            continue;
+        }
+        if (objectBlocks.empty() == false && (objectBlocks.size() + 1) * s.maxBlockSize > loadSize) {
+            keys.resize(i);
+            break;
+        }
+        objectBlocks.push_back(block);
+    }
+}
+
 // the next load overwrites the entries without a cached block
 static void copyMisses(NodeState &s, const std::vector<DBKeyType> &keys, const std::vector<char *> &copies, PinnedEntries &entries) {
     size_t count = entries.misses.size();
@@ -764,7 +877,8 @@ static void openPrefFiles(const NodeState &s, PrefReader &pref) {
     pref.nextPartition = pref.firstPartition;
     pref.loadedPartitionEnd = pref.firstPartition;
 
-    unsigned int flags = DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_LINFINITY;
+    unsigned int flags = DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_LINFINITY
+                         | (S3Client::isEnabled() ? DBReader<DBKeyType>::USE_S3 : 0);
     size_t splitCount = s.splitNodes.size();
     size_t keySplitCount = s.keySplitKeys.size() - 1;
     for (size_t node = 0; s.classCount > 1 && node + 1 < s.nodePartitions.size(); node++) {
@@ -1015,7 +1129,7 @@ static void writeRepLists(NodeState &s, const std::string &name) {
     pref.isRepList = true;
     // the memory for the packed reps is not in use yet
     pref.bufferSize = s.exchangeSize / 4;
-    FILE *file = FileUtil::openAndDelete(name.c_str(), "w");
+    FILE *file = S3Client::createFile(name);
     BatchWriter writer(pref.bufferSize, s.par.threads, fileno(file));
     std::vector<std::vector<PrefRecord> > records;
     std::vector<std::vector<uint64_t> > targets;
@@ -1075,7 +1189,7 @@ static void writeRepLists(NodeState &s, const std::string &name) {
 static void writeRepSegment(NodeState &s, BatchWriter &writer, RepColumn &column) {
     RepGroup &group = s.nextGroup;
     const size_t number = __sync_fetch_and_add(&group.writtenSegments, 1);
-    writer.write(group.segmentFds[MMseqsNode::rank], group.segmentFiles[MMseqsNode::rank].c_str(), column.data, column.size, number * SEGMENT_SIZE);
+    writer.write(group.segmentFds[MMseqsNode::rank], group.segmentFiles[MMseqsNode::rank].c_str(), column.data, column.size, number * S3Client::SEGMENT_SIZE);
 #pragma omp critical (served)
     group.segmentIndex += SSTR(column.node) + "\t" + SSTR(column.batch) + "\t" + SSTR(column.firstKey) + "\t" + SSTR(column.lastKey) + "\t" + SSTR(MMseqsNode::rank) + "\t"
                       + SSTR(number) + "\t" + SSTR(column.size) + "\n";
@@ -1167,12 +1281,12 @@ static void readRepLists(NodeState &s, const ExchangeTableFiles &files, size_t s
 }
 
 // every node reads its own reps once in key order
-static void sendReps(NodeState &s, const std::string &listName) {
+static void sendReps(NodeState &s, const std::string &listName, bool copyBlocks) {
     RepGroup &group = s.nextGroup;
     const size_t batches = group.batchEnd - group.firstBatch;
     ExchangeTableFiles files(listName, s.firstAlignNode, s.alignNodes, 0, s.splitNodes.size(), s.par.threads);
-    FILE *file = FileUtil::openAndDelete(group.segmentFiles[MMseqsNode::rank].c_str(), "w");
-    group.segmentFds.assign(MMseqsNode::nodeCount, fileno(file));
+    FILE *file = S3Client::isEnabled() ? NULL : FileUtil::openAndDelete(group.segmentFiles[MMseqsNode::rank].c_str(), "w");
+    group.segmentFds.assign(MMseqsNode::nodeCount, (file == NULL) ? S3Client::OBJECT_FD : fileno(file));
     // a write buffer holds a segment, the memory to join writes stays unused
     const size_t writers = std::max(static_cast<size_t>(2), s.exchangeSize / 4 / s.segmentSize);
     BatchWriter writer(2 * writers * s.segmentSize, writers, group.segmentFds[MMseqsNode::rank]);
@@ -1229,7 +1343,7 @@ static void sendReps(NodeState &s, const std::string &listName) {
             if (isPrefetched == false) {
                 s.sendDbr->prefetchData(partKeys[part].front(), partKeys[part].back() + 1, &partKeys[part], partKeys[part].front());
             }
-            s.sendDbr->cachePrefetchedBlocks();
+            const std::vector<size_t> readBlocks = s.sendDbr->cachePrefetchedBlocks();
             if (nextKeys != NULL) {
                 s.sendDbr->prefetchData(nextKeys->front(), nextKeys->back() + 1, nextKeys, partKeys[part].front());
             }
@@ -1237,6 +1351,11 @@ static void sendReps(NodeState &s, const std::string &listName) {
             const size_t keyEnd = isLast ? s.dbSize : partKeys[part + 1].front();
 #pragma omp taskgroup
             {
+                if (copyBlocks) {
+#pragma omp task shared(s, group, readBlocks)
+#pragma omp critical (reader)
+                    copyObjectBlocks(s, *s.sendDbr, group.firstBatch, readBlocks);
+                }
                 // aligning threads yield to these tasks
                 __sync_fetch_and_add(&s.waitingSendTasks, columns.size());
                 for (size_t column = 0; column < columns.size(); column++) {
@@ -1263,7 +1382,9 @@ static void sendReps(NodeState &s, const std::string &listName) {
     free(columnData);
     s.sendDbr->clearBlockCache();
     s.sendDbr->setBlockCacheSize(0);
-    FileUtil::closeSharedFile(file, group.segmentFiles[MMseqsNode::rank]);
+    if (file != NULL) {
+        FileUtil::closeSharedFile(file, group.segmentFiles[MMseqsNode::rank]);
+    }
 }
 
 static void closeRepSegments(NodeState &s) {
@@ -1281,7 +1402,12 @@ static void removeRepSegments(NodeState &s, const RepGroup &group) {
     if (group.segmentFiles.empty()) {
         return;
     }
-    FileUtil::remove(group.segmentFiles[MMseqsNode::rank].c_str());
+    if (S3Client::isEnabled()) {
+#pragma omp critical (served)
+        S3Client::addSegmentObjectKeys(s.finishedObjectKeys, group.segmentFiles[MMseqsNode::rank], group.writtenSegments * S3Client::SEGMENT_SIZE);
+    } else {
+        FileUtil::remove(group.segmentFiles[MMseqsNode::rank].c_str());
+    }
     if (MMseqsNode::rank == s.firstAlignNode) {
         FileUtil::remove((group.name + ".index").c_str());
     }
@@ -1299,7 +1425,7 @@ static void releaseInTasks(void *memory, size_t size) {
 static void waitForNotify(NodeState &s, size_t notifyCount, unsigned int waits);
 
 // every node lists the reps its targets need, the owners send them
-static void sendGroup(NodeState &s) {
+static void sendGroup(NodeState &s, bool hasRunningFetch) {
     RepGroup &group = s.nextGroup;
     const std::string listName = s.clu + "_rep_lists." + SSTR(group.firstBatch);
     writeRepLists(s, listName + "." + SSTR(MMseqsNode::rank));
@@ -1310,11 +1436,12 @@ static void sendGroup(NodeState &s) {
     for (size_t node = 0; node < MMseqsNode::nodeCount; node++) {
         group.segmentFiles.push_back(group.name + "." + SSTR(node));
     }
-    sendReps(s, listName);
+    // copying blocks for targets before their reps could free blocks of a running fetch
+    sendReps(s, listName, hasRunningFetch == false || group.firstBatch < s.batchCount / 2);
     group.segmentIndex = MMseqsNode::barrier(group.name + ".index", group.segmentIndex, s.firstAlignNode);
     __atomic_store_n(&s.nextGroupState, NodeState::SENT, __ATOMIC_RELEASE);
     __sync_fetch_and_add(&s.notifyCount, 1);
-    FileUtil::remove((listName + "." + SSTR(MMseqsNode::rank)).c_str());
+    S3Client::removeFile(listName + "." + SSTR(MMseqsNode::rank));
     if (MMseqsNode::rank == s.firstAlignNode) {
         FileUtil::remove((listName + ".index").c_str());
     }
@@ -1340,7 +1467,7 @@ static void exchangeReps(NodeState &s) {
     // the other nodes wait for these reps in their sending task
     if (__sync_bool_compare_and_swap(&s.nextGroupState, NodeState::WAITING, NodeState::SENDING)
         || __sync_bool_compare_and_swap(&s.nextGroupState, NodeState::QUEUED, NodeState::SENDING)) {
-        sendGroup(s);
+        sendGroup(s, false);
     }
     while (__atomic_load_n(&s.nextGroupState, __ATOMIC_ACQUIRE) != NodeState::SENT) {
         waitForNotify(s, __sync_fetch_and_add(&s.notifyCount, 0), 0);
@@ -1368,7 +1495,7 @@ static void exchangeReps(NodeState &s) {
     for (size_t i = 0; i < s.alignNodes + SEGMENT_READERS * s.segmentsPerRead; i++) {
         s.freeSegments.push_back(s.segmentData + i * s.segmentSize);
     }
-    for (size_t node = s.firstAlignNode; node < MMseqsNode::nodeCount; node++) {
+    for (size_t node = s.firstAlignNode; S3Client::isEnabled() == false && node < MMseqsNode::nodeCount; node++) {
         s.group.segmentFds[node] = FileUtil::openSharedFd(s.group.segmentFiles[node], O_RDONLY);
     }
     for (size_t i = 0; i < SEGMENT_READERS; i++) {
@@ -1596,6 +1723,7 @@ static void requestFetch(NodeState &s, Fetch &fetch) {
     std::vector<DBKeyType> loadKeys;
     PinnedEntries loaded;
     std::vector<char *> copies;
+    std::vector<size_t> objectBlocks;
     for (size_t begin = 0, end = 0; begin < own.size(); begin = end) {
         loadKeys.clear();
         for (size_t loadSize = 0; end < own.size() && (end == begin || loadSize < s.fetchSize); end++) {
@@ -1612,6 +1740,8 @@ static void requestFetch(NodeState &s, Fetch &fetch) {
             if (fetch.recordOffsets.empty() == false) {
                 s.firstFetchKey = (s.batchCount == 1) ? fetch.keys[own.front()] : s.targetKeyOffsets[targetRange];
             }
+            limitObjectBlocks(s, loadKeys, objectBlocks);
+            end = begin + loadKeys.size();
             s.seqDbr.loadData(loadKeys, s.firstFetchKey);
             pinEntries(s, loadKeys, loaded);
             copies.resize(loaded.misses.size());
@@ -1619,6 +1749,7 @@ static void requestFetch(NodeState &s, Fetch &fetch) {
                 copies[i] = fetch.data + fetch.offsets[own[begin + loaded.misses[i]]];
             }
             copyMisses(s, loadKeys, copies, loaded);
+            copyObjectBlocks(s, s.seqDbr, batch, objectBlocks);
         }
         size_t count = end - begin;
         size_t chunks = std::min(static_cast<size_t>(s.par.threads), count / 1024 + 1);
@@ -2418,6 +2549,7 @@ static bool packServedFile(NodeState &s) {
         return false;
     }
     std::vector<ServedPart> finishedFiles;
+    std::vector<std::string> objectKeys;
     std::string content;
     bool isDone = true;
     size_t waitingFiles;
@@ -2466,10 +2598,15 @@ static bool packServedFile(NodeState &s) {
     }
     for (size_t i = 0; i < finishedFiles.size(); i++) {
         std::string file = s.clu + "_served_sequences/" + SSTR(MMseqsNode::rank) + "." + SSTR(finishedFiles[i].file);
-        FileUtil::remove(file.c_str());
+        if (S3Client::isEnabled()) {
+            S3Client::addSegmentObjectKeys(objectKeys, file, finishedFiles[i].fileSize);
+        } else {
+            FileUtil::remove(file.c_str());
+        }
     }
 #pragma omp critical (served)
     {
+        s.finishedObjectKeys.insert(s.finishedObjectKeys.end(), objectKeys.begin(), objectKeys.end());
         waitingFiles = s.packedFiles - s.filePartCounts.size();
         if (waitingFiles == 0 && s.isServedProgressChanged) {
             publishServedProgress(s);
@@ -2493,6 +2630,7 @@ static bool packServedFile(NodeState &s) {
     std::vector<DBKeyType> keys;
     std::vector<DBKeyType> loadKeys;
     PinnedEntries loaded;
+    std::vector<size_t> objectBlocks;
     std::vector<char *> copies;
     std::vector<size_t> packedOffsets;
     std::vector<std::vector<size_t> > rawEntries;
@@ -2581,6 +2719,8 @@ static bool packServedFile(NodeState &s) {
                 }
 #pragma omp critical (reader)
                 {
+                    limitObjectBlocks(s, loadKeys, objectBlocks);
+                    end = begin + loadKeys.size();
                     s.seqDbr.loadData(loadKeys, 0);
                     pinEntries(s, loadKeys, loaded);
                     size_t stagedSize = 0;
@@ -2594,6 +2734,7 @@ static bool packServedFile(NodeState &s) {
                         offset += s.seqDbr.getSeqLenFromRange(range, loadKeys[loaded.misses[i]]) + 2;
                     }
                     copyMisses(s, loadKeys, copies, loaded);
+                    copyObjectBlocks(s, s.seqDbr, s.pref.batch, objectBlocks);
                 }
                 size_t count = end - begin;
                 size_t chunks = std::min(static_cast<size_t>(s.par.threads), count / 1024 + 1);
@@ -2650,7 +2791,18 @@ static bool writeServedFile(NodeState &s) {
     }
     ServedBuffer &buffer = s.servedBuffers[file % 2];
     std::string fileName = s.clu + "_served_sequences/" + SSTR(MMseqsNode::rank) + "." + SSTR(file);
-    MMseqsNode::writeExchangeFile(fileName, file, buffer.data, buffer.size, "", std::vector<uint64_t>());
+    if (S3Client::isEnabled()) {
+        size_t segments = (buffer.size + S3Client::SEGMENT_SIZE - 1) / S3Client::SEGMENT_SIZE;
+        __sync_fetch_and_add(&s.waitingFetchTasks, segments);
+#pragma omp taskloop grainsize(1) shared(s, buffer, fileName)
+        for (size_t segment = 0; segment < segments; segment++) {
+            __sync_fetch_and_sub(&s.waitingFetchTasks, 1);
+            const size_t offset = segment * S3Client::SEGMENT_SIZE;
+            S3Client::writeSegment(fileName, buffer.data + offset, std::min(S3Client::SEGMENT_SIZE, buffer.size - offset), segment);
+        }
+    } else {
+        MMseqsNode::writeExchangeFile(fileName, file, buffer.data, buffer.size, "", std::vector<uint64_t>());
+    }
 #pragma omp critical (served)
     {
         for (size_t i = 0; i < buffer.parts.size(); i++) {
@@ -2694,6 +2846,8 @@ static bool receiveSequences(NodeState &s) {
     // ready parts up to one fetch size
     std::vector<ReceivedPart> parts;
     size_t partsSize = 0;
+    // objects have no exchange header
+    const bool isInS3 = S3Client::isEnabled();
     for (unsigned int node = s.firstAlignNode; node < MMseqsNode::nodeCount; node++) {
         NodeRequests &served = s.nodeRequests[node];
         if (__sync_fetch_and_add(&served.waitingKeys, 0) == 0 || s.isProgressDue(served.nextServedRead) == false || served.servedProgress.read(content) == false) {
@@ -2713,11 +2867,11 @@ static bool receiveSequences(NodeState &s) {
                 break;
             }
             std::string file = s.clu + "_served_sequences/" + SSTR(node) + "." + SSTR(part.file);
-            int fd = tryOpenSequenceFile(file, part.fileSize, part.file, served.servedFailedSince, served.servedFailedAttempts);
+            int fd = isInS3 ? S3Client::OBJECT_FD : tryOpenSequenceFile(file, part.fileSize, part.file, served.servedFailedSince, served.servedFailedAttempts);
             if (fd == -1) {
                 break;
             }
-            parts.push_back({ node, fetch, file, fd, MMseqsNode::EXCHANGE_FILE_HEADER_SIZE + part.offset, part.size, part.keyCount, partsSize });
+            parts.push_back({ node, fetch, file, fd, (isInS3 ? 0 : MMseqsNode::EXCHANGE_FILE_HEADER_SIZE) + part.offset, part.size, part.keyCount, partsSize });
             fetch->nextParts[node]++;
             partsSize += part.size;
         }
@@ -2844,7 +2998,7 @@ static bool receiveReps(NodeState &s) {
                 segment.entry = segment.data;
                 segment.key = segment.firstKey;
                 s.freeSegments.pop_back();
-                readRequests.push_back({ s.group.segmentFds[segment.node], s.group.segmentFiles[segment.node].c_str(), segment.data, segment.number * SEGMENT_SIZE, segment.size, segment.size });
+                readRequests.push_back({ s.group.segmentFds[segment.node], s.group.segmentFiles[segment.node].c_str(), segment.data, segment.number * S3Client::SEGMENT_SIZE, segment.size, segment.size });
             }
             // waits for the segments this reader has read before
             s.segmentReaders[s.nextSegmentReader]->readAsync(readRequests);
@@ -2920,7 +3074,7 @@ static void openLocalCopies(NodeState &s, const std::string &localDb) {
     for (size_t i = 0; i < s.dataFiles.size(); i++) {
         s.localCopies.push_back(localDb + s.dataFiles[i].substr(s.par.db1.size()));
         size_t fileSize;
-        s.sourceFds.push_back(FileUtil::openSharedFd(s.dataFiles[i], O_RDONLY, &fileSize));
+        s.sourceFds.push_back(S3Client::openFile(s.dataFiles[i], O_RDONLY, &fileSize));
         s.copyFds.push_back(FileUtil::openFd(s.localCopies[i], O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC));
         int failed = (s.copyFds[i] < 0) ? -1 : ftruncate(s.copyFds[i], fileSize);
         // retry below the file size limit
@@ -2931,6 +3085,11 @@ static void openLocalCopies(NodeState &s, const std::string &localDb) {
             Debug(Debug::ERROR) << "Cannot create " << s.localCopies[i] << " for " << s.dataFiles[i] << " with " << fileSize << " bytes: " << strerror(errno) << "\n";
             EXIT(EXIT_FAILURE);
         }
+        int directFd = -1;
+#ifdef O_DIRECT
+        directFd = FileUtil::openFd(s.localCopies[i], O_WRONLY | O_CLOEXEC | O_DIRECT);
+#endif
+        s.directCopyFds.push_back((directFd < 0) ? s.copyFds[i] : directFd);
     }
     s.seqDbr.openLocalDataFiles(localDb);
     if (s.sendDbr != NULL) {
@@ -2945,6 +3104,7 @@ static void openLocalCopies(NodeState &s, const std::string &localDb) {
 
 static void reserveLocalBlocks(NodeState &s) {
     const Parameters &par = s.par;
+    const bool isInS3 = S3Client::isEnabled();
     std::string reason = LinfinityUtil::checkLocalTmp(par.localTmp, par.db1Index);
     if (reason.empty()) {
         const std::vector<size_t> &blockIdOffsets = s.seqDbr.getBlockIdOffsets();
@@ -2965,7 +3125,9 @@ static void reserveLocalBlocks(NodeState &s) {
             maxSize = std::max(maxSize, localBlock.size);
             ownSize += localBlock.size;
         }
-        if (s.batchCount == 1 && ownSize <= s.blockCacheSize) {
+        // the cache holds whole pages
+        size_t paddedSize = ownSize + (isInS3 ? 2 * Util::getPageSize() * s.localBlocks.size() : 0);
+        if (s.batchCount == 1 && paddedSize <= s.blockCacheSize) {
             s.localBlocks.clear();
             return;
         }
@@ -2976,20 +3138,34 @@ static void reserveLocalBlocks(NodeState &s) {
         size_t localSize = 0;
         size_t count = 0;
         openLocalCopies(s, localDb);
-        for (size_t i = 0; i < s.localBlocks.size() && s.localBlocks[i].size <= freeSize - localSize; i++) {
-            const LocalBlock block = s.localBlocks[i];
-            int reserveError = FileUtil::tryReserve(s.copyFds[block.file], block.offset, block.size);
-            if (reserveError == EFBIG) {
-                continue;
+        if (isInS3) {
+            // the uploads of the cluster pairs need space, too
+            freeSize = freeSize / std::max(s.localNodeCount, static_cast<size_t>(1));
+            s.copyLimit = freeSize - std::min(freeSize, S3Client::getMaxStagingSize() + s.maxFilePairs * sizeof(ClusterPair));
+            s.maxBlockSize = maxSize;
+            count = s.localBlocks.size();
+            localSize = std::min(ownSize, s.copyLimit);
+            s.isCopyPartial = s.batchCount == 1 && localSize < ownSize;
+            if (localSize < ownSize) {
+                Debug(Debug::WARNING) << "Node " << MMseqsNode::rank << ": --local-tmp " << par.localTmp << " has space for " << ByteParser::formatBytes(localSize) << " of the "
+                                      << ByteParser::formatBytes(ownSize) << " of sequences of this node. S3 sends the others again when they do not fit in memory\n";
             }
-            if (reserveError != 0) {
-                Debug(Debug::WARNING) << "Cannot reserve " << s.localCopies[block.file] << " at offset " << block.offset << ": " << strerror(reserveError)
-                                      << ", the copy ends there\n";
-                FileUtil::punchHole(s.copyFds[block.file], block.offset, block.size);
-                break;
+        } else {
+            for (size_t i = 0; i < s.localBlocks.size() && s.localBlocks[i].size <= freeSize - localSize; i++) {
+                const LocalBlock block = s.localBlocks[i];
+                int reserveError = FileUtil::tryReserve(s.copyFds[block.file], block.offset, block.size);
+                if (reserveError == EFBIG) {
+                    continue;
+                }
+                if (reserveError != 0) {
+                    Debug(Debug::WARNING) << "Cannot reserve " << s.localCopies[block.file] << " at offset " << block.offset << ": " << strerror(reserveError)
+                                          << ", the copy ends there\n";
+                    FileUtil::punchHole(s.copyFds[block.file], block.offset, block.size);
+                    break;
+                }
+                localSize += block.size;
+                s.localBlocks[count++] = block;
             }
-            localSize += block.size;
-            s.localBlocks[count++] = block;
         }
         s.localBlocks.resize(count);
         // several batches read whole blocks from every source
@@ -3420,7 +3596,7 @@ static size_t findReadEnd(const std::vector<std::pair<size_t, size_t> > &pieces,
     return end;
 }
 
-static void openClusterIndex(NodeState &s, size_t cluFile) {
+static ClusterIndex &openClusterIndex(NodeState &s, size_t cluFile) {
     ClusterIndex &index = s.cluIndexes[cluFile];
     if (index.reader == NULL) {
         index.reader = new DBReader<DBKeyType>((s.par.filterCluDBFile + "." + SSTR(cluFile)).c_str(), (s.par.filterCluDBFile + ".index." + SSTR(cluFile)).c_str(), s.par.threads,
@@ -3430,10 +3606,64 @@ static void openClusterIndex(NodeState &s, size_t cluFile) {
         index.sampledKeys.resize(samples.size() / sizeof(uint64_t));
         memcpy(index.sampledKeys.data(), samples.data(), samples.size());
     }
+    return index;
+}
+
+// single clusters are too small for S3
+static void copyClusterFiles(NodeState &s) {
+    const size_t pageSize = Util::getPageSize();
+    // use the memory of one fetch
+    const size_t chunkSize = std::max(pageSize, std::min(BatchReader::MAX_READ_REQUEST_SIZE, s.fetchSize / s.par.threads / pageSize * pageSize));
+    std::vector<const char *> names;
+    std::vector<size_t> sizes;
+    std::vector<int> sourceFds;
+    std::vector<int> copyFds;
+    for (size_t cluFile = 0; cluFile + 1 < s.cluKeyOffsets.size(); cluFile++) {
+        DBReader<DBKeyType> *reader = openClusterIndex(s, cluFile).reader;
+        names.push_back(reader->getDataFileName());
+        names.push_back(reader->getIndexFileName());
+        sizes.push_back(reader->getDataSize());
+        sizes.push_back((reader->getSize() + 1) * 2 * sizeof(uint64_t));
+        std::vector<int> &readerFds = reader->getBufferedFds();
+        sourceFds.insert(sourceFds.end(), readerFds.begin(), readerFds.end());
+        for (size_t i = copyFds.size(); i < names.size(); i++) {
+            int fd = FileUtil::createTmpFd(s.par.localTmp + "/" + FileUtil::baseName(names[i]));
+            int error = FileUtil::tryReserve(fd, 0, sizes[i] / pageSize * pageSize + pageSize);
+            if (error != 0) {
+                Debug(Debug::ERROR) << "Cannot reserve " << sizes[i] << " bytes in --local-tmp " << s.par.localTmp << " for " << names[i] << ": " << strerror(error) << "\n";
+                EXIT(EXIT_FAILURE);
+            }
+            // keep the copy out of the page cache
+            FileUtil::setDirectIo(fd, true);
+            copyFds.push_back(fd);
+            readerFds[i % 2] = fd;
+        }
+    }
+#pragma omp parallel
+    {
+        char *buffer = static_cast<char *>(mem_align(pageSize, chunkSize));
+        for (size_t first = 0; first < names.size(); first++) {
+            // the nodes start with different files
+            size_t i = (first + 2 * MMseqsNode::rank) % names.size();
+#pragma omp for schedule(dynamic, 1) nowait
+            for (size_t offset = 0; offset < sizes[i]; offset += chunkSize) {
+                size_t size = std::min(chunkSize, sizes[i] - offset);
+                FileUtil::preadAll(sourceFds[i], names[i], buffer, size, offset);
+                FileUtil::pwriteAll(copyFds[i], names[i], buffer, MathUtil::roundUp(size, pageSize), offset);
+            }
+        }
+        free(buffer);
+    }
+    // only the index stays in the page cache
+    for (size_t i = 1; i < copyFds.size(); i += 2) {
+        FileUtil::setDirectIo(copyFds[i], false);
+    }
 }
 
 static size_t readClusterMembers(NodeState &s, const std::vector<DBKeyType> &targets, size_t begin, std::vector<size_t> &memberOffsets, std::vector<DBKeyType> &members) {
     const size_t pairSize = 2 * sizeof(uint64_t);
+    // the local copy is read with O_DIRECT
+    const size_t alignment = S3Client::isEnabled() ? Util::getPageSize() : 1;
     // limit the read buffers to fetchSize
     const size_t maxTasks = std::min(static_cast<size_t>(s.par.threads), std::max(static_cast<size_t>(1), s.fetchSize / BatchReader::MAX_READ_REQUEST_SIZE));
     const size_t chunkTargets = std::max(static_cast<size_t>(1), std::min(static_cast<size_t>(4096), (targets.size() - begin) / (8 * maxTasks)));
@@ -3498,13 +3728,14 @@ static size_t readClusterMembers(NodeState &s, const std::vector<DBKeyType> &tar
                 std::vector<DBKeyType> &decoded = chunkMembers[chunk];
                 for (size_t i = 0, next = 0; i < keyCount; i = next) {
                     next = findReadEnd(pieces, i);
-                    size_t readSize = pieces[next - 1].second - pieces[i].first;
-                    buffer.resize(std::max(buffer.size(), readSize / sizeof(uint64_t) + 1));
-                    char *data = reinterpret_cast<char *>(buffer.data());
-                    FileUtil::preadAll(index.reader->getBufferedFds()[0], index.reader->getDataFileName(), data, readSize, pieces[i].first);
+                    size_t readBegin = pieces[i].first / alignment * alignment;
+                    size_t readSize = MathUtil::roundUp(pieces[next - 1].second, alignment) - readBegin;
+                    buffer.resize(std::max(buffer.size(), (readSize + alignment) / sizeof(uint64_t) + 1));
+                    char *data = reinterpret_cast<char *>(MathUtil::roundUp(reinterpret_cast<size_t>(buffer.data()), alignment));
+                    FileUtil::preadAll(index.reader->getBufferedFds()[0], index.reader->getDataFileName(), data, readSize, readBegin);
                     for (size_t j = i; j < next; j++) {
-                        const char *entryEnd = data + (pieces[j].second - pieces[i].first);
-                        for (char *entry = data + (pieces[j].first - pieces[i].first); entry < entryEnd && *entry != '\0'; entry = Util::skipLine(entry)) {
+                        const char *entryEnd = data + (pieces[j].second - readBegin);
+                        for (char *entry = data + (pieces[j].first - readBegin); entry < entryEnd && *entry != '\0'; entry = Util::skipLine(entry)) {
                             DBKeyType key = Util::fast_atoi<DBKeyType>(entry);
                             if (key != keys[j]) {
                                 decoded.push_back(key);
@@ -3954,7 +4185,7 @@ static void scheduleSteps(NodeState &s) {
         if (__sync_bool_compare_and_swap(&s.nextGroupState, NodeState::WAITING, NodeState::QUEUED)) {
 #pragma omp task shared(s)
             if (__sync_bool_compare_and_swap(&s.nextGroupState, NodeState::QUEUED, NodeState::SENDING)) {
-                sendGroup(s);
+                sendGroup(s, true);
             }
         }
         // only this thread starts these tasks
@@ -3967,8 +4198,32 @@ static void scheduleSteps(NodeState &s) {
                 }
             }
         }
+        if (S3Client::isEnabled()) {
+            std::vector<std::string> objectKeys;
+#pragma omp critical (served)
+            if (s.removingTasks < S3Client::getMaxCleanupHandles()) {
+                // the end of a round waits for the started tasks
+                const size_t begin = s.finishedObjectKeys.size() - std::min(s.finishedObjectKeys.size(), static_cast<size_t>(256));
+                objectKeys.assign(s.finishedObjectKeys.begin() + begin, s.finishedObjectKeys.end());
+                s.finishedObjectKeys.resize(begin);
+                s.removingTasks += objectKeys.empty() == false;
+            }
+            if (objectKeys.empty() == false) {
+                // no child tasks inside the reader lock
+#pragma omp task firstprivate(objectKeys) shared(s)
+                {
+                    S3Client::removeObjects(objectKeys);
+#pragma omp critical (served)
+                    s.removingTasks--;
+                }
+            }
+        }
         waitForNotify(s, notifyCount, 0);
         warning.check("the other nodes");
+    }
+    if (s.batchCount > 1) {
+        // lin8clust removes the remaining S3 objects
+        S3Client::stopRemoving();
     }
 }
 
@@ -4104,6 +4359,7 @@ static uint64_t *getSingletonBits(const AssignedKeys &assigned, size_t firstKey,
 }
 
 int align2clustLinfinity(Parameters &par) {
+    S3Client::init(par);
     DBReader<DBKeyType> seqDbr(par.db1.c_str(), par.db1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_LINFINITY);
     seqDbr.open(DBReader<DBKeyType>::NOSORT);
     size_t representatives = 0;
@@ -4159,7 +4415,7 @@ int align2clustLinfinity(Parameters &par) {
     }
     size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
     bool hasLocalClasses = s.classCount > 1 && par.localTmp.empty() == false && LinfinityUtil::checkLocalTmp(par.localTmp, par.db1Index).empty();
-    size_t smallestMemoryLimit = MMseqsNode::getSmallestMemoryLimit(s.clu + ".memory", memoryLimit, 0, hasLocalClasses ? par.localTmp : "", &s.localNodeCount);
+    size_t smallestMemoryLimit = MMseqsNode::getSmallestMemoryLimit(s.clu + ".memory", memoryLimit, 0, (hasLocalClasses || S3Client::isEnabled()) ? par.localTmp : "", &s.localNodeCount);
     bool isSubset = FileUtil::statSharedFile(par.db1 + ".bits." + SSTR(MMseqsNode::rank));
     size_t assignedSize = (s.dbSize / 64 + 1) * sizeof(uint64_t);
     if (assignedSize >= memoryLimit) {
@@ -4265,7 +4521,7 @@ int align2clustLinfinity(Parameters &par) {
             }
             const size_t cacheSize = smallestCacheSize - assignedSize + unusedSize;
             // packed reps, writes, reads and lists take a quarter each
-            s.exchangeSize = std::min(cacheSize / 4, 2 * par.threads * SEGMENT_SIZE);
+            s.exchangeSize = std::min(cacheSize / 4, 2 * par.threads * S3Client::SEGMENT_SIZE);
             const size_t columnSize = s.exchangeSize / 4 / s.alignNodes;
             s.segmentSize = std::min(columnSize, std::max(BatchReader::MAX_READ_REQUEST_SIZE, s.exchangeSize / 2 / par.threads));
             s.segmentSize = MathUtil::roundUp(std::max(seqDbr.getMaxSeqLen() + 16, s.segmentSize), Util::getPageSize());
@@ -4385,6 +4641,12 @@ int align2clustLinfinity(Parameters &par) {
     }
 
     Timer timer;
+    if (s.cluKeyOffsets.empty() == false && S3Client::isEnabled()) {
+        Debug(Debug::INFO) << "The aligning nodes copy the clusters from S3 to --local-tmp first\n";
+        if (isAligning) {
+            copyClusterFiles(s);
+        }
+    }
     const char *sequenceType = isSubset ? " representatives" : " sequences";
     Debug(Debug::INFO) << "Aligning the candidate pairs of " << representatives << sequenceType << " on " << s.alignNodes << " of " << MMseqsNode::nodeCount << " nodes and clustering the accepted pairs on node 0\n";
     if (isAligning && s.classCount > 1) {
@@ -4398,7 +4660,8 @@ int align2clustLinfinity(Parameters &par) {
         reserveLocalBlocks(s);
     }
 
-    s.steps = (isAligning ? STEP_FETCH | STEP_COPY : 0) | (MMseqsNode::isMaster() ? STEP_CLUSTER : 0);
+    // blocks from S3 are copied when they are loaded
+    s.steps = (isAligning ? STEP_FETCH | (S3Client::isEnabled() ? 0 : STEP_COPY) : 0) | (MMseqsNode::isMaster() ? STEP_CLUSTER : 0);
     if (isAligning && MMseqsNode::nodeCount > 1) {
         s.steps |= STEP_READ_ASSIGNED;
     }
@@ -4483,6 +4746,9 @@ int align2clustLinfinity(Parameters &par) {
         s.sendDbr->close();
         delete s.sendDbr;
     }
+    if (s.batchCount == 1) {
+        S3Client::removeObjects(s.finishedObjectKeys);
+    }
     firstKey = balancedKeyOffsets[MMseqsNode::rank];
     keyCount = balancedKeyOffsets[MMseqsNode::rank + 1] - firstKey;
     singletonBits = isSubset ? NULL : getSingletonBits(s.assigned, firstKey, keyCount);
@@ -4515,6 +4781,9 @@ int align2clustLinfinity(Parameters &par) {
     for (size_t i = 0; i < s.copyFds.size(); i++) {
         close(s.sourceFds[i]);
         close(s.copyFds[i]);
+        if (s.directCopyFds[i] != s.copyFds[i]) {
+            close(s.directCopyFds[i]);
+        }
     }
     MMseqsNode::removeExchanges(s.clu, std::vector<std::string>(1, pairsName));
     FileUtil::remove((s.clu + ".cluster_samples." + SSTR(MMseqsNode::rank)).c_str());

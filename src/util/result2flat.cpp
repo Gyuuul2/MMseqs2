@@ -7,6 +7,7 @@
 #include "FileUtil.h"
 #include "LinfinityUtil.h"
 #include "MMseqsNode.h"
+#include "S3Client.h"
 #include "Timer.h"
 
 #ifdef OPENMP
@@ -64,6 +65,9 @@ int result2flat(int argc, const char **argv, const Command &command) {
     Parameters &par = Parameters::getInstance();
     par.parseParameters(argc, argv, command, true, 0, 0);
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db1.c_str())) & Parameters::DBTYPE_EXTENDED_LINFINITY;
+    if (isLinfinity) {
+        S3Client::init(par, false);
+    }
     DBReader<DBKeyType> querydb_header(par.hdr1.c_str(), isLinfinity ? (par.db1 + ".file_keys").c_str() : par.hdr1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX|DBReader<DBKeyType>::USE_DATA|DBReader<DBKeyType>::USE_LINFINITY);
     querydb_header.open(DBReader<DBKeyType>::NOSORT);
     if (isLinfinity) {

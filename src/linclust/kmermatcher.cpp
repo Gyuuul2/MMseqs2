@@ -19,6 +19,7 @@
 #include "Masker.h"
 #include "MemoryMapped.h"
 #include "MMseqsNode.h"
+#include "S3Client.h"
 
 #include <sys/stat.h>
 #include <sys/mman.h>
@@ -2250,6 +2251,7 @@ int kmermatcher(int argc, const char **argv, const Command &command) {
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db1.c_str())) & Parameters::DBTYPE_EXTENDED_LINFINITY;
     DBReader<DBKeyType> *seqDbrPtr;
     if (isLinfinity) {
+        S3Client::init(par);
         seqDbrPtr = new DBReader<DBKeyType>(par.db1.c_str(), par.db1Index.c_str(), par.threads, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_DATA | DBReader<DBKeyType>::USE_LINFINITY);
         seqDbrPtr->open(DBReader<DBKeyType>::NOSORT);
     } else {

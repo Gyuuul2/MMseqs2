@@ -7,6 +7,7 @@
 #include "LinfinityUtil.h"
 #include "MMseqsNode.h"
 #include "FastSort.h"
+#include "S3Client.h"
 
 #ifdef OPENMP
 #include <omp.h>
@@ -19,6 +20,7 @@ int createsubdb(int argc, const char **argv, const Command& command) {
 
     const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(FileUtil::parseDbType(par.db2.c_str())) & Parameters::DBTYPE_EXTENDED_LINFINITY;
     if (isLinfinity) {
+        S3Client::init(par, false);
         // write representatives and seed requests
         DBReader<DBKeyType> reader(par.db2.c_str(), par.db2Index.c_str(), 1, DBReader<DBKeyType>::USE_INDEX | DBReader<DBKeyType>::USE_LINFINITY);
         reader.open(DBReader<DBKeyType>::NOSORT);

@@ -5,6 +5,7 @@
 #include "FastSort.h"
 #include "FileUtil.h"
 #include "Parameters.h"
+#include "S3Client.h"
 #include "Util.h"
 #include "itoa.h"
 
@@ -402,7 +403,7 @@ void LinfinityUtil::writeRepBits(const std::string &db, DBReader<DBKeyType> &seq
 
 std::vector<size_t> LinfinityUtil::getClusterKeyOffsets(const std::string &barrierFile, const std::string &clu, size_t keyCount, const std::string &firstKeySource) {
     std::string cluIndex = firstKeySource.empty() ? clu + ".index." + SSTR(MMseqsNode::rank) : firstKeySource;
-    int fd = FileUtil::openSharedFd(cluIndex, O_RDONLY);
+    int fd = S3Client::openFile(cluIndex, O_RDONLY);
     uint64_t firstKey;
     FileUtil::preadAll(fd, cluIndex.c_str(), (char *) &firstKey, sizeof(firstKey), 0);
     FileUtil::closeSharedFd(fd, cluIndex);
@@ -444,16 +445,17 @@ void LinfinityUtil::writeThreadBuffers(BatchWriter &batchWriter, FILE *dataFile,
 
 void LinfinityUtil::closeClusterFiles(FILE *dataFile, const std::string &dataFileName, FILE *indexFile, const std::string &indexFileName, size_t dataSize, size_t indexSize) {
     uint64_t endEntry[2] = { static_cast<uint64_t>(DB_KEY_INVALID), static_cast<uint64_t>(dataSize) };
-    FileUtil::pwriteAll(fileno(indexFile), indexFileName.c_str(), (const char *) endEntry, sizeof(endEntry), indexSize);
+    S3Client::write(fileno(indexFile), indexFileName.c_str(), (const char *) endEntry, sizeof(endEntry), indexSize);
     // the first blocks can be longer than the clusters
-    if (ftruncate(fileno(indexFile), indexSize + sizeof(endEntry)) != 0 || (dataFile != NULL && ftruncate(fileno(dataFile), dataSize) != 0)) {
+    if (S3Client::isUpload(fileno(indexFile)) == false
+        && (ftruncate(fileno(indexFile), indexSize + sizeof(endEntry)) != 0 || (dataFile != NULL && ftruncate(fileno(dataFile), dataSize) != 0))) {
         Debug(Debug::ERROR) << "Cannot resize " << dataFileName << " or " << indexFileName << ": " << strerror(errno) << "\n";
         EXIT(EXIT_FAILURE);
     }
     if (dataFile != NULL) {
-        FileUtil::closeSharedFile(dataFile, dataFileName);
+        S3Client::closeFile(dataFile, dataFileName);
     }
-    FileUtil::closeSharedFile(indexFile, indexFileName);
+    S3Client::closeFile(indexFile, indexFileName);
 }
 
 static DBKeyType getLastRepKey(const ClusterPair *pairs, const ClusterPair *singletons, size_t pairsBefore, size_t singletonsBefore) {
@@ -484,8 +486,8 @@ void LinfinityUtil::writeClustering(const std::string &index, const std::string 
     size_t memoryLimit = Util::computeMemory(par.splitMemoryLimit);
     std::string resultDb = clu + "." + SSTR(MMseqsNode::rank);
     std::string resultIndex = clu + ".index." + SSTR(MMseqsNode::rank);
-    FILE *dataFile = FileUtil::openAndDelete(resultDb.c_str(), "w");
-    FILE *indexFile = FileUtil::openAndDelete(resultIndex.c_str(), "w");
+    FILE *dataFile = S3Client::createFile(resultDb);
+    FILE *indexFile = S3Client::createFile(resultIndex);
     size_t exchangeSize = 0;
     for (size_t i = 0; i < repReaders.size(); i++) {
         exchangeSize += repReaders[i].end - repReaders[i].pos;
@@ -592,7 +594,7 @@ void LinfinityUtil::writeClustering(const std::string &index, const std::string 
 
     batchWriter.waitForWrites();
     if (prevRepKey != DB_KEY_INVALID) {
-        FileUtil::pwriteAll(fileno(dataFile), resultDb.c_str(), "\0", 1, dataSize);
+        S3Client::write(fileno(dataFile), resultDb.c_str(), "\0", 1, dataSize);
         dataSize++;
     }
     closeClusterFiles(dataFile, resultDb, indexFile, resultIndex, dataSize, indexSize);
@@ -620,5 +622,5 @@ std::string LinfinityUtil::checkLocalTmp(const std::string &localTmp, const std:
     if (storage != STORAGE_LOCAL_FLASH) {
         return "it is not on local flash";
     }
-    return isDbDevice ? "it is on the device of the database" : "";
+    return (isDbDevice && S3Client::isEnabled() == false) ? "it is on the device of the database" : "";
 }

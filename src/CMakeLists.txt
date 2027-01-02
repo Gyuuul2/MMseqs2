@@ -1,4 +1,5 @@
 set(HAVE_MPI 0 CACHE BOOL "Have MPI")
+set(HAVE_S3 0 CACHE BOOL "Have S3")
 set(HAVE_TESTS 0 CACHE BOOL "Have Tests")
 set(HAVE_SHELLCHECK 1 CACHE BOOL "Have ShellCheck")
 set(HAVE_GPROF 0 CACHE BOOL "Have GPROF Profiler")
@@ -232,6 +233,35 @@ if (BZIP2_FOUND)
     endif()
 else ()
     message("-- Could not find BZLIB")
+endif ()
+endif ()
+
+# S3
+if (HAVE_S3)
+find_package(CURL REQUIRED)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto SSL)
+if (CURL_FOUND AND OPENSSL_FOUND)
+    message("-- Found CURL and OpenSSL")
+    set(OLD_CMAKE_REQUIRED_INCLUDES ${CMAKE_REQUIRED_INCLUDES})
+    set(OLD_CMAKE_REQUIRED_LIBRARIES ${CMAKE_REQUIRED_LIBRARIES})
+    set(CMAKE_REQUIRED_INCLUDES ${CURL_INCLUDE_DIRS} ${OPENSSL_INCLUDE_DIR})
+    set(CMAKE_REQUIRED_LIBRARIES ${CURL_LIBRARIES} ${OPENSSL_SSL_LIBRARY} ${OPENSSL_CRYPTO_LIBRARY})
+    check_cxx_source_compiles("
+        #include <curl/curl.h>
+        #include <openssl/hmac.h>
+        #include <openssl/ssl.h>
+        int main() { SSL_CTX_set1_cert_store(0, 0); HMAC(EVP_sha256(), 0, 0, 0, 0, 0, 0); return curl_version_info(CURLVERSION_NOW)->cainfo == 0; }"
+        HAVE_S3_CHECK)
+    set(CMAKE_REQUIRED_INCLUDES ${OLD_CMAKE_REQUIRED_INCLUDES})
+    set(CMAKE_REQUIRED_LIBRARIES ${OLD_CMAKE_REQUIRED_LIBRARIES})
+    if(HAVE_S3_CHECK)
+        message("-- S3 works")
+        target_include_directories(mmseqs-framework PUBLIC ${CURL_INCLUDE_DIRS} ${OPENSSL_INCLUDE_DIR})
+        target_compile_definitions(mmseqs-framework PUBLIC -DHAVE_S3=1)
+        target_link_libraries(mmseqs-framework ${CURL_LIBRARIES} ${OPENSSL_SSL_LIBRARY} ${OPENSSL_CRYPTO_LIBRARY})
+    else ()
+        message(FATAL_ERROR "-- S3 does not work")
+    endif()
 endif ()
 endif ()
 

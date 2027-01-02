@@ -15,6 +15,7 @@
 #include "FastSort.h"
 #include "Masker.h"
 #include "MMseqsNode.h"
+#include "S3Client.h"
 
 #include "zstd/contrib/seekable_format/zstd_seekable.h"
 #include <unistd.h>
@@ -617,8 +618,8 @@ static void flushBufferToExchange(char *buffer, size_t bufferPos, char *sortedBu
     }
 #pragma omp critical
     sentRows.insert(sentRows.end(), rows.begin(), rows.end());
-    FileUtil::pwriteAll(sequenceFd, sequenceFileName.c_str(), buffer, sequenceSize, sequenceOffset);
-    FileUtil::pwriteAll(fileno(exchangeFile), exchangeFileName.c_str(), buffer + sequenceSize, compressedPos - sequenceSize, offset);
+    S3Client::write(sequenceFd, sequenceFileName.c_str(), buffer, sequenceSize, sequenceOffset);
+    S3Client::write(fileno(exchangeFile), exchangeFileName.c_str(), buffer + sequenceSize, compressedPos - sequenceSize, offset);
 }
 
 static int createdbLinfinity(Parameters &par, const std::vector<std::string> &filenames, const std::string &dataFile) {
@@ -647,6 +648,11 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
             Debug(Debug::WARNING) << "Identifier offset cannot be combined with --createdb-mode " << par.createdbMode << "\n";
             Debug(Debug::WARNING) << "We recompute with --id-offset 0\n";
         }
+    }
+    if (par.s3Tmp.empty() == false) {
+        S3Client::init(par);
+        S3Client::stopRemoving();
+        Debug(Debug::INFO) << "lin8clust removes the S3 objects of " << dataFile << "_sent_entries, otherwise remove them with rmdb\n";
     }
 
     std::string planPrefix = dataFile + ".splitplan.";
@@ -781,7 +787,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     std::string exchange = dataFile + "_sent_entries";
     std::string exchangeFileName = exchange + "." + SSTR(MMseqsNode::rank);
     std::string edges = dataFile + "_sent_edges";
-    FILE *exchangeFile = FileUtil::openAndDelete(exchangeFileName.c_str(), "w");
+    FILE *exchangeFile = S3Client::createFile(exchangeFileName);
     std::vector<SentLengthRow> sentRows;
     size_t exchangeSize = 0;
     size_t emptySequenceCount = 0;
@@ -791,11 +797,13 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     FILE *dataFiles[DATA_FILE_TYPE_COUNT];
     for (size_t fileType = 0; fileType < DATA_FILE_TYPE_COUNT; fileType++) {
         dataFileNames[fileType] = dataFile + DATA_FILE_SUFFIXES[fileType] + SSTR(MMseqsNode::rank);
-        dataFiles[fileType] = FileUtil::openAndDelete(dataFileNames[fileType].c_str(), "w");
+        dataFiles[fileType] = S3Client::createFile(dataFileNames[fileType]);
         FileUtil::writeFirstBlocks(dataFiles[fileType], dataFileNames[fileType], inputSize);
     }
 
-    std::string reason = par.localTmp.empty() ? "no --local-tmp" : LinfinityUtil::checkLocalTmp(par.localTmp, dataFileNames[SEQUENCE_DATA]);
+    // other nodes cannot write into objects
+    const bool hasLocalTmp = par.localTmp.empty() == false && S3Client::isEnabled() == false;
+    std::string reason = hasLocalTmp ? LinfinityUtil::checkLocalTmp(par.localTmp, dataFileNames[SEQUENCE_DATA]) : "no --local-tmp";
     size_t localFreeSize = reason.empty() ? FileUtil::getAvailableSpace(par.localTmp.c_str()) : 0;
     std::string localDevice = reason.empty() ? MMseqsNode::getLocalDevice(par.localTmp) : "none";
     if (reason.empty() && (localFreeSize == SIZE_MAX || localDevice.empty())) {
@@ -841,7 +849,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         for (size_t i = 0; i < localThreads; i++) {
             sentSequenceFds[i] = FileUtil::createTmpFd(sentSequenceFileName);
         }
-    } else if (par.localTmp.empty() == false && MMseqsNode::isMaster()) {
+    } else if (hasLocalTmp && MMseqsNode::isMaster()) {
         LinfinityUtil::reportUnusableLocalTmp("Cannot write the read sequences to --local-tmp " + par.localTmp + ": " + nodeReason);
     }
     std::vector<size_t> sentSequenceSizes(localThreads, 0);
@@ -938,8 +946,8 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
     }
 
     // append the row table
-    FileUtil::pwriteAll(fileno(exchangeFile), exchangeFileName.c_str(), (const char *) sentRows.data(), sentRows.size() * sizeof(SentLengthRow), exchangeSize);
-    FileUtil::closeSharedFile(exchangeFile, exchangeFileName);
+    S3Client::write(fileno(exchangeFile), exchangeFileName.c_str(), (const char *) sentRows.data(), sentRows.size() * sizeof(SentLengthRow), exchangeSize);
+    S3Client::closeFile(exchangeFile, exchangeFileName);
     if (useLocalTmp == false) {
         std::vector<SentLengthRow>().swap(sentRows);
     }
@@ -1075,7 +1083,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
             fileFirstKey += fileKeyCount;
         }
         size_t freeSpace = FileUtil::getAvailableSpace(FileUtil::dirName(dataFile).c_str());
-        if (freeSpace < dataSize) {
+        if (S3Client::isEnabled() == false && freeSpace < dataSize) {
             Debug(Debug::ERROR) << "Not enough free space in " << FileUtil::dirName(dataFile) << " for the sequences of " << dataFile << ": need " << dataSize << " bytes, have " << freeSpace << " bytes\n";
             EXIT(EXIT_FAILURE);
         }
@@ -1089,13 +1097,13 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
         size_t dataBytes = dataFileSizes[fileType * MMseqsNode::nodeCount + MMseqsNode::rank];
         // compressed headers have no size yet
         size_t truncatedSize = (par.compressHeaders && fileType == HEADER_DATA) ? 0 : dataBytes + ((fileType == HEADER_OFFSETS) ? sizeof(uint64_t) : 0);
-        if (ftruncate(fileno(dataFiles[fileType]), truncatedSize) != 0) {
+        if (S3Client::isUpload(fileno(dataFiles[fileType])) == false && ftruncate(fileno(dataFiles[fileType]), truncatedSize) != 0) {
             int error = errno;
             Debug(Debug::ERROR) << "Cannot resize " << dataFileNames[fileType] << " to " << truncatedSize << " bytes: " << strerror(error) << ". Run on more nodes if the file system limits the file size\n";
             EXIT(EXIT_FAILURE);
         }
         if (fileType == HEADER_OFFSETS) {
-            FileUtil::pwriteAll(fileno(dataFiles[fileType]), dataFileNames[fileType].c_str(), (const char *) &headerDataSize, sizeof(uint64_t), dataBytes);
+            S3Client::write(fileno(dataFiles[fileType]), dataFileNames[fileType].c_str(), (const char *) &headerDataSize, sizeof(uint64_t), dataBytes);
         }
     }
 
@@ -1170,7 +1178,7 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
             std::string file = exchange + "." + SSTR(node);
             nodeSentRows[node].resize(lastRow - firstRow);
             // writable to punch read bytes
-            exchangeFds[node] = FileUtil::openSharedFd(file, O_RDWR);
+            exchangeFds[node] = S3Client::openFile(file, O_RDWR);
             FileUtil::preadAll(exchangeFds[node], file.c_str(), (char *) nodeSentRows[node].data(),
                                nodeSentRows[node].size() * sizeof(SentLengthRow), tableOffsets[node] + firstRow * sizeof(SentLengthRow));
             SORT_SERIAL(nodeSentRows[node].begin(), nodeSentRows[node].end(), SentLengthRow::compareByFlush);
@@ -1438,13 +1446,13 @@ static int createdbLinfinity(Parameters &par, const std::vector<std::string> &fi
             table.append((const char *) &footerFrames, sizeof(uint32_t));
             table.push_back('\0');
             table.append((const char *) &footerMagic, sizeof(uint32_t));
-            FileUtil::pwriteAll(fileno(dataFiles[HEADER_DATA]), dataFileNames[HEADER_DATA].c_str(), table.data(), table.size(), compressedBytes);
+            S3Client::write(fileno(dataFiles[HEADER_DATA]), dataFileNames[HEADER_DATA].c_str(), table.data(), table.size(), compressedBytes);
         }
     }
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (size_t i = 0; i < DATA_FILE_TYPE_COUNT; i++) {
-        FileUtil::closeSharedFile(dataFiles[i], dataFileNames[i]);
+        S3Client::closeFile(dataFiles[i], dataFileNames[i]);
     }
 
     MMseqsNode::printPhaseTime("writing the database", timer);

@@ -6,6 +6,7 @@
 #include "FastSort.h"
 #include "LinfinityUtil.h"
 #include "MMseqsNode.h"
+#include "S3Client.h"
 #include "Timer.h"
 #include "simd.h"
 
@@ -205,6 +206,7 @@ struct KmerExchange {
     std::vector<size_t> keySplitRepKeys;
     std::vector<size_t> keySplitNodes;
     std::vector<size_t> nodeKeySplitOffsets;
+    // writes go to S3Client with --s3-tmp
     BatchWriter *batchWriter;
 };
 
@@ -362,7 +364,7 @@ static bool compareToKmer(const PackedKmerPosition &record, uint64_t kmer) {
 
 static void closeDataFile(const KmerExchange &kmerExchange, FILE *file, const std::string &name) {
     kmerExchange.batchWriter->waitForWrites();
-    FileUtil::closeSharedFile(file, name);
+    S3Client::closeTmpFile(file, name);
 }
 
 static void closeExchangeSources(std::vector<ExchangeSource> &sources) {
@@ -373,7 +375,11 @@ static void closeExchangeSources(std::vector<ExchangeSource> &sources) {
 }
 
 static void removeExchange(const KmerExchange &kmerExchange, const ExchangeSource &source) {
-    kmerExchange.batchWriter->remove(source.name);
+    std::vector<std::string> objectKeys;
+    if (S3Client::isEnabled()) {
+        S3Client::addSegmentObjectKeys(objectKeys, source.name, source.size);
+    }
+    kmerExchange.batchWriter->remove(source.name, objectKeys);
     if (source.localFd >= 0) {
         close(source.localFd);
     }
@@ -388,7 +394,7 @@ static bool reserveLocalTmp(LocalTmp &localTmp, int &fd, const std::string &name
         fd = open(name.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         unlink(name.c_str());
     }
-    const bool hasSpace = fd >= 0 && freeSize != SIZE_MAX && 2 * size * localTmp.nodeCount <= freeSize;
+    const bool hasSpace = fd >= 0 && freeSize != SIZE_MAX && (2 * size + S3Client::getMaxStagingSize()) * localTmp.nodeCount <= freeSize;
     const int error = hasSpace ? FileUtil::tryReserve(fd, offset, size) : ENOSPC;
     static bool isWarned = false;
     // ext4 files end at 16 TiB, other files still fit
@@ -432,6 +438,7 @@ static void writeExchangeLine(const KmerExchange &kmerExchange, ExchangeWriter &
                          && (ownSize == 0 || reserveLocalTmp(localTmp, localTmp.exchangeFds[type], localTmp.directory + "/" + FileUtil::baseName(writer.name), ownOffset, ownSize));
     if (isLocal) {
         localTmp.exchangeLineCounts[type]++;
+        S3Client::addHole(fileno(writer.file), ownOffset, ownSize);
     }
     // join small columns, each write locks
     const size_t joinSize = 1024 * 1024;
@@ -441,6 +448,7 @@ static void writeExchangeLine(const KmerExchange &kmerExchange, ExchangeWriter &
         std::vector<char> joined;
         int joinedFd = -1;
         size_t joinedEnd = 0;
+        // writes in file order complete the S3 segments soon
 #pragma omp for schedule(dynamic, columnsPerWrite)
         for (size_t i = 0; i < columns.size(); i++) {
             int fd = (isLocal && i >= writer.ownBegin && i < writer.ownEnd) ? localTmp.exchangeFds[type] : fileno(writer.file);
@@ -461,7 +469,9 @@ static std::string closeExchangeWriter(const KmerExchange &kmerExchange, Exchang
     size_t size = MMseqsNode::writeExchangeTable(fileno(writer.file), writer.name, writer.offsets, writer.columnCount, std::vector<size_t>(), writer.size);
     size = MMseqsNode::writeExchangeTable(fileno(writer.file), writer.name, writer.checksums, writer.columnCount, std::vector<size_t>(), size);
     closeDataFile(kmerExchange, writer.file, writer.name);
-    MMseqsNode::checkExchangeFile(writer.name, size, writer.fileNumber, "after writing", true);
+    if (S3Client::isEnabled() == false) {
+        MMseqsNode::checkExchangeFile(writer.name, size, writer.fileNumber, "after writing", true);
+    }
     return SSTR(size) + "\t" + SSTR(writer.size) + "\t" + SSTR(writer.offsets.size() / writer.columnCount) + "\n";
 }
 
@@ -473,6 +483,7 @@ static void closePrefFile(const KmerExchange &kmerExchange, PrefFileWriter &pref
     if (prefFile.dataFile == NULL) {
         return;
     }
+    // the next pairs do not wait for the last upload
     kmerExchange.batchWriter->close(prefFile.dataFile, prefFile.dataName);
     LinfinityUtil::closeClusterFiles(NULL, prefFile.dataName, prefFile.indexFile, prefFile.indexName, prefFile.dataSize, prefFile.indexSize);
     prefFile.dataFile = NULL;
@@ -517,7 +528,7 @@ static void readExchangeColumns(std::vector<ExchangeSource> &sources, size_t col
         }
         // files stay open for the next read
         if (source.fd == -1) {
-            source.fd = MMseqsNode::waitForExchangeFile(source.name, source.size, source.fileNumber);
+            source.fd = S3Client::isEnabled() ? S3Client::OBJECT_FD : MMseqsNode::waitForExchangeFile(source.name, source.size, source.fileNumber);
         }
         MMseqsNode::readExchangeTableColumns(source.fd, source.name, source.tableOffset, source.lineCount, columnBegin, columnEnd, offsets[node]);
         if (checksums != NULL) {
@@ -1242,7 +1253,7 @@ static void writeKeySplitPairs(const KmerExchange &kmerExchange, DBReader<DBKeyT
 
     prefFile.dataName = kmerExchange.pref + "." + SSTR(fileIdx);
     prefFile.indexName = kmerExchange.pref + ".index." + SSTR(fileIdx);
-    prefFile.dataFile = FileUtil::openAndDelete(prefFile.dataName.c_str(), "w");
+    prefFile.dataFile = S3Client::createTmpFile(prefFile.dataName);
     prefFile.indexFile = FileUtil::openAndDelete(prefFile.indexName.c_str(), "w");
     // a partition ends with a zero
     const std::vector<char> partitionEnds(partitionCount, '\0');
@@ -1477,6 +1488,7 @@ static void writeKeySplitPairs(const KmerExchange &kmerExchange, DBReader<DBKeyT
 #pragma omp parallel for schedule(dynamic, 1)
             for (size_t task = windowBegin; task < windowEnd; task++) {
                 BatchWriter::CopyRequest copyRequest;
+                // S3 segments fill in file order
 #pragma omp critical
                 {
                     const size_t joined = nextJoined++;
@@ -1594,7 +1606,7 @@ static void sendSeedMembers(const KmerExchange &kmerExchange, DBReader<DBKeyType
     SORT_PARALLEL(requests, requests + requestCount, ClusterPair::compareByMember);
 
     std::string name = getSeedMemberName(kmerExchange, MMseqsNode::rank);
-    FILE *file = FileUtil::openAndDelete(name.c_str(), "w");
+    FILE *file = S3Client::createFile(name);
     // write one batch while the next one is read
     BatchWriter batchWriter(memoryLimit / 16, threads, fileno(file));
     std::vector<size_t> flushOffsets;
@@ -1603,7 +1615,7 @@ static void sendSeedMembers(const KmerExchange &kmerExchange, DBReader<DBKeyType
     std::vector<std::pair<size_t, size_t> > loads;
     // leave the same space for later data
     bool hasSendSplits = localTmp.nodeCount > 0
-                         && 2 * seqDbr.getDataSize() / MMseqsNode::nodeCount * localTmp.nodeCount <= FileUtil::getAvailableSpace(localTmp.directory.c_str());
+                         && (2 * seqDbr.getDataSize() / MMseqsNode::nodeCount + S3Client::getMaxStagingSize()) * localTmp.nodeCount <= FileUtil::getAvailableSpace(localTmp.directory.c_str());
     for (size_t round = 0; round < roundCount; round++) {
         const size_t *splitKeys = kmerExchange.sendSplitOffsets.data() + getSendSplit(round);
         const std::vector<size_t> loadKeyOffsets = seqDbr.getSplitKeyOffsets(splitKeys[0], splitKeys[1], memoryLimit / 16, 0);
@@ -1647,7 +1659,7 @@ static void writeSizeClasses(const KmerExchange &kmerExchange, std::vector<Excha
 #pragma omp parallel for schedule(dynamic, 1)
     for (size_t split = 0; split < targetSplitCount; split++) {
         dataNames[split] = kmerExchange.pref + "." + SSTR(kmerExchange.keySplitNodes.size() + MMseqsNode::rank * targetSplitCount + split);
-        dataFiles[split] = FileUtil::openAndDelete(dataNames[split].c_str(), "w");
+        dataFiles[split] = S3Client::createTmpFile(dataNames[split]);
     }
 
     BatchReader batchReader(threads, sources[MMseqsNode::rank].fd);
@@ -1909,6 +1921,7 @@ void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatr
     const size_t maxKeyCount = (static_cast<size_t>(1) << idBits) - 1;
     // the two read buffers share a twelfth of the memory
     const size_t readAheadSize = memoryLimit / 24;
+    // four requests per S3 connection
     const size_t readChunkSize = std::min(4 * par.threads * BatchReader::MAX_READ_REQUEST_SIZE, readAheadSize);
     PackedKmerPosition *records = (PackedKmerPosition *) mem_align(Util::getPageSize(), recordCapacity * sizeof(PackedKmerPosition));
     size_t keptEnd = 0;
@@ -2174,8 +2187,10 @@ void kmermatcherLinfinity(Parameters &par, DBReader<DBKeyType> &seqDbr, BaseMatr
     }
     removeExchange(kmerExchange, partitionSources[rank]);
     if (kmerExchange.hasSeedMembers) {
-        kmerExchange.batchWriter->remove(getSeedMemberName(kmerExchange, rank));
+        kmerExchange.batchWriter->remove(getSeedMemberName(kmerExchange, rank), std::vector<std::string>());
     }
+    // lin8clust removes the remaining S3 objects while align2clust runs
+    S3Client::stopRemoving();
     delete kmerExchange.batchWriter;
     MMseqsNode::printPhaseTime(kmerExchange.hasSizeClasses ? "sorting representatives" : "finishing the pair files", timer);
 

@@ -9,7 +9,7 @@
 #include <thread>
 #include <vector>
 
-enum StorageType { STORAGE_LOCAL_FLASH, STORAGE_LOCAL_DISK, STORAGE_MEMORY, STORAGE_PARALLEL_FS, STORAGE_NFS, STORAGE_UNKNOWN };
+enum StorageType { STORAGE_LOCAL_FLASH, STORAGE_LOCAL_DISK, STORAGE_MEMORY, STORAGE_PARALLEL_FS, STORAGE_NFS, STORAGE_S3, STORAGE_UNKNOWN };
 StorageType getStorageType(int fd);
 
 class BatchReader {
@@ -77,7 +77,7 @@ public:
     void waitForWrites();
     // a writer closes the file after its last write, one file at a time
     void close(FILE *file, const std::string &fileName);
-    void remove(const std::string &fileName);
+    void remove(const std::string &fileName, const std::vector<std::string> &objectKeys);
     size_t getWrittenSize();
 
 private:
@@ -116,7 +116,7 @@ private:
     std::vector<size_t> pendingSizes;
     std::deque<std::pair<FILE *, std::string> > closings;
     size_t activeClosingCount;
-    std::deque<std::string> removals;
+    std::deque<std::pair<std::string, std::vector<std::string> > > removals;
     Buffer *currentBuffer;
     bool isClosing;
     std::mutex bufferMutex;

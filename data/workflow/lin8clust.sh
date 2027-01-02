@@ -21,17 +21,20 @@ removeFiles() {
     printf '%s\0' "$@" | xargs -0 rm -f
 }
 
+# also removes S3 objects without a database
 removeDb() {
+    PAR="$1"
+    shift
     for DB in "$@"; do
         # shellcheck disable=SC2086
-        MMSEQS_NUM_THREADS=1 "$MMSEQS" rmdb "$DB" ${VERBOSITY} &
+        MMSEQS_NUM_THREADS=1 "$MMSEQS" rmdb "$DB" $PAR &
         PIDS="$PIDS $!"
     done
 }
 
 removeLeftovers() {
     # shellcheck disable=SC2086
-    "$MMSEQS" rmdb "$1" ${VERBOSITY} || fail "rmdb died"
+    "$MMSEQS" rmdb "$1" ${RMDB_PAR} || fail "rmdb died"
     removeFiles "$@"
 }
 
@@ -72,6 +75,7 @@ if [ -n "$CLUSTHASH" ] || [ "$LINCLUST_ITERATIONS" -ge 2 ]; then
 else
     CLUDB="$2"
 fi
+removeDb "$RMDB_PAR" "${INPUT}_sent_entries"
 
 # 0. clusthash
 if [ -n "$CLUSTHASH" ]; then
@@ -98,6 +102,7 @@ if notExists "${TMP_PATH}/pref.dbtype" && notExistsBeforeRefinement "${CLUDB}.db
 else
     printStep "round 1 of ${LINCLUST_ITERATIONS}, kmermatcher, already done"
 fi
+removeDb "$RMDB_PAR" "${TMP_PATH}/pref.exchange"
 
 # 2. Alignment + clustering
 if notExistsBeforeRefinement "${CLUDB}.dbtype"; then
@@ -109,8 +114,10 @@ if notExistsBeforeRefinement "${CLUDB}.dbtype"; then
 else
     printStep "round 1 of ${LINCLUST_ITERATIONS}, align2clust, already done"
 fi
+# remove leftover S3 exchange objects
+removeDb "$RMDB_PAR" "${CLUDB}_reps" "${CLUDB}_rep_lists" "${CLUDB}_cluster_pairs"
 if [ -n "$REMOVE_TMP" ]; then
-    removeDb "${TMP_PATH}/pref"
+    removeDb "$RMDB_PAR" "${TMP_PATH}/pref"
 fi
 
 # 2a. Merge clusthash pre-clusters with alignment clusters
@@ -131,11 +138,12 @@ if [ -n "$CLUSTHASH" ]; then
         printStep "round 1 of ${LINCLUST_ITERATIONS}, mergeclusters, already done"
     fi
     if [ -n "$REMOVE_TMP" ]; then
-        removeDb "${TMP_PATH}/input_clusthash_clust"
-        removeDb "${TMP_PATH}/input_clusthash_clust_redundancy"
-        removeDb "$CLUDB"
+        removeDb "$RMDB_PAR" "${TMP_PATH}/input_clusthash_clust"
+        removeDb "$VERBOSITY" "${TMP_PATH}/input_clusthash_clust_redundancy"
+        removeDb "$RMDB_PAR" "$CLUDB"
     fi
     CLUDB="$MERGED"
+    removeDb "$RMDB_PAR" "${MERGED}_by_member" "${MERGED}_by_rep"
 fi
 
 # 3. Refinement pass: re-cluster representative sequences
@@ -162,6 +170,7 @@ if [ "$LINCLUST_ITERATIONS" -ge 2 ]; then
     else
         printStep "round 2 of ${LINCLUST_ITERATIONS}, kmermatcher, already done"
     fi
+    removeDb "$RMDB_PAR" "${TMP_PATH}/pref_rep.exchange"
 
     MEMBERS="$SOURCE"
     if [ -n "$CREATESEQFILEDB_PAR" ]; then
@@ -175,6 +184,8 @@ if [ "$LINCLUST_ITERATIONS" -ge 2 ]; then
         else
             printStep "round 2 of ${LINCLUST_ITERATIONS}, createseqfiledb, already done"
         fi
+        # remove leftover S3 exchange objects
+        removeDb "$RMDB_PAR" "${MEMBERS}_by_member"
     fi
 
     if notExists "${TMP_PATH}/clu_rep.dbtype"; then
@@ -189,10 +200,12 @@ if [ "$LINCLUST_ITERATIONS" -ge 2 ]; then
     else
         printStep "round 2 of ${LINCLUST_ITERATIONS}, align2clust, already done"
     fi
+    # remove leftover S3 exchange objects
+    removeDb "$RMDB_PAR" "${TMP_PATH}/clu_rep_reps" "${TMP_PATH}/clu_rep_rep_lists" "${TMP_PATH}/clu_rep_cluster_pairs"
     if [ -n "$REMOVE_TMP" ]; then
-        removeDb "${TMP_PATH}/pref_rep"
-        removeDb "${TMP_PATH}/input_rep"
-        [ "$MEMBERS" = "$SOURCE" ] || removeDb "$MEMBERS"
+        removeDb "$RMDB_PAR" "${TMP_PATH}/pref_rep"
+        removeDb "$VERBOSITY" "${TMP_PATH}/input_rep"
+        [ "$MEMBERS" = "$SOURCE" ] || removeDb "$RMDB_PAR" "$MEMBERS"
     fi
 
     printStep "round 2 of ${LINCLUST_ITERATIONS}, mergeclusters, merge the clusters of both rounds"
@@ -202,8 +215,9 @@ if [ "$LINCLUST_ITERATIONS" -ge 2 ]; then
         "$CLUDB" "${TMP_PATH}/clu_rep" ${MERGECLU_PAR} \
         || fail "mergeclusters died"
     if [ -n "$REMOVE_TMP" ]; then
-        removeDb "${TMP_PATH}/clu_rep" "$CLUDB"
+        removeDb "$RMDB_PAR" "${TMP_PATH}/clu_rep" "$CLUDB"
     fi
+    removeDb "$RMDB_PAR" "$2_by_member" "$2_by_rep"
 fi
 
 for PID in $PIDS; do

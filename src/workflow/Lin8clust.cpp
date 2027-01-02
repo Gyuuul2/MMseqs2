@@ -82,6 +82,7 @@ int lin8clust(int argc, const char **argv, const Command& command) {
     // the removal of temporary files prints no step
     par.verbosity = std::min(par.verbosity, static_cast<int>(Debug::WARNING));
     cmd.addVariable("VERBOSITY", par.createParameterString(par.onlyverbosity).c_str());
+    cmd.addVariable("RMDB_PAR", par.createParameterString(par.rmdb).c_str());
 
     std::string program = tmpDir + "/lin8clust.sh";
     FileUtil::writeFile(program, lin8clust_sh, lin8clust_sh_len);
