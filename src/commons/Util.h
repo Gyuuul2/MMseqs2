@@ -157,6 +157,19 @@ public:
         }
     }
 
+    // NULL if the varint goes past end
+    static inline const char *getVarint(const char *data, const char *end, uint64_t &value) {
+        value = 0;
+        for (unsigned int shift = 0; data < end; shift += 7) {
+            unsigned char byte = static_cast<unsigned char>(*data++);
+            value |= static_cast<uint64_t>(byte & 0x7F) << shift;
+            if (byte < 0x80) {
+                return data;
+            }
+        }
+        return NULL;
+    }
+
     static size_t ompCountLines(const char *data, size_t length, unsigned int threads);
 
     static int readMapping(std::string mappingFilename, std::vector<std::pair<unsigned int, unsigned int> > & mapping);

@@ -205,6 +205,8 @@ struct MemberCheck {
     size_t targetId;
     short startDiagonal;
     std::vector<DBKeyType> memberKeys;
+    // optional, set by the caller
+    std::vector<const char *> memberData;
     std::vector<std::pair<int, size_t>> order;
     std::vector<size_t> memberIds;
     std::vector<int> memberLengths;
@@ -237,7 +239,9 @@ struct MemberChecks {
         check.targetId = targetId;
         check.startDiagonal = startDiagonal;
         check.memberKeys.clear();
+        check.memberData.clear();
         check.targetAln.clear();
+        check.isLaneMember.clear();
         return check;
     }
 };
@@ -272,7 +276,7 @@ struct Aligners {
     }
 
     void mapMember(const MemberCheck &check, size_t i, DBReader<DBKeyType> *cluSeqDbr, unsigned int thread_idx) {
-        element.mapSequence(check.memberIds[i], check.memberKeys[i], cluSeqDbr->getData(check.memberIds[i], thread_idx), check.memberLengths[i]);
+        element.mapSequence(check.memberIds[i], check.memberKeys[i], check.memberData.empty() ? cluSeqDbr->getData(check.memberIds[i], thread_idx) : check.memberData[i], check.memberLengths[i]);
     }
 
     Aligners(const Aligners &) = delete;
@@ -290,6 +294,7 @@ bool alignTargetStrands(const Parameters &par, Aligners &aligners, Sequence &tar
                         const ClusterAssignment *assignedCluster, size_t targetId, Matcher::result_t *result, std::vector<SwipeSeed> *swipeSeeds,
                         const BlockAligner::UngappedAln_res *ungappedResult);
 bool checkSwipeExtensions(const Parameters &par, SwipeTargets &swipeTargets, size_t i, Matcher::result_t &result);
+int align2clustLinfinity(Parameters &par);
 
 inline bool isNeverAssigned(DBKeyType) {
     return false;

@@ -288,9 +288,11 @@ static float parsePrecisionLib(const std::string &scoreFile, double targetSeqid,
         }
     }
 
-    Debug(Debug::WARNING) << "Can not find any score per column for coverage "
-                          << targetCov << " and sequence identity " << targetSeqid
-                          << ". No hit will be filtered.\n";
+    if (MMseqsNode::isMaster()) {
+        Debug(Debug::WARNING) << "Can not find any score per column for coverage "
+                              << targetCov << " and sequence identity " << targetSeqid
+                              << ". No hit will be filtered.\n";
+    }
     return 0;
 }
 
@@ -649,13 +651,15 @@ void rankLaneMembers(const std::vector<int> &lengths, int repLength, std::vector
         order.push_back(std::make_pair(-std::abs(lengths[i] - repLength), i));
     }
     SORT_SERIAL(order.begin(), order.end());
-    isLaneMember->resize(order.size());
-    size_t roundSize = 1;
-    for (size_t o = 0; o < order.size(); o++) {
-        while (2 * roundSize - 1 <= o) {
-            roundSize *= 2;
+    if (isLaneMember != NULL) {
+        isLaneMember->resize(order.size());
+        size_t roundSize = 1;
+        for (size_t o = 0; o < order.size(); o++) {
+            while (2 * roundSize - 1 <= o) {
+                roundSize *= 2;
+            }
+            (*isLaneMember)[order[o].second] = std::min(roundSize, order.size() - (roundSize - 1)) >= 4;
         }
-        (*isLaneMember)[order[o].second] = std::min(roundSize, order.size() - (roundSize - 1)) >= 4;
     }
 }
 
@@ -677,7 +681,8 @@ void prepareMemberChecks(const Parameters &par, Sequence &query, DBReader<DBKeyT
         if (check.isPassing == false) {
             continue;
         }
-        rankLaneMembers(check.memberLengths, query.L, check.order, &check.isLaneMember);
+        // keep the lane members of the caller
+        rankLaneMembers(check.memberLengths, query.L, check.order, check.isLaneMember.empty() ? &check.isLaneMember : NULL);
         if (par.includeAlignFiles) {
             check.memberAln.assign(check.memberKeys.size(), std::string());
         }
@@ -2519,6 +2524,7 @@ void doAlign2clust(Parameters &par, DBWriter &resultWriter, DBReader<DBKeyType> 
 }
 
 int align2clust(int argc, const char **argv, const Command &command) {
+    MMseqsNode::init();
     Parameters &par = Parameters::getInstance();
     par.parseParameters(argc, argv, command, true, 0, 0);
     if (par.filterCluDBFile.empty() != par.filterSeqDBFile.empty()) {
@@ -2540,6 +2546,34 @@ int align2clust(int argc, const char **argv, const Command &command) {
     if (isNucleotide == false && par.gapOpen.values.aminoacid() <= par.gapExtend.values.aminoacid()) {
         Debug(Debug::ERROR) << "Align2clust needs a --gap-open larger than --gap-extend for proteins\n";
         EXIT(EXIT_FAILURE);
+    }
+    const bool isLinfinity = DBReader<DBKeyType>::getExtendedDbtype(seqDbtype) & Parameters::DBTYPE_EXTENDED_LINFINITY;
+    if (isLinfinity) {
+        int prefDbtype = FileUtil::parseDbType(par.db2.c_str());
+        if (Parameters::isEqualDbtype(prefDbtype, Parameters::DBTYPE_PREFILTER_RES) == false
+            || (DBReader<DBKeyType>::getExtendedDbtype(prefDbtype) & Parameters::DBTYPE_EXTENDED_LINFINITY) == 0) {
+            Debug(Debug::ERROR) << par.db2 << " is not a linfinity prefilter result (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << "). Please run kmermatcher on the linfinity database first\n";
+            EXIT(EXIT_FAILURE);
+        }
+        if (par.compressed) {
+            if (MMseqsNode::isMaster()) {
+                Debug(Debug::WARNING) << "--compressed cannot be combined with linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";
+                Debug(Debug::WARNING) << "We recompute with --compressed 0\n";
+            }
+            par.compressed = 0;
+        }
+        if (par.includeAlignFiles) {
+            if (MMseqsNode::isMaster()) {
+                Debug(Debug::WARNING) << "--include-align-files cannot be combined with linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ")\n";
+                Debug(Debug::WARNING) << "We recompute with --include-align-files 0\n";
+            }
+            par.includeAlignFiles = false;
+        }
+        // amino acid linfinity k-mer matches have no diagonal
+        if (isNucleotide == false) {
+            par.diagonalMode = Parameters::DIAGONAL_MODE_UNGAPPED;
+        }
+        return align2clustLinfinity(par);
     }
 
     DBReader<DBKeyType> alnDbr(par.db2.c_str(), par.db2Index.c_str(), par.threads,
